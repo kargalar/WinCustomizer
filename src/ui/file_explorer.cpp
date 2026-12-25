@@ -32,7 +32,7 @@ constexpr float kHeaderH    = 30.0f;
 constexpr float kStatusH    = 28.0f;
 constexpr float kRowH       = 30.0f;
 constexpr float kGridCellW  = 118.0f;
-constexpr float kGridCellH  = 122.0f;
+constexpr float kGridCellH  = 104.0f;
 constexpr float kGridGap    = 10.0f;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
@@ -1082,10 +1082,12 @@ void ExplorerWindow::StartAsyncFolderSizes() {
 
 void ExplorerWindow::UpdateSizeSpinnerTimer() {
     bool hasPending = false;
-    for (const auto& e : m_tab.allEntries) {
-        if (e.isDir && !e.sizeCalculated) {
-            hasPending = true;
-            break;
+    if (!m_tab.view.isGrid) {
+        for (const auto& e : m_tab.allEntries) {
+            if (e.isDir && !e.sizeCalculated) {
+                hasPending = true;
+                break;
+            }
         }
     }
     if (hasPending && !m_sizeSpinnerActive && m_hwnd) {
@@ -1568,6 +1570,7 @@ void ExplorerWindow::BeginInlineEdit(bool isSearch) {
     SetWindowSubclass(m_inlineEdit, InlineEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetFocus(m_inlineEdit);
     SendMessageW(m_inlineEdit, EM_SETSEL, 0, -1);
+    Invalidate();
 }
 
 void ExplorerWindow::BeginRenameItem(int visibleIdx) {
@@ -2486,20 +2489,6 @@ void ExplorerWindow::Paint() {
                         m_d2d.DrawTextStr(fe.name, D2D1::RectF(card.left + 6.0f, gy + 78.0f, card.right - 6.0f, gy + 97.0f),
                                           m_d2d.FontSmall(), fe.isHidden ? Theme::TextMuted : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
                     }
-                    if (fe.isDir && !fe.sizeCalculated) {
-                        float spinnerPhase = static_cast<float>(GetTickCount64() % 900ULL) / 900.0f * 6.2831853f;
-                        if (!fe.sizeStr.empty()) {
-                            float spinCx = card.right - 14.0f;
-                            DrawLoadingSpinner(rt, m_d2d, spinCx, gy + 106.0f, 4.8f, spinnerPhase);
-                            m_d2d.DrawTextStr(fe.sizeStr, D2D1::RectF(card.left + 6.0f, gy + 97.0f, spinCx - 9.0f, gy + 115.0f),
-                                              m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                        } else {
-                            DrawLoadingSpinner(rt, m_d2d, (card.left + card.right) * 0.5f, gy + 106.0f, 5.0f, spinnerPhase);
-                        }
-                    } else {
-                        m_d2d.DrawTextStr(fe.sizeStr, D2D1::RectF(card.left + 6.0f, gy + 97.0f, card.right - 6.0f, gy + 115.0f),
-                                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    }
                 }
             }
 
@@ -2722,6 +2711,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         tab.view.isGrid = !tab.view.isGrid;
         tab.scrollY = 0.0f;
         ExplorerStore::SaveFolderView(tab.path, tab.view);
+        UpdateSizeSpinnerTimer();
         Invalidate();
         return;
     }
@@ -3213,6 +3203,7 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
         t.view.isGrid = !t.view.isGrid;
         t.scrollY = 0.0f;
         ExplorerStore::SaveFolderView(t.path, t.view);
+        UpdateSizeSpinnerTimer();
         Invalidate();
     };
     extras.onConfigureColumns = [this, screenPt]() { ShowColumnPickerMenu(screenPt); };
@@ -3767,11 +3758,27 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->m_hoverRecycleBin = self->m_hoverSidebarDivider = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_NCLBUTTONDOWN:
+        if (self->m_inlineEditActive) {
+            bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
+                                 self->m_inlineEditMode == InlineEditMode::Rename);
+            self->EndInlineEdit(shouldCommit);
+        }
+        break;
     case WM_LBUTTONDOWN: {
         UiTooltip::Instance().Hide(hwnd);
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_inlineEditActive) {
+            if ((self->m_inlineEditMode == InlineEditMode::Address && PtIn(self->m_addressRect, x, y)) ||
+                (self->m_inlineEditMode == InlineEditMode::Search && PtIn(self->m_searchRect, x, y))) {
+                return 0;
+            }
+            bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
+                                 self->m_inlineEditMode == InlineEditMode::Rename);
+            self->EndInlineEdit(shouldCommit);
+        }
         if (self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
                 self->m_tab.scrollY = newScroll;
             }, ScrollUI::Controller::kDefaultTimerId, 1)) {
@@ -3864,6 +3871,11 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MBUTTONDOWN: {
+        if (self->m_inlineEditActive) {
+            bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
+                                 self->m_inlineEditMode == InlineEditMode::Rename);
+            self->EndInlineEdit(shouldCommit);
+        }
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
@@ -3896,6 +3908,11 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_RBUTTONDOWN:
+        if (self->m_inlineEditActive) {
+            bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
+                                 self->m_inlineEditMode == InlineEditMode::Rename);
+            self->EndInlineEdit(shouldCommit);
+        }
         if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
         return 0;
     case WM_RBUTTONUP: {
