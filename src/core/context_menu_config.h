@@ -23,7 +23,8 @@ enum CtxLocationFlags : uint32_t {
 enum class CtxItemKind : int {
     BuiltIn   = 0,
     Custom    = 1,
-    Separator = 2
+    Separator = 2,
+    ShellExt  = 3
 };
 
 enum class CtxCustomActionType : int {
@@ -99,6 +100,11 @@ public:
     void ClearDividerColor() { m_hasDividerColor = false; m_dividerColor = 0; }
     uint32_t ResolveGroupDividerColor(const CtxGroupEntry& g, bool& outHasCustom) const;
 
+    // Auto-include newly installed Windows shell context menu programs
+    bool AutoAddShellExtensions() const { return m_autoAddShellExtensions; }
+    void SetAutoAddShellExtensions(bool enabled);
+    int SyncShellExtensions(bool forceRescan = false);
+
     // Entry mutations
     size_t AddCustomEntry(CtxMenuEntry entry, size_t insertIndex = static_cast<size_t>(-1));
     size_t AddSeparator(const std::wstring& group = L"", uint32_t scope = CTX_SCOPE_ALL, size_t insertIndex = static_cast<size_t>(-1));
@@ -147,4 +153,7 @@ private:
     std::vector<CtxGroupEntry> m_groups;
     bool m_hasDividerColor = false;
     uint32_t m_dividerColor = 0;
+    bool m_autoAddShellExtensions = true;
+    uint64_t m_lastShellRegStamp = 0;
+    ULONGLONG m_lastStampCheckTick = 0;
 };

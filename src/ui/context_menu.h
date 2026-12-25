@@ -23,6 +23,10 @@ struct DarkMenuItem {
     D2D1_COLOR_F customColor{};
     bool isToggle = false;
     bool isChecked = false;
+    std::wstring iconPath;          // Optional native icon spec ("C:\App\app.exe,0" or .ico/.png)
+    std::vector<uint8_t> iconBgra;  // Optional premultiplied 32bpp BGRA pixels (e.g. COM HMENU bitmap)
+    int iconW = 0;
+    int iconH = 0;
 
     bool HasSubMenu() const { return !subItems.empty(); }
 
@@ -90,6 +94,7 @@ private:
     HWND m_hwnd = nullptr;
     D2DRenderer m_d2d;
     std::vector<DarkMenuItem> m_items;
+    std::vector<ComPtr<ID2D1Bitmap>> m_itemBitmaps;
     std::vector<D2D1_RECT_F> m_itemRects;
     int m_hoverIndex = -1;
     int m_openSubIndex = -1;

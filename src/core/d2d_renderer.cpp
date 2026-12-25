@@ -301,6 +301,81 @@ ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromIcon(HICON hIcon) {
     return d2dBmp;
 }
 
+ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromPBGRA(const uint8_t* bgra, int width, int height) {
+    if (!bgra || width <= 0 || height <= 0 || !m_rt) return nullptr;
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    ComPtr<ID2D1Bitmap> d2dBmp;
+    if (FAILED(m_rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(width), static_cast<UINT32>(height)),
+                                  bgra, static_cast<UINT32>(width * 4), props, &d2dBmp))) {
+        return nullptr;
+    }
+    return d2dBmp;
+}
+
+ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromIconSpec(const std::wstring& iconSpec) {
+    if (iconSpec.empty() || !m_rt) return nullptr;
+
+    std::wstring spec = iconSpec;
+    // Trim whitespace
+    while (!spec.empty() && iswspace(spec.front())) spec.erase(spec.begin());
+    while (!spec.empty() && iswspace(spec.back())) spec.pop_back();
+    if (spec.empty()) return nullptr;
+
+    // Expand environment variables
+    if (spec.find(L'%') != std::wstring::npos) {
+        DWORD need = ExpandEnvironmentStringsW(spec.c_str(), nullptr, 0);
+        if (need > 0 && need < 4096) {
+            std::wstring exp(need, L'\0');
+            if (ExpandEnvironmentStringsW(spec.c_str(), exp.data(), need) > 0) {
+                while (!exp.empty() && exp.back() == L'\0') exp.pop_back();
+                spec = std::move(exp);
+            }
+        }
+    }
+
+    // Parse optional ",index" suffix (e.g. "C:\App\app.exe,0" or "\"C:\App\app.dll\",-101")
+    std::wstring path = spec;
+    int iconIndex = 0;
+    bool hasIndex = false;
+
+    size_t lastComma = spec.rfind(L',');
+    if (lastComma != std::wstring::npos && lastComma + 1 < spec.size()) {
+        std::wstring idxPart = spec.substr(lastComma + 1);
+        while (!idxPart.empty() && iswspace(idxPart.front())) idxPart.erase(idxPart.begin());
+        wchar_t* endPtr = nullptr;
+        long parsed = wcstol(idxPart.c_str(), &endPtr, 10);
+        if (endPtr && *endPtr == L'\0') {
+            path = spec.substr(0, lastComma);
+            iconIndex = static_cast<int>(parsed);
+            hasIndex = true;
+        }
+    }
+
+    // Strip surrounding quotes
+    while (!path.empty() && iswspace(path.front())) path.erase(path.begin());
+    while (!path.empty() && iswspace(path.back())) path.pop_back();
+    if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
+        path = path.substr(1, path.size() - 2);
+    }
+    if (path.empty()) return nullptr;
+
+    // Try extracting the specific icon index first
+    HICON hLarge = nullptr;
+    HICON hSmall = nullptr;
+    UINT extracted = ExtractIconExW(path.c_str(), hasIndex ? iconIndex : 0, &hLarge, &hSmall, 1);
+    if (extracted > 0 && (hLarge || hSmall)) {
+        HICON chosen = hLarge ? hLarge : hSmall;
+        auto bmp = CreateBitmapFromIcon(chosen);
+        if (hLarge) DestroyIcon(hLarge);
+        if (hSmall) DestroyIcon(hSmall);
+        if (bmp) return bmp;
+    }
+
+    // Fallback to shell icon / image file
+    return CreateBitmapFromShellPath(path);
+}
+
 ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromFile(const std::wstring& filePath) {
     if (filePath.empty() || !m_rt || !g_wicFactory) return nullptr;
 

@@ -191,6 +191,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_APP_AUDIO_DEVICE_CHANGED:
         SystemMedia::RebindVolumeMonitor();
         return 0;
+    case WM_APP_BRIGHTNESS_CHANGED:
+        CustomTaskbar::Instance().NotifyBrightnessChanged(static_cast<int>(wParam));
+        MediaFlyout::Instance().OnBrightnessListUpdated();
+        return 0;
     case WM_APP_APPLY_MONITOR_PRESET:
         MonitorPresetManager::Instance().ApplyPreset(static_cast<size_t>(wParam), true);
         return 0;
@@ -315,6 +319,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         []() { ControlCenter::Instance().Show(); });
     CustomTaskbar::Instance().ApplyConfig();
     SystemMedia::StartVolumeMonitor(hostHwnd);
+    SystemMedia::StartBrightnessMonitor(hostHwnd);
     HookManager::Instance().Initialize(hostHwnd);
 
     // Wire cross-module callbacks

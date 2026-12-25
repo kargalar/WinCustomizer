@@ -14,6 +14,7 @@ public:
 
     void ShowVolume();
     void ShowBrightness();
+    void OnBrightnessListUpdated();
     void ShowMedia();
     void ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph = L"\uE7F4");
     void Hide();
@@ -47,6 +48,10 @@ private:
     HWND m_hwnd = nullptr;
     D2DRenderer m_d2d;
     FlyoutMode m_mode = FlyoutMode::Volume;
+    int m_osdLastX = 0;
+    int m_osdLastY = 0;
+    int m_osdLastW = 0;
+    int m_osdLastH = 0;
 
     int m_volume = 50;
     bool m_muted = false;

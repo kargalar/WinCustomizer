@@ -6,6 +6,7 @@
 
 constexpr UINT WM_APP_VOLUME_CHANGED       = WM_APP + 130;
 constexpr UINT WM_APP_AUDIO_DEVICE_CHANGED = WM_APP + 131;
+constexpr UINT WM_APP_BRIGHTNESS_CHANGED   = WM_APP + 132;
 
 namespace SystemMedia {
 
@@ -56,6 +57,8 @@ bool SetMonitorBrightnessPercent(const std::wstring& monitorId, int percent);
 int GetBrightnessPercent();
 bool SetBrightnessPercent(int percent);
 int AdjustBrightness(int deltaPercent);
+void StartBrightnessMonitor(HWND hostHwnd);
+void RefreshBrightnessAsync();
 
 // Media Transport & Now Playing detection
 void MediaPlayPause();

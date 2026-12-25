@@ -4,6 +4,7 @@
 #include "core/i18n.h"
 #include "core/system_media.h"
 #include "core/win_utils.h"
+#include "ui/custom_taskbar.h"
 #include "ui/file_explorer.h"
 #include "ui/media_flyout.h"
 #include "ui/start_menu.h"
@@ -1525,11 +1526,11 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         MediaFlyout::Instance().ShowVolume();
         break;
     case ShortcutActionType::BrightnessUp:
-        SystemMedia::AdjustBrightness(+10);
+        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(+10));
         MediaFlyout::Instance().ShowBrightness();
         break;
     case ShortcutActionType::BrightnessDown:
-        SystemMedia::AdjustBrightness(-10);
+        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-10));
         MediaFlyout::Instance().ShowBrightness();
         break;
     case ShortcutActionType::MediaPlayPause:

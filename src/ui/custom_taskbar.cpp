@@ -977,6 +977,21 @@ void CustomTaskbar::RefreshAudioBrightnessState() {
     m_cachedBriPct = SystemMedia::GetBrightnessPercent();
 }
 
+void CustomTaskbar::NotifyBrightnessChanged(int percent) {
+    int clamped = std::clamp(percent, 0, 100);
+    bool changed = (m_cachedBriPct != clamped);
+    m_cachedBriPct = clamped;
+    if (m_hwnd && m_active) {
+        if (changed) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+        if (m_hoverTrayIdx == 1) {
+            std::wstring tip = std::wstring(Loc(L"Display Brightness (", L"Ekran Parlaklığı (")) + std::to_wstring(m_cachedBriPct) + L"%)";
+            UiTooltip::Instance().Update(m_hwnd, tip, m_trayBtns[1]);
+        }
+    }
+}
+
 void CustomTaskbar::ShutdownGpuMonitor() {
     if (m_stats.pdhQuery) {
         PdhCloseQuery(reinterpret_cast<PDH_HQUERY>(m_stats.pdhQuery));
@@ -2671,13 +2686,11 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
         MediaFlyout::Instance().ShowVolume();
         return true;
     case TaskbarActionType::BrightnessUp:
-        m_cachedBriPct = SystemMedia::AdjustBrightness(10);
-        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(10));
         MediaFlyout::Instance().ShowBrightness();
         return true;
     case TaskbarActionType::BrightnessDown:
-        m_cachedBriPct = SystemMedia::AdjustBrightness(-10);
-        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-10));
         MediaFlyout::Instance().ShowBrightness();
         return true;
     case TaskbarActionType::ShowBrightnessFlyout:
@@ -2835,8 +2848,7 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
         int cur = SystemMedia::GetBrightnessPercent();
         int next = (cur >= 50) ? 0 : 100;
         SystemMedia::SetBrightnessPercent(next);
-        m_cachedBriPct = next;
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+        NotifyBrightnessChanged(next);
         MediaFlyout::Instance().ShowBrightness();
         return;
     }
@@ -3174,6 +3186,7 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     case WM_DISPLAYCHANGE:
         if (self->m_active) self->RegisterAppBar();
+        SystemMedia::RefreshBrightnessAsync();
         return 0;
     case WM_LBUTTONDOWN: {
         UiTooltip::Instance().Hide(hwnd);

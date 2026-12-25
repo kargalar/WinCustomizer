@@ -59,6 +59,8 @@ public:
 
     // Icon & image bitmap helpers (WIC-backed, preserves 32bpp alpha)
     ComPtr<ID2D1Bitmap> CreateBitmapFromIcon(HICON hIcon);
+    ComPtr<ID2D1Bitmap> CreateBitmapFromIconSpec(const std::wstring& iconSpec);
+    ComPtr<ID2D1Bitmap> CreateBitmapFromPBGRA(const uint8_t* bgra, int width, int height);
     ComPtr<ID2D1Bitmap> CreateBitmapFromFile(const std::wstring& filePath);
     ComPtr<ID2D1Bitmap> CreateBitmapFromMemory(const uint8_t* data, size_t size);
     ComPtr<ID2D1Bitmap> CreateBitmapFromShellPath(const std::wstring& path);

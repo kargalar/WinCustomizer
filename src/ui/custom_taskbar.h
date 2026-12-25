@@ -15,6 +15,7 @@ public:
     void ApplyConfig();
     void Shutdown();
     void RefreshTheme();
+    void NotifyBrightnessChanged(int percent);
     bool IsActive() const { return m_active; }
 
     struct TrayAppSummary {

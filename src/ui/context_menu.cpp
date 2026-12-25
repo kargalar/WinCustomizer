@@ -9,6 +9,7 @@
 #include "core/context_menu_config.h"
 #include "core/explorer_store.h"
 #include "core/i18n.h"
+#include "core/shell_extensions.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include "hooks/hook_manager.h"
@@ -85,6 +86,7 @@ void DarkContextMenu::ShowInternal(POINT screenPt, std::vector<DarkMenuItem> ite
     if (!m_hwnd) return;
 
     m_items = std::move(items);
+    m_itemBitmaps.clear();
     m_hoverIndex = -1;
     m_openSubIndex = -1;
     m_itemRects.clear();
@@ -220,6 +222,7 @@ void DarkContextMenu::Hide() {
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
         m_items.clear();
+        m_itemBitmaps.clear();
         m_hoverIndex = -1;
         m_openSubIndex = -1;
     }
@@ -241,6 +244,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                                    FileMenuExtras extras,
                                    bool isShiftHeld) {
     const auto& cfg = AppConfig::Instance();
+    ContextMenuConfig::Instance().SyncShellExtensions(false);
     const auto& ctxCfg = ContextMenuConfig::Instance();
 
     bool hasSelection = !selectedPaths.empty();
@@ -656,6 +660,14 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             continue;
         }
 
+        if (entry.kind == CtxItemKind::ShellExt) {
+            auto shellItems = ShellExtensions::BuildMenuItems(entry, screenPt, effectiveDir, selectedPaths);
+            for (auto& smi : shellItems) {
+                pushToTarget(entry.group, std::move(smi));
+            }
+            continue;
+        }
+
         if (entry.kind == CtxItemKind::Custom) {
             DarkMenuItem mi;
             mi.label = entry.label.empty() ? Loc(L"Custom Item", L"Özel Öğe") : entry.label;
@@ -772,6 +784,20 @@ void DarkContextMenu::Paint() {
     // Subtle outer border
     m_d2d.StrokeRoundRect(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), 8.0f, Theme::BorderSubtle, 1.0f);
 
+    if (m_itemBitmaps.size() != m_items.size()) {
+        m_itemBitmaps.clear();
+        m_itemBitmaps.resize(m_items.size());
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            const auto& it = m_items[i];
+            if (it.isSeparator) continue;
+            if (!it.iconBgra.empty() && it.iconW > 0 && it.iconH > 0) {
+                m_itemBitmaps[i] = m_d2d.CreateBitmapFromPBGRA(it.iconBgra.data(), it.iconW, it.iconH);
+            } else if (!it.iconPath.empty()) {
+                m_itemBitmaps[i] = m_d2d.CreateBitmapFromIconSpec(it.iconPath);
+            }
+        }
+    }
+
     for (size_t i = 0; i < m_items.size(); ++i) {
         const auto& it = m_items[i];
         const auto& r = m_itemRects[i];
@@ -823,8 +849,13 @@ void DarkContextMenu::Paint() {
             iconFg = Theme::AccentHover;
         }
 
-        // Icon
-        if (!it.iconGlyph.empty()) {
+        // Icon (native app bitmap if available, otherwise Fluent glyph)
+        ID2D1Bitmap* nativeBmp = (i < m_itemBitmaps.size()) ? m_itemBitmaps[i].Get() : nullptr;
+        if (nativeBmp) {
+            float cy = (r.top + r.bottom) * 0.5f;
+            D2D1_RECT_F bmpR = D2D1::RectF(r.left + 11.0f, cy - 8.0f, r.left + 27.0f, cy + 8.0f);
+            rt->DrawBitmap(nativeBmp, bmpR, it.enabled ? 1.0f : 0.45f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else if (!it.iconGlyph.empty()) {
             D2D1_RECT_F iconR = D2D1::RectF(r.left + 8.0f, r.top, r.left + 30.0f, r.bottom);
             m_d2d.DrawTextStr(it.iconGlyph, iconR, m_d2d.FontIcon(), iconFg,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

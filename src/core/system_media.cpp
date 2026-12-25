@@ -7,9 +7,11 @@
 #include <cwctype>
 #include <endpointvolume.h>
 #include <highlevelmonitorconfigurationapi.h>
+#include <map>
 #include <mmdeviceapi.h>
 #include <mutex>
 #include <ntddvdeo.h>
+#include <optional>
 #include <physicalmonitorenumerationapi.h>
 #include <thread>
 #include <vector>
@@ -277,21 +279,41 @@ bool TryGetDdcBrightness(int& outPercent) {
     return false;
 }
 
-bool TrySetDdcBrightness(int percent) {
+bool TrySetDdcBrightnessFast(int percent, const std::map<std::wstring, std::pair<DWORD, DWORD>>& ranges) {
     struct DdcCtx {
         int percent;
+        const std::map<std::wstring, std::pair<DWORD, DWORD>>* ranges;
         bool anyOk;
     };
-    DdcCtx ctx{percent, false};
+    DdcCtx ctx{percent, &ranges, false};
     EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<DdcCtx*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        bool hasInfo = GetMonitorInfoW(hMon, &mi) != FALSE;
+
         DWORD count = 0;
         if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
         std::vector<PHYSICAL_MONITOR> mons(count);
         if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
         for (DWORD i = 0; i < count; ++i) {
             DWORD minB = 0, curB = 0, maxB = 100;
-            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+            bool haveRange = false;
+            if (hasInfo && c->ranges) {
+                std::wstring curId = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
+                auto it = c->ranges->find(curId);
+                if (it != c->ranges->end() && it->second.second > it->second.first) {
+                    minB = it->second.first;
+                    maxB = it->second.second;
+                    haveRange = true;
+                }
+            }
+            if (!haveRange) {
+                if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                    haveRange = true;
+                }
+            }
+            if (haveRange) {
                 DWORD val = minB + ((maxB - minB) * static_cast<DWORD>(c->percent)) / 100;
                 if (SetMonitorBrightness(mons[i].hPhysicalMonitor, val)) c->anyOk = true;
             }
@@ -301,6 +323,434 @@ bool TrySetDdcBrightness(int percent) {
     }, reinterpret_cast<LPARAM>(&ctx));
     return ctx.anyOk;
 }
+
+bool TrySetSingleDdcBrightnessFast(const std::wstring& monitorId, int percent,
+                                   const std::map<std::wstring, std::pair<DWORD, DWORD>>& ranges) {
+    struct SetCtx {
+        const std::wstring* id;
+        int percent;
+        const std::map<std::wstring, std::pair<DWORD, DWORD>>* ranges;
+        bool ok;
+    };
+    SetCtx ctx{&monitorId, percent, &ranges, false};
+
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<SetCtx*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+
+        DWORD count = 0;
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
+        std::vector<PHYSICAL_MONITOR> mons(count);
+        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
+
+        for (DWORD i = 0; i < count; ++i) {
+            std::wstring curId = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
+            if (curId == *c->id) {
+                DWORD minB = 0, curB = 0, maxB = 100;
+                bool haveRange = false;
+                if (c->ranges) {
+                    auto it = c->ranges->find(curId);
+                    if (it != c->ranges->end() && it->second.second > it->second.first) {
+                        minB = it->second.first;
+                        maxB = it->second.second;
+                        haveRange = true;
+                    }
+                }
+                if (!haveRange) {
+                    if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                        haveRange = true;
+                    }
+                }
+                if (haveRange) {
+                    DWORD val = minB + ((maxB - minB) * static_cast<DWORD>(c->percent)) / 100;
+                    if (SetMonitorBrightness(mons[i].hPhysicalMonitor, val)) c->ok = true;
+                }
+                break;
+            }
+        }
+        DestroyPhysicalMonitors(count, mons.data());
+        return c->ok ? FALSE : TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.ok;
+}
+
+std::wstring FriendlyMonitorName(const wchar_t* deviceName, const wchar_t* physDesc, int index) {
+    auto isGeneric = [](const std::wstring& s) {
+        if (s.empty()) return true;
+        std::wstring low = s;
+        for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
+        return low.find(L"generic pnp") != std::wstring::npos ||
+               low.find(L"generic non-pnp") != std::wstring::npos ||
+               low.find(L"genel pnp") != std::wstring::npos ||
+               low == L"default monitor";
+    };
+
+    std::wstring desc = physDesc ? physDesc : L"";
+    while (!desc.empty() && std::iswspace(desc.front())) desc.erase(desc.begin());
+    while (!desc.empty() && std::iswspace(desc.back())) desc.pop_back();
+
+    if (isGeneric(desc) && deviceName && deviceName[0] != L'\0') {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (EnumDisplayDevicesW(deviceName, 0, &dd, 0) && dd.DeviceString[0] != L'\0') {
+            std::wstring alt = dd.DeviceString;
+            if (!isGeneric(alt)) desc = alt;
+        }
+    }
+
+    if (isGeneric(desc)) {
+        return std::wstring(Loc(L"Monitor ", L"Monitör ")) + std::to_wstring(index);
+    }
+    return desc;
+}
+
+class BrightnessWorker {
+public:
+    static BrightnessWorker& Instance() {
+        static BrightnessWorker inst;
+        return inst;
+    }
+
+    void Start(HWND hostHwnd) {
+        m_hostHwnd.store(hostHwnd);
+        EnsureStarted();
+        RequestRefresh();
+    }
+
+    void RequestRefresh() {
+        EnsureStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_refreshRequested = true;
+        }
+        if (m_wakeEvent) SetEvent(m_wakeEvent);
+    }
+
+    std::vector<SystemMedia::MonitorBrightnessInfo> GetMonitorList() {
+        EnsureStarted();
+        bool needRefresh = false;
+        std::vector<SystemMedia::MonitorBrightnessInfo> out;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            ULONGLONG now = GetTickCount64();
+            bool hasPending = m_pendingAllPercent.has_value() || !m_pendingMonitorPercents.empty();
+            if (!m_initialized) {
+                needRefresh = true;
+            } else if (!hasPending && (now - m_lastWriteTick) >= 1500 && (now - m_lastRefreshTick) >= 5000) {
+                needRefresh = true;
+            }
+            if (needRefresh) m_refreshRequested = true;
+
+            if (!m_monitors.empty()) {
+                out = m_monitors;
+            } else {
+                SystemMedia::MonitorBrightnessInfo fallback;
+                fallback.id = L"DEFAULT";
+                fallback.name = Loc(L"Display 1", L"Ekran 1");
+                fallback.brightnessPercent = std::clamp(m_cachedBrightness, 0, 100);
+                out.push_back(std::move(fallback));
+            }
+        }
+        if (needRefresh && m_wakeEvent) SetEvent(m_wakeEvent);
+        return out;
+    }
+
+    int GetBrightness() {
+        EnsureStarted();
+        bool needRefresh = false;
+        int pct = 75;
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            ULONGLONG now = GetTickCount64();
+            bool hasPending = m_pendingAllPercent.has_value() || !m_pendingMonitorPercents.empty();
+            if (!m_initialized) {
+                needRefresh = true;
+            } else if (!hasPending && (now - m_lastWriteTick) >= 1500 && (now - m_lastRefreshTick) >= 5000) {
+                needRefresh = true;
+            }
+            if (needRefresh) m_refreshRequested = true;
+            pct = m_cachedBrightness;
+        }
+        if (needRefresh && m_wakeEvent) SetEvent(m_wakeEvent);
+        return pct;
+    }
+
+    bool SetAll(int percent) {
+        percent = std::clamp(percent, 0, 100);
+        EnsureStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_cachedBrightness = percent;
+            g_cachedBrightness = percent;
+            for (auto& m : m_monitors) {
+                m.brightnessPercent = percent;
+            }
+            m_pendingMonitorPercents.clear();
+            m_pendingAllPercent = percent;
+            m_lastWriteTick = GetTickCount64();
+        }
+        if (m_wakeEvent) SetEvent(m_wakeEvent);
+        return true;
+    }
+
+    bool SetMonitor(const std::wstring& monitorId, int percent) {
+        percent = std::clamp(percent, 0, 100);
+        if (monitorId == L"DEFAULT") {
+            return SetAll(percent);
+        }
+        EnsureStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            m_cachedBrightness = percent;
+            g_cachedBrightness = percent;
+            for (auto& m : m_monitors) {
+                if (m.id == monitorId) {
+                    m.brightnessPercent = percent;
+                }
+            }
+            if (m_pendingAllPercent.has_value()) {
+                int allPct = *m_pendingAllPercent;
+                m_pendingAllPercent.reset();
+                for (const auto& m : m_monitors) {
+                    m_pendingMonitorPercents[m.id] = allPct;
+                }
+            }
+            m_pendingMonitorPercents[monitorId] = percent;
+            m_lastWriteTick = GetTickCount64();
+        }
+        if (m_wakeEvent) SetEvent(m_wakeEvent);
+        return true;
+    }
+
+    void Shutdown() {
+        m_hostHwnd.store(nullptr);
+        if (!m_started.exchange(false)) return;
+        if (m_stopEvent) SetEvent(m_stopEvent);
+        if (m_thread.joinable()) m_thread.join();
+        if (m_wakeEvent) { CloseHandle(m_wakeEvent); m_wakeEvent = nullptr; }
+        if (m_stopEvent) { CloseHandle(m_stopEvent); m_stopEvent = nullptr; }
+    }
+
+private:
+    void EnsureStarted() {
+        if (m_started.load()) return;
+        std::lock_guard<std::mutex> lock(m_initMtx);
+        if (m_started.load()) return;
+        m_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_started.store(true);
+        m_thread = std::thread([this]() { Run(); });
+    }
+
+    void QueryHardware(std::vector<SystemMedia::MonitorBrightnessInfo>& outList,
+                       std::map<std::wstring, std::pair<DWORD, DWORD>>& outRanges,
+                       bool& outHasLcd,
+                       bool& outHasDdc) {
+        outList.clear();
+        outRanges.clear();
+        outHasLcd = false;
+        outHasDdc = false;
+
+        int lcdPct = 0;
+        if (TryGetLcdBrightness(lcdPct)) {
+            outHasLcd = true;
+            SystemMedia::MonitorBrightnessInfo info;
+            info.id = L"LCD";
+            info.name = Loc(L"Internal Display", L"Dahili Ekran");
+            info.brightnessPercent = std::clamp(lcdPct, 0, 100);
+            info.isInternalLcd = true;
+            outList.push_back(std::move(info));
+        }
+
+        struct EnumCtx {
+            std::vector<SystemMedia::MonitorBrightnessInfo>* list;
+            std::map<std::wstring, std::pair<DWORD, DWORD>>* ranges;
+            bool* hasDdc;
+            int nextIdx;
+        };
+        EnumCtx ctx{&outList, &outRanges, &outHasDdc, static_cast<int>(outList.size()) + 1};
+
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+
+            DWORD count = 0;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
+            std::vector<PHYSICAL_MONITOR> mons(count);
+            if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
+
+            for (DWORD i = 0; i < count; ++i) {
+                DWORD minB = 0, curB = 0, maxB = 100;
+                if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                    *(c->hasDdc) = true;
+                    SystemMedia::MonitorBrightnessInfo info;
+                    info.id = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
+                    info.name = FriendlyMonitorName(mi.szDevice, mons[i].szPhysicalMonitorDescription, c->nextIdx++);
+                    info.brightnessPercent = std::clamp(static_cast<int>(((curB - minB) * 100) / (maxB - minB)), 0, 100);
+                    info.isInternalLcd = false;
+                    (*c->ranges)[info.id] = {minB, maxB};
+                    c->list->push_back(std::move(info));
+                }
+            }
+            DestroyPhysicalMonitors(count, mons.data());
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+    }
+
+    void Run() {
+        HANDLE waits[2] = {m_stopEvent, m_wakeEvent};
+        while (true) {
+            DWORD r = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
+
+            // Drain all pending writes first (coalescing rapid slider/wheel updates)
+            while (WaitForSingleObject(m_stopEvent, 0) != WAIT_OBJECT_0) {
+                std::optional<int> pendingAll;
+                std::map<std::wstring, int> pendingMonitors;
+                std::map<std::wstring, std::pair<DWORD, DWORD>> rangesCopy;
+                bool initialized = false;
+                bool hasLcd = false;
+                bool hasDdc = false;
+                bool doRefresh = false;
+                ULONGLONG writeTickBefore = 0;
+
+                {
+                    std::lock_guard<std::mutex> lock(m_mtx);
+                    initialized = m_initialized;
+                    hasLcd = m_hasLcd;
+                    hasDdc = m_hasDdc;
+                    rangesCopy = m_ddcRanges;
+                    if (m_pendingAllPercent.has_value()) {
+                        pendingAll = m_pendingAllPercent;
+                        m_pendingAllPercent.reset();
+                        m_pendingMonitorPercents.clear();
+                    } else if (!m_pendingMonitorPercents.empty()) {
+                        pendingMonitors.swap(m_pendingMonitorPercents);
+                    } else if (m_refreshRequested) {
+                        m_refreshRequested = false;
+                        doRefresh = true;
+                        writeTickBefore = m_lastWriteTick;
+                    } else {
+                        break;
+                    }
+                }
+
+                if (pendingAll.has_value()) {
+                    int pct = *pendingAll;
+                    if (!initialized || hasLcd) {
+                        TrySetLcdBrightness(pct);
+                    }
+                    if (!initialized || hasDdc) {
+                        TrySetDdcBrightnessFast(pct, rangesCopy);
+                    }
+                    continue;
+                }
+
+                if (!pendingMonitors.empty()) {
+                    for (const auto& [id, pct] : pendingMonitors) {
+                        if (WaitForSingleObject(m_stopEvent, 0) == WAIT_OBJECT_0) break;
+                        if (id == L"LCD") {
+                            TrySetLcdBrightness(pct);
+                        } else if (id == L"DEFAULT") {
+                            TrySetLcdBrightness(pct);
+                            TrySetDdcBrightnessFast(pct, rangesCopy);
+                        } else {
+                            TrySetSingleDdcBrightnessFast(id, pct, rangesCopy);
+                        }
+                    }
+                    continue;
+                }
+
+                if (doRefresh) {
+                    std::vector<SystemMedia::MonitorBrightnessInfo> freshList;
+                    std::map<std::wstring, std::pair<DWORD, DWORD>> freshRanges;
+                    bool freshHasLcd = false;
+                    bool freshHasDdc = false;
+                    QueryHardware(freshList, freshRanges, freshHasLcd, freshHasDdc);
+
+                    bool shouldNotify = false;
+                    int notifyPct = 75;
+                    {
+                        std::lock_guard<std::mutex> lock(m_mtx);
+                        bool wroteDuringRead = (m_lastWriteTick != writeTickBefore) ||
+                                               m_pendingAllPercent.has_value() ||
+                                               !m_pendingMonitorPercents.empty();
+                        if (!wroteDuringRead) {
+                            int newPct = freshList.empty() ? m_cachedBrightness : freshList[0].brightnessPercent;
+                            bool changed = !m_initialized || (newPct != m_cachedBrightness) ||
+                                           (freshList.size() != m_monitors.size());
+                            if (!changed) {
+                                for (size_t i = 0; i < freshList.size(); ++i) {
+                                    if (freshList[i].id != m_monitors[i].id ||
+                                        freshList[i].brightnessPercent != m_monitors[i].brightnessPercent ||
+                                        freshList[i].name != m_monitors[i].name) {
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            m_monitors = std::move(freshList);
+                            m_ddcRanges = std::move(freshRanges);
+                            m_hasLcd = freshHasLcd;
+                            m_hasDdc = freshHasDdc;
+                            m_cachedBrightness = newPct;
+                            g_cachedBrightness = newPct;
+                            m_initialized = true;
+                            m_lastRefreshTick = GetTickCount64();
+                            if (changed) {
+                                shouldNotify = true;
+                                notifyPct = m_cachedBrightness;
+                            }
+                        } else if (!m_initialized) {
+                            for (auto& m : freshList) {
+                                m.brightnessPercent = m_cachedBrightness;
+                            }
+                            m_monitors = std::move(freshList);
+                            m_ddcRanges = std::move(freshRanges);
+                            m_hasLcd = freshHasLcd;
+                            m_hasDdc = freshHasDdc;
+                            m_initialized = true;
+                            m_lastRefreshTick = GetTickCount64();
+                            shouldNotify = true;
+                            notifyPct = m_cachedBrightness;
+                        }
+                    }
+
+                    if (shouldNotify) {
+                        if (HWND hwnd = m_hostHwnd.load()) {
+                            PostMessageW(hwnd, WM_APP_BRIGHTNESS_CHANGED, static_cast<WPARAM>(notifyPct), 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    std::mutex m_initMtx;
+    std::mutex m_mtx;
+    std::atomic<HWND> m_hostHwnd{nullptr};
+    std::atomic<bool> m_started{false};
+    HANDLE m_wakeEvent = nullptr;
+    HANDLE m_stopEvent = nullptr;
+    std::thread m_thread;
+
+    std::vector<SystemMedia::MonitorBrightnessInfo> m_monitors;
+    std::map<std::wstring, std::pair<DWORD, DWORD>> m_ddcRanges;
+    bool m_initialized = false;
+    bool m_hasLcd = false;
+    bool m_hasDdc = false;
+    bool m_refreshRequested = false;
+    int m_cachedBrightness = 75;
+    ULONGLONG m_lastRefreshTick = 0;
+    ULONGLONG m_lastWriteTick = 0;
+    std::optional<int> m_pendingAllPercent;
+    std::map<std::wstring, int> m_pendingMonitorPercents;
+};
 
 std::wstring TrimStr(std::wstring s) {
     auto isSpace = [](wchar_t ch) { return std::iswspace(ch) != 0 || ch == L'\u200B'; };
@@ -1058,155 +1508,20 @@ bool ToggleAudioSessionMute(const std::wstring& sessionId) {
     return newMuted;
 }
 
-std::wstring FriendlyMonitorName(const wchar_t* deviceName, const wchar_t* physDesc, int index) {
-    auto isGeneric = [](const std::wstring& s) {
-        if (s.empty()) return true;
-        std::wstring low = s;
-        for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
-        return low.find(L"generic pnp") != std::wstring::npos ||
-               low.find(L"generic non-pnp") != std::wstring::npos ||
-               low.find(L"genel pnp") != std::wstring::npos ||
-               low == L"default monitor";
-    };
-
-    std::wstring desc = physDesc ? physDesc : L"";
-    while (!desc.empty() && std::iswspace(desc.front())) desc.erase(desc.begin());
-    while (!desc.empty() && std::iswspace(desc.back())) desc.pop_back();
-
-    if (isGeneric(desc) && deviceName && deviceName[0] != L'\0') {
-        DISPLAY_DEVICEW dd{};
-        dd.cb = sizeof(dd);
-        if (EnumDisplayDevicesW(deviceName, 0, &dd, 0) && dd.DeviceString[0] != L'\0') {
-            std::wstring alt = dd.DeviceString;
-            if (!isGeneric(alt)) desc = alt;
-        }
-    }
-
-    if (isGeneric(desc)) {
-        return std::wstring(Loc(L"Monitor ", L"Monitör ")) + std::to_wstring(index);
-    }
-    return desc;
-}
-
 std::vector<MonitorBrightnessInfo> GetMonitorBrightnessList() {
-    std::vector<MonitorBrightnessInfo> result;
-
-    int lcdPct = 0;
-    if (TryGetLcdBrightness(lcdPct)) {
-        MonitorBrightnessInfo info;
-        info.id = L"LCD";
-        info.name = Loc(L"Internal Display", L"Dahili Ekran");
-        info.brightnessPercent = std::clamp(lcdPct, 0, 100);
-        info.isInternalLcd = true;
-        result.push_back(std::move(info));
-    }
-
-    struct EnumCtx {
-        std::vector<MonitorBrightnessInfo>* list;
-        int nextIdx;
-    };
-    EnumCtx ctx{&result, static_cast<int>(result.size()) + 1};
-
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<EnumCtx*>(lp);
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
-
-        DWORD count = 0;
-        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
-        std::vector<PHYSICAL_MONITOR> mons(count);
-        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
-
-        for (DWORD i = 0; i < count; ++i) {
-            DWORD minB = 0, curB = 0, maxB = 100;
-            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-                MonitorBrightnessInfo info;
-                info.id = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
-                info.name = FriendlyMonitorName(mi.szDevice, mons[i].szPhysicalMonitorDescription, c->nextIdx++);
-                info.brightnessPercent = std::clamp(static_cast<int>(((curB - minB) * 100) / (maxB - minB)), 0, 100);
-                info.isInternalLcd = false;
-                c->list->push_back(std::move(info));
-            }
-        }
-        DestroyPhysicalMonitors(count, mons.data());
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
-
-    if (result.empty()) {
-        MonitorBrightnessInfo fallback;
-        fallback.id = L"DEFAULT";
-        fallback.name = Loc(L"Display 1", L"Ekran 1");
-        fallback.brightnessPercent = std::clamp(g_cachedBrightness, 0, 100);
-        result.push_back(std::move(fallback));
-    }
-
-    return result;
+    return BrightnessWorker::Instance().GetMonitorList();
 }
 
 bool SetMonitorBrightnessPercent(const std::wstring& monitorId, int percent) {
-    percent = std::clamp(percent, 0, 100);
-    g_cachedBrightness = percent;
-
-    if (monitorId == L"LCD") {
-        return TrySetLcdBrightness(percent);
-    }
-    if (monitorId == L"DEFAULT") {
-        bool okLcd = TrySetLcdBrightness(percent);
-        bool okDdc = TrySetDdcBrightness(percent);
-        return okLcd || okDdc;
-    }
-
-    struct SetCtx {
-        const std::wstring* id;
-        int percent;
-        bool ok;
-    };
-    SetCtx ctx{&monitorId, percent, false};
-
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
-        auto* c = reinterpret_cast<SetCtx*>(lp);
-        MONITORINFOEXW mi{};
-        mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
-
-        DWORD count = 0;
-        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
-        std::vector<PHYSICAL_MONITOR> mons(count);
-        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
-
-        for (DWORD i = 0; i < count; ++i) {
-            std::wstring curId = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
-            if (curId == *c->id) {
-                DWORD minB = 0, curB = 0, maxB = 100;
-                if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
-                    DWORD val = minB + ((maxB - minB) * static_cast<DWORD>(c->percent)) / 100;
-                    if (SetMonitorBrightness(mons[i].hPhysicalMonitor, val)) c->ok = true;
-                }
-                break;
-            }
-        }
-        DestroyPhysicalMonitors(count, mons.data());
-        return c->ok ? FALSE : TRUE;
-    }, reinterpret_cast<LPARAM>(&ctx));
-
-    return ctx.ok;
+    return BrightnessWorker::Instance().SetMonitor(monitorId, percent);
 }
 
 int GetBrightnessPercent() {
-    int pct = g_cachedBrightness;
-    if (TryGetLcdBrightness(pct) || TryGetDdcBrightness(pct)) {
-        g_cachedBrightness = std::clamp(pct, 0, 100);
-    }
-    return g_cachedBrightness;
+    return BrightnessWorker::Instance().GetBrightness();
 }
 
 bool SetBrightnessPercent(int percent) {
-    percent = std::clamp(percent, 0, 100);
-    g_cachedBrightness = percent;
-    bool okLcd = TrySetLcdBrightness(percent);
-    bool okDdc = TrySetDdcBrightness(percent);
-    return okLcd || okDdc;
+    return BrightnessWorker::Instance().SetAll(percent);
 }
 
 int AdjustBrightness(int deltaPercent) {
@@ -1216,46 +1531,81 @@ int AdjustBrightness(int deltaPercent) {
     return next;
 }
 
+void StartBrightnessMonitor(HWND hostHwnd) {
+    BrightnessWorker::Instance().Start(hostHwnd);
+}
+
+void RefreshBrightnessAsync() {
+    BrightnessWorker::Instance().RequestRefresh();
+}
+
+static std::mutex g_activeMediaCacheMtx;
+static ActiveMediaInfo g_activeMediaCache;
+static ULONGLONG g_activeMediaCacheTick = 0;
+
 void MediaPlayPause() {
+    {
+        std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_activeMediaCacheTick = 0;
+    }
     SmtcWorker::Instance().Invalidate();
     SendMediaKey(VK_MEDIA_PLAY_PAUSE);
 }
 
 void MediaNextTrack() {
+    {
+        std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_activeMediaCacheTick = 0;
+    }
     SmtcWorker::Instance().Invalidate();
     SendMediaKey(VK_MEDIA_NEXT_TRACK);
 }
 
 void MediaPrevTrack() {
+    {
+        std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_activeMediaCacheTick = 0;
+    }
     SmtcWorker::Instance().Invalidate();
     SendMediaKey(VK_MEDIA_PREV_TRACK);
 }
 
 ActiveMediaInfo GetActiveMediaInfo() {
+    {
+        std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        if (g_activeMediaCacheTick != 0 && (GetTickCount64() - g_activeMediaCacheTick) < 250) {
+            return g_activeMediaCache;
+        }
+    }
+
     // 1. Windows System Media Transport Controls (background browser tabs, minimized Spotify, UWP/Win32 players + cover art)
     ActiveMediaInfo info = SmtcWorker::Instance().GetInfo();
-    if (info.hasMedia) return info;
-
-    // 2. Core Audio active render session fallback (apps playing audio without SMTC)
-    std::wstring title = TryGetCoreAudioActiveMediaTitle();
-    if (!title.empty()) {
-        info.hasMedia = true;
-        info.isPlaying = true;
-        info.title = std::move(title);
-        return info;
+    if (!info.hasMedia) {
+        // 2. Core Audio active render session fallback (apps playing audio without SMTC)
+        std::wstring title = TryGetCoreAudioActiveMediaTitle();
+        if (!title.empty()) {
+            info.hasMedia = true;
+            info.isPlaying = true;
+            info.title = std::move(title);
+        } else {
+            // 3. Window title fallback (including minimized known players)
+            title = TryGetWindowFallbackMediaTitle();
+            if (!title.empty()) {
+                info.hasMedia = true;
+                info.isPlaying = false;
+                info.title = std::move(title);
+            } else {
+                info.hasMedia = false;
+                info.title = Loc(L"No Active Media", L"Aktif Medya Yok");
+            }
+        }
     }
 
-    // 3. Window title fallback (including minimized known players)
-    title = TryGetWindowFallbackMediaTitle();
-    if (!title.empty()) {
-        info.hasMedia = true;
-        info.isPlaying = false;
-        info.title = std::move(title);
-        return info;
+    {
+        std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_activeMediaCache = info;
+        g_activeMediaCacheTick = GetTickCount64();
     }
-
-    info.hasMedia = false;
-    info.title = Loc(L"No Active Media", L"Aktif Medya Yok");
     return info;
 }
 
@@ -1274,6 +1624,7 @@ std::wstring GetActiveMediaTitle() {
 
 void Shutdown() {
     VolumeMonitor::Instance().Stop();
+    BrightnessWorker::Instance().Shutdown();
     SmtcWorker::Instance().Shutdown();
 }
 

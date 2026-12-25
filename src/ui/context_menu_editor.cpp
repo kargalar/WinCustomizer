@@ -1,5 +1,6 @@
 #include "ui/context_menu_editor.h"
 #include "core/i18n.h"
+#include "core/shell_extensions.h"
 #include "core/theme.h"
 #include "core/ui_tooltip.h"
 #include "core/win_utils.h"
@@ -43,6 +44,8 @@ enum InspZoneId : int {
     IZ_TARGET_AUX,   // Browse or Capture Hotkey
     IZ_RUN_ADMIN,
     IZ_HIDE_WIN,
+    IZ_SHELL_AUTO_ADD,
+    IZ_SHELL_RESCAN,
     // Group inspector zones
     IZ_GRP_TOGGLE_ENABLED,
     IZ_GRP_DELETE,
@@ -203,6 +206,8 @@ void ContextMenuEditor::SetBounds(int xPx, int yPx, int wPx, int hPx) {
 
 void ContextMenuEditor::Show() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    ContextMenuConfig::Instance().SyncShellExtensions(true);
+    m_shellIconCache.clear();
     if (m_editExtensions) SendMessageW(m_editExtensions, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"All or .png, .jpg, !.exe", L"Tümü veya .png, .jpg, !.exe")));
     if (m_editTarget) SendMessageW(m_editTarget, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Program path, command, or URL...", L"Program yolu, komut veya URL...")));
     if (m_editArgs) SendMessageW(m_editArgs, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"e.g., \"{path}\"", L"Örn: \"{path}\"")));
@@ -281,6 +286,21 @@ void ContextMenuEditor::CreateEditorControls() {
     LayoutEditorControls();
 }
 
+ID2D1Bitmap* ContextMenuEditor::GetShellIconBitmap(const std::wstring& entryId) {
+    auto it = m_shellIconCache.find(entryId);
+    if (it != m_shellIconCache.end()) {
+        return it->second.Get();
+    }
+    const DiscoveredShellExt* ext = ShellExtensions::FindById(entryId);
+    ComPtr<ID2D1Bitmap> bmp;
+    if (ext && !ext->iconSpec.empty()) {
+        bmp = m_d2d.CreateBitmapFromIconSpec(ext->iconSpec);
+    }
+    ID2D1Bitmap* raw = bmp.Get();
+    m_shellIconCache.emplace(entryId, std::move(bmp));
+    return raw;
+}
+
 std::vector<size_t> ContextMenuEditor::BuildFilteredIndices() const {
     const auto& entries = ContextMenuConfig::Instance().Entries();
     std::vector<size_t> out;
@@ -296,6 +316,8 @@ std::vector<size_t> ContextMenuEditor::BuildFilteredIndices() const {
         } else if (m_filterMode == 3 && (e.scope & CTX_SCOPE_BACKGROUND)) {
             out.push_back(i);
         } else if (m_filterMode == 4 && e.kind == CtxItemKind::Custom) {
+            out.push_back(i);
+        } else if (m_filterMode == 5 && e.kind == CtxItemKind::ShellExt) {
             out.push_back(i);
         }
     }
@@ -553,16 +575,17 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     float bottom = std::max(top + 120.0f, sz.height - 12.0f);
 
     // Filter pills above left list
-    const wchar_t* filterNames[5] = {
+    const wchar_t* filterNames[6] = {
         Loc(L"All", L"Tümü"),
         Loc(L"File", L"Dosya"),
         Loc(L"Folder", L"Klasör"),
         Loc(L"Empty", L"Boş"),
-        Loc(L"Custom", L"Özel")
+        Loc(L"Custom", L"Özel"),
+        Loc(L"Apps", L"Program")
     };
     float fx = 14.0f;
-    float pillW = (listW - 16.0f) / 5.0f;
-    for (int i = 0; i < 5; ++i) {
+    float pillW = (listW - 20.0f) / 6.0f;
+    for (int i = 0; i < 6; ++i) {
         m_filterBtns[i] = D2D1::RectF(fx, top, fx + pillW, top + 24.0f);
         bool act = (m_filterMode == i);
         bool hov = (m_hoverFilter == i);
@@ -655,8 +678,16 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
             COLORREF itemClrRef = 0;
             D2D1_COLOR_F itemClr = ResolveEffectiveItemColorD2D(e, hasItemClr, itemClrRef);
             D2D1_COLOR_F iconClr = !effEnabled ? Theme::TextMuted : (hasItemClr ? itemClr : Theme::TextSecondary);
-            m_d2d.DrawTextStr(icon, D2D1::RectF(r.left + 40.0f, r.top, r.left + 60.0f, r.bottom),
-                              m_d2d.FontIcon(), iconClr, DWRITE_TEXT_ALIGNMENT_CENTER);
+            ID2D1Bitmap* shellBmp = (e.kind == CtxItemKind::ShellExt && (e.iconGlyph.empty() || e.iconGlyph == L"\uE74C"))
+                                        ? GetShellIconBitmap(e.id) : nullptr;
+            if (shellBmp) {
+                float cy = (r.top + r.bottom) * 0.5f;
+                rt->DrawBitmap(shellBmp, D2D1::RectF(r.left + 42.0f, cy - 8.0f, r.left + 58.0f, cy + 8.0f),
+                               effEnabled ? 1.0f : 0.45f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                m_d2d.DrawTextStr(icon, D2D1::RectF(r.left + 40.0f, r.top, r.left + 60.0f, r.bottom),
+                                  m_d2d.FontIcon(), iconClr, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
 
             float rightEdge = r.right - 6.0f;
             auto drawMiniBadge = [&](const std::wstring& txt, D2D1_COLOR_F fill, D2D1_COLOR_F fg) {
@@ -682,6 +713,8 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
             }
             if (e.kind == CtxItemKind::Custom) {
                 drawMiniBadge(Loc(L"Custom", L"Özel"), Theme::AccentSoft, Theme::AccentHover);
+            } else if (e.kind == CtxItemKind::ShellExt) {
+                drawMiniBadge(Loc(L"App", L"Program"), D2D1::ColorF(Theme::Success.r, Theme::Success.g, Theme::Success.b, 0.16f), Theme::Success);
             }
 
             std::wstring title = e.label.empty() ? ContextMenuConfig::BuiltInDefaultLabel(e.id) : e.label;
@@ -942,7 +975,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
                       m_d2d.FontHeading(), Theme::TextPrimary);
 
     float hdrRight = m_inspRect.right - pad;
-    if (e.kind != CtxItemKind::BuiltIn) {
+    if (e.kind != CtxItemKind::BuiltIn && e.kind != CtxItemKind::ShellExt) {
         D2D1_RECT_F delBtn = D2D1::RectF(hdrRight - 30.0f, m_inspRect.top + 11.0f, hdrRight, m_inspRect.top + 35.0f);
         m_d2d.DrawButton(delBtn, L"✕", false, m_hoverInspZone == IZ_DELETE);
         m_inspZones.push_back({IZ_DELETE, delBtn});
@@ -1156,6 +1189,36 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
                                   L"Değişkenler: {path}  {dir}  {parent}  {name}  {stem}  {ext}  {paths}"),
                               D2D1::RectF(ix, y, ix + iw, y + 20.0f), m_d2d.FontMono(), Theme::TextMuted);
             y += 24.0f;
+        } else if (e.kind == CtxItemKind::ShellExt) {
+            m_d2d.DrawLine(ix, y + 4.0f, ix + iw, y + 4.0f, Theme::BorderSubtle, 1.0f);
+            y += 14.0f;
+
+            const DiscoveredShellExt* ext = ShellExtensions::FindById(e.id);
+            std::wstring kindTxt = (ext && ext->kind == ShellExtKind::ComHandler)
+                                       ? Loc(L"Windows Shell Extension (COM Handler — supports dynamic submenus like 7-Zip)",
+                                             L"Windows Kabuk Eklentisi (COM — 7-Zip gibi dinamik alt menüleri destekler)")
+                                       : Loc(L"Windows Registered App Command (Registry Shell Verb)",
+                                             L"Windows Kayıtlı Program Komutu (Kayıt Defteri Shell Komutu)");
+            m_d2d.DrawTextStr(kindTxt, D2D1::RectF(ix, y, ix + iw, y + 20.0f), m_d2d.FontSmall(), Theme::Success);
+            y += 22.0f;
+
+            if (ext && !ext->sourceInfo.empty()) {
+                std::wstring srcTxt = std::wstring(Loc(L"Source: ", L"Kaynak: ")) + ext->sourceInfo;
+                m_d2d.DrawTextStr(srcTxt, D2D1::RectF(ix, y, ix + iw, y + 18.0f), m_d2d.FontMono(), Theme::TextMuted);
+                y += 24.0f;
+            }
+
+            drawChip(IZ_SHELL_AUTO_ADD, D2D1::RectF(ix, y, ix + iw, y + 28.0f),
+                     Loc(L"Automatically add newly installed programs to menu",
+                         L"Yeni yüklenen programların sağ tık seçeneklerini otomatik ekle"),
+                     ctxCfg.AutoAddShellExtensions());
+            y += 36.0f;
+
+            D2D1_RECT_F scanBtn = D2D1::RectF(ix, y, ix + iw, y + 30.0f);
+            m_d2d.DrawButton(scanBtn, Loc(L"Rescan Installed Programs", L"Yüklü Programları Yeniden Tara"),
+                             false, m_hoverInspZone == IZ_SHELL_RESCAN);
+            m_inspZones.push_back({IZ_SHELL_RESCAN, scanBtn});
+            y += 38.0f;
         }
     }
 
@@ -1391,7 +1454,7 @@ void ContextMenuEditor::HandleMouseMove(float x, float y) {
     for (int i = 0; i < 2; ++i) if (PtIn(m_tabBtns[i], x, y)) hTab = i;
     for (int i = 0; i < 4; ++i) if (PtIn(m_topBtns[i], x, y)) hTop = i;
     if (m_activeTab == 0) {
-        for (int i = 0; i < 5; ++i) if (PtIn(m_filterBtns[i], x, y)) hFilt = i;
+        for (int i = 0; i < 6; ++i) if (PtIn(m_filterBtns[i], x, y)) hFilt = i;
         if (PtIn(m_listRect, x, y)) {
             for (size_t vi = 0; vi < m_rowRects.size(); ++vi) {
                 if (PtIn(m_rowRects[vi].row, x, y)) {
@@ -1634,7 +1697,7 @@ void ContextMenuEditor::HandleMouseUp(float x, float y) {
         }
 
         // Filter pills
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             if (PtIn(m_filterBtns[i], x, y)) {
                 m_filterMode = i;
                 m_listScrollY = 0.0f;
@@ -1875,6 +1938,14 @@ void ContextMenuEditor::HandleMouseUp(float x, float y) {
                 case IZ_HIDE_WIN:
                     e.hideWindow = !e.hideWindow;
                     cfg.Save();
+                    break;
+                case IZ_SHELL_AUTO_ADD:
+                    cfg.SetAutoAddShellExtensions(!cfg.AutoAddShellExtensions());
+                    break;
+                case IZ_SHELL_RESCAN:
+                    cfg.SyncShellExtensions(true);
+                    m_shellIconCache.clear();
+                    SyncControlsToSelection();
                     break;
                 }
                 InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -2151,7 +2222,7 @@ void ContextMenuEditor::HandleRightClick(float x, float y, POINT screenPt) {
             OpenItemColorPicker(idx, itemAnchor);
         }});
 
-        if (e.kind != CtxItemKind::BuiltIn) {
+        if (e.kind != CtxItemKind::BuiltIn && e.kind != CtxItemKind::ShellExt) {
             menu.push_back(DarkMenuItem::Separator());
             menu.push_back({Loc(L"Duplicate", L"Çoğalt"), L"", L"\uE8C8", false, false, false, true, [this, idx]() {
                 size_t dup = ContextMenuConfig::Instance().DuplicateEntry(idx);
@@ -2471,6 +2542,26 @@ void ContextMenuEditor::OpenResetMenu(const D2D1_RECT_F& anchorRect) {
     ClientToScreen(m_hwnd, &pt);
 
     std::vector<DarkMenuItem> menu;
+    auto& ctxCfg = ContextMenuConfig::Instance();
+    menu.push_back({Loc(L"Scan Installed Programs", L"Yüklü Programları Tara"), L"", L"\uE72C", false, true, false, true, [this]() {
+        ContextMenuConfig::Instance().SyncShellExtensions(true);
+        SyncControlsToSelection();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }});
+    {
+        DarkMenuItem autoItem;
+        autoItem.label = Loc(L"Auto-Add New Programs", L"Yeni Programları Otomatik Ekle");
+        autoItem.iconGlyph = L"\uE74C";
+        autoItem.isToggle = true;
+        autoItem.isChecked = ctxCfg.AutoAddShellExtensions();
+        autoItem.action = [this]() {
+            auto& c = ContextMenuConfig::Instance();
+            c.SetAutoAddShellExtensions(!c.AutoAddShellExtensions());
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        };
+        menu.push_back(std::move(autoItem));
+    }
+    menu.push_back(DarkMenuItem::Separator());
     menu.push_back({Loc(L"Reset Groups to Default", L"Grupları Varsayılana Döndür"), L"", L"\uE8F1", false, false, false, true, [this]() {
         ContextMenuConfig::Instance().ResetGroupsToDefault();
         SyncControlsToSelection();

@@ -1,4 +1,5 @@
 ﻿#include "ui/media_flyout.h"
+#include "ui/custom_taskbar.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/system_media.h"
@@ -101,8 +102,18 @@ void MediaFlyout::PresentOsd(FlyoutMode mode) {
     int x = (mi.rcWork.left + mi.rcWork.right - pxW) / 2;
     int y = GetSafeBottomEdge(mi, scale) - pxH - WinUtils::Scale(kBottomOffsetDip, scale);
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    m_d2d.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH));
+    bool alreadyVisible = (IsWindowVisible(m_hwnd) != FALSE);
+    bool geomChanged = !alreadyVisible || x != m_osdLastX || y != m_osdLastY || pxW != m_osdLastW || pxH != m_osdLastH;
+    if (geomChanged) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (pxW != m_osdLastW || pxH != m_osdLastH) {
+            m_d2d.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH));
+        }
+        m_osdLastX = x;
+        m_osdLastY = y;
+        m_osdLastW = pxW;
+        m_osdLastH = pxH;
+    }
     InvalidateRect(m_hwnd, nullptr, FALSE);
     ResetOsdAutoHideTimer();
 }
@@ -121,9 +132,25 @@ void MediaFlyout::ShowVolume() {
 
 void MediaFlyout::ShowBrightness() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
+    bool alreadyShowingBrightness = (m_hwnd && IsWindowVisible(m_hwnd) && m_mode == FlyoutMode::Brightness);
     m_monitors = SystemMedia::GetMonitorBrightnessList();
     PresentOsd(FlyoutMode::Brightness);
-    ShowMediaIfActive();
+    if (!alreadyShowingBrightness) {
+        ShowMediaIfActive();
+    }
+}
+
+void MediaFlyout::OnBrightnessListUpdated() {
+    if (!m_hwnd || !IsWindowVisible(m_hwnd) || m_mode != FlyoutMode::Brightness || m_dragMode == 2) {
+        return;
+    }
+    size_t prevCount = m_monitors.size();
+    m_monitors = SystemMedia::GetMonitorBrightnessList();
+    if (m_monitors.size() != prevCount) {
+        PresentOsd(FlyoutMode::Brightness);
+    } else {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void MediaFlyout::ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph) {
@@ -244,6 +271,7 @@ void MediaFlyout::UpdateMonitorBrightnessFromX(int index, float x) {
     if (pct != m_monitors[index].brightnessPercent) {
         m_monitors[index].brightnessPercent = pct;
         SystemMedia::SetMonitorBrightnessPercent(m_monitors[index].id, pct);
+        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::GetBrightnessPercent());
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }

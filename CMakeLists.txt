@@ -9,7 +9,7 @@ add_executable(WinCustomizer WIN32
     src/main.cpp
     src/core/config.cpp
     src/core/context_menu_config.cpp
-    src/core/context_menu_config.cpp
+    src/core/shell_extensions.cpp
     src/core/explorer_store.cpp
     src/core/system_media.cpp
     src/core/win_utils.cpp
@@ -98,5 +98,6 @@ target_link_libraries(WinCustomizer PRIVATE
     iphlpapi
     pdh
     rstrtmgr
+    version
     windowsapp
 )

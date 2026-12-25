@@ -1,6 +1,7 @@
 #include "core/context_menu_config.h"
 #include "core/config.h"
 #include "core/i18n.h"
+#include "core/shell_extensions.h"
 #include "core/win_utils.h"
 #include "modules/shortcut_manager.h"
 #include <algorithm>
@@ -427,6 +428,7 @@ void ContextMenuConfig::Load() {
         // First time: initialize from built-in defaults and persist
         BuildDefaultEntries(false);
         Save();
+        SyncShellExtensions(true);
         return;
     }
 
@@ -434,6 +436,7 @@ void ContextMenuConfig::Load() {
 
     m_hasDividerColor = GetPrivateProfileIntW(L"Meta", L"HasDividerColor", 0, path.c_str()) != 0;
     m_dividerColor = static_cast<uint32_t>(GetPrivateProfileIntW(L"Meta", L"DividerColor", 0, path.c_str()));
+    m_autoAddShellExtensions = GetPrivateProfileIntW(L"Meta", L"AutoAddShellExtensions", 1, path.c_str()) != 0;
 
     m_groups.clear();
     int grpCount = GetPrivateProfileIntW(L"Meta", L"GroupCount", 0, path.c_str());
@@ -478,7 +481,7 @@ void ContextMenuConfig::Load() {
         if (e.id.empty()) continue;
 
         int rawKind = GetPrivateProfileIntW(sec.c_str(), L"Kind", 0, path.c_str());
-        e.kind = static_cast<CtxItemKind>(std::clamp(rawKind, 0, 2));
+        e.kind = static_cast<CtxItemKind>(std::clamp(rawKind, 0, 3));
         e.enabled = GetPrivateProfileIntW(sec.c_str(), L"Enabled", 1, path.c_str()) != 0;
         e.label = ReadIniStr(sec.c_str(), L"Label", L"", path);
         e.iconGlyph = ReadIniStr(sec.c_str(), L"Icon", L"", path);
@@ -492,6 +495,9 @@ void ContextMenuConfig::Load() {
             needsSave = true;
         } else if (e.kind == CtxItemKind::Custom && IsCorruptedGlyph(e.iconGlyph)) {
             e.iconGlyph = L"\uE756";
+            needsSave = true;
+        } else if (e.kind == CtxItemKind::ShellExt && IsCorruptedGlyph(e.iconGlyph)) {
+            e.iconGlyph = L"\uE74C";
             needsSave = true;
         }
         e.scope = static_cast<uint32_t>(GetPrivateProfileIntW(sec.c_str(), L"Scope", static_cast<int>(CTX_SCOPE_ALL), path.c_str()));
@@ -548,6 +554,7 @@ void ContextMenuConfig::Load() {
     if (needsSave) {
         Save();
     }
+    SyncShellExtensions(true);
 }
 
 void ContextMenuConfig::Save() const {
@@ -561,6 +568,7 @@ void ContextMenuConfig::Save() const {
     WritePrivateProfileStringW(L"Meta", L"ItemCount", std::to_wstring(m_entries.size()).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Meta", L"HasDividerColor", m_hasDividerColor ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Meta", L"DividerColor", std::to_wstring(m_dividerColor).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Meta", L"AutoAddShellExtensions", m_autoAddShellExtensions ? L"1" : L"0", path.c_str());
 
     for (size_t i = 0; i < m_groups.size(); ++i) {
         std::wstring sec = L"Group_" + std::to_wstring(i);
@@ -622,10 +630,19 @@ void ContextMenuConfig::ResetToDefaults(bool keepCustomItems) {
         m_entries.push_back(std::move(c));
     }
     Save();
+    SyncShellExtensions(true);
 }
 
 void ContextMenuConfig::ResetGroupsToDefault() {
     BuildDefaultGroups();
+    bool hasShellExt = false;
+    for (const auto& e : m_entries) {
+        if (e.kind == CtxItemKind::ShellExt) { hasShellExt = true; break; }
+    }
+    std::wstring appsGrp = Loc(L"Apps", L"Uygulamalar");
+    if (hasShellExt) {
+        EnsureGroup(appsGrp, L"\uE74C", false, true);
+    }
     for (auto& e : m_entries) {
         if (e.kind == CtxItemKind::BuiltIn) {
             e.group.clear();
@@ -635,6 +652,8 @@ void ContextMenuConfig::ResetGroupsToDefault() {
                     break;
                 }
             }
+        } else if (e.kind == CtxItemKind::ShellExt) {
+            e.group = appsGrp;
         } else if (e.group.empty() || !HasGroup(e.group)) {
             e.group = m_groups.empty() ? L"" : m_groups.front().name;
         }
@@ -642,6 +661,86 @@ void ContextMenuConfig::ResetGroupsToDefault() {
     m_hasDividerColor = false;
     m_dividerColor = 0;
     Save();
+}
+
+void ContextMenuConfig::SetAutoAddShellExtensions(bool enabled) {
+    m_autoAddShellExtensions = enabled;
+    Save();
+}
+
+int ContextMenuConfig::SyncShellExtensions(bool forceRescan) {
+    ULONGLONG now = GetTickCount64();
+    if (!forceRescan) {
+        if (m_lastStampCheckTick != 0 && (now - m_lastStampCheckTick) < 3000) {
+            return 0;
+        }
+        m_lastStampCheckTick = now;
+        uint64_t stamp = ShellExtensions::ComputeRegistryStamp();
+        if (stamp == m_lastShellRegStamp && m_lastShellRegStamp != 0) {
+            return 0;
+        }
+        m_lastShellRegStamp = stamp;
+    } else {
+        m_lastStampCheckTick = now;
+        m_lastShellRegStamp = ShellExtensions::ComputeRegistryStamp();
+    }
+
+    auto discovered = ShellExtensions::DiscoverAll();
+
+    std::set<std::wstring> activeIds;
+    for (const auto& d : discovered) {
+        activeIds.insert(d.id);
+    }
+
+    bool changed = false;
+
+    // Remove uninstalled programs that are no longer registered in Windows
+    size_t beforeCount = m_entries.size();
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(), [&](const CtxMenuEntry& e) {
+        return e.kind == CtxItemKind::ShellExt && activeIds.find(e.id) == activeIds.end();
+    }), m_entries.end());
+    if (m_entries.size() != beforeCount) {
+        changed = true;
+    }
+
+    int addedCount = 0;
+    std::wstring appsGroupName = Loc(L"Apps", L"Uygulamalar");
+    // Preserve existing Apps/Uygulamalar group name if user already has one in the other language
+    if (HasGroup(L"Uygulamalar")) appsGroupName = L"Uygulamalar";
+    else if (HasGroup(L"Apps")) appsGroupName = L"Apps";
+
+    for (const auto& d : discovered) {
+        auto it = std::find_if(m_entries.begin(), m_entries.end(), [&](const CtxMenuEntry& e) {
+            return e.kind == CtxItemKind::ShellExt && e.id == d.id;
+        });
+        if (it != m_entries.end()) {
+            if (it->label.empty()) {
+                it->label = d.displayName;
+                changed = true;
+            }
+            continue;
+        }
+
+        EnsureGroup(appsGroupName, L"\uE74C", false, true);
+
+        CtxMenuEntry ne;
+        ne.id = d.id;
+        ne.kind = CtxItemKind::ShellExt;
+        ne.enabled = m_autoAddShellExtensions;
+        ne.label = d.displayName;
+        ne.iconGlyph = L"\uE74C";
+        ne.group = appsGroupName;
+        ne.scope = (d.scope != CTX_SCOPE_NONE) ? d.scope : CTX_SCOPE_SELECTION;
+        ne.location = CTX_LOC_ALL;
+        m_entries.push_back(std::move(ne));
+        ++addedCount;
+        changed = true;
+    }
+
+    if (changed) {
+        Save();
+    }
+    return addedCount;
 }
 
 std::wstring ContextMenuConfig::GenerateUniqueId(const std::wstring& prefix) const {
@@ -693,8 +792,8 @@ size_t ContextMenuConfig::AddSeparator(const std::wstring& group, uint32_t scope
 size_t ContextMenuConfig::DuplicateEntry(size_t index) {
     if (index >= m_entries.size()) return index;
     CtxMenuEntry copy = m_entries[index];
-    if (copy.kind == CtxItemKind::BuiltIn) {
-        return index; // Built-in items cannot be duplicated
+    if (copy.kind == CtxItemKind::BuiltIn || copy.kind == CtxItemKind::ShellExt) {
+        return index; // Built-in and shell extension items cannot be duplicated
     }
     copy.id = GenerateUniqueId(copy.kind == CtxItemKind::Separator ? L"sep_" : L"custom_");
     if (copy.kind == CtxItemKind::Custom && !copy.label.empty()) {
@@ -708,7 +807,7 @@ size_t ContextMenuConfig::DuplicateEntry(size_t index) {
 
 void ContextMenuConfig::RemoveEntry(size_t index) {
     if (index >= m_entries.size()) return;
-    if (m_entries[index].kind == CtxItemKind::BuiltIn) return;
+    if (m_entries[index].kind == CtxItemKind::BuiltIn || m_entries[index].kind == CtxItemKind::ShellExt) return;
     m_entries.erase(m_entries.begin() + static_cast<ptrdiff_t>(index));
     Save();
 }

@@ -2,6 +2,7 @@
 #include "core/context_menu_config.h"
 #include "core/d2d_renderer.h"
 #include "core/scroll_helper.h"
+#include <map>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -43,11 +44,13 @@ private:
     void OpenExtPresetPicker(const D2D1_RECT_F& anchorRect);
     void OpenResetMenu(const D2D1_RECT_F& anchorRect);
     void RenameEntryWithDialog(size_t entryIdx);
+    ID2D1Bitmap* GetShellIconBitmap(const std::wstring& entryId);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     HWND m_hwnd = nullptr;
     D2DRenderer m_d2d;
+    std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_shellIconCache;
 
     int m_activeTab = 0; // 0 = Menü Öğeleri, 1 = Gruplar
     int m_hoverTab = -1;
@@ -117,7 +120,7 @@ private:
 
     D2D1_RECT_F m_tabBtns[2]{};
     D2D1_RECT_F m_topBtns[4]{};
-    D2D1_RECT_F m_filterBtns[5]{};
+    D2D1_RECT_F m_filterBtns[6]{};
     D2D1_RECT_F m_listRect{};
     D2D1_RECT_F m_inspRect{};
 };
