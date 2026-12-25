@@ -14,6 +14,7 @@
 #include "core/i18n.h"
 #include "core/theme.h"
 #include "core/ui_tooltip.h"
+#include "core/updater.h"
 #include "core/win_utils.h"
 #include "modules/file_locksmith.h"
 #include "modules/monitor_switcher.h"
@@ -23,9 +24,11 @@
 #include <algorithm>
 #include <iomanip>
 #include <sstream>
+#include <thread>
 
 namespace {
 constexpr UINT_PTR kTimerMemRefresh = 1;
+constexpr UINT WM_APP_UPDATE_CHECK_DONE = WM_APP + 220;
 
 constexpr int kSwatchCount = 10;
 constexpr COLORREF kSwatches[kSwatchCount] = {
@@ -268,6 +271,8 @@ enum ZoneId {
 
     Z_SYS_AUTOSTART = 500,
     Z_SYS_START_MIN,
+    Z_SYS_AUTO_UPDATE,
+    Z_SYS_CHECK_UPDATE,
     Z_SYS_NUMLOCK_NEXT,
     Z_SYS_TRIM_MEM,
     Z_SYS_LANG_EN,
@@ -2099,7 +2104,7 @@ void ControlCenter::Paint() {
     case TAB_SYSTEM:
     // CARD 4: System & General Settings
     {
-        float cardH = 204.0f;
+        float cardH = 240.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, Theme::BorderSubtle, 1.0f);
@@ -2129,8 +2134,9 @@ void ControlCenter::Paint() {
 
         drawSubToggleRow(card.left + 12.0f, card.top + 90.0f, w - 24.0f, Loc(L"Start automatically with Windows", L"Windows açılışında otomatik başlat"), cfg.startWithWindows, Z_SYS_AUTOSTART, true);
         drawSubToggleRow(card.left + 12.0f, card.top + 126.0f, w - 24.0f, Loc(L"Start minimized to system tray", L"Sistem tepsisinde küçültülmüş başlat"), cfg.startMinimizedToTray, Z_SYS_START_MIN, true);
+        drawSubToggleRow(card.left + 12.0f, card.top + 162.0f, w - 24.0f, Loc(L"Check & install updates automatically on startup", L"Başlangıçta güncellemeleri otomatik kontrol et ve yükle"), cfg.autoUpdateOnStartup, Z_SYS_AUTO_UPDATE, true);
 
-        float nlY = card.top + 164.0f;
+        float nlY = card.top + 200.0f;
         m_d2d.DrawTextStr(Loc(L"NumLock state on Windows startup:", L"Bilgisayar açılırken NumLock durumu:"),
                           D2D1::RectF(card.left + 22.0f, nlY, card.right - 160.0f, nlY + 28.0f),
                           m_d2d.FontBody(), Theme::TextPrimary);
@@ -2140,6 +2146,43 @@ void ControlCenter::Paint() {
         m_zones.push_back({Z_SYS_NUMLOCK_NEXT, nlBtn});
 
         y += cardH + 14.0f;
+
+        // CARD 5: Software Updates
+        float updH = 88.0f;
+        D2D1_RECT_F updCard = D2D1::RectF(pad, y, pad + w, y + updH);
+        m_d2d.FillRoundRect(updCard, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(updCard, 12.0f, Theme::BorderSubtle, 1.0f);
+
+        std::wstring verTitle = std::wstring(Loc(L"Software Updates", L"Yazılım Güncellemeleri")) +
+                                L"  \u2022  v" + Updater::GetCurrentVersion();
+        m_d2d.DrawTextStr(verTitle,
+                          D2D1::RectF(updCard.left + 18.0f, updCard.top + 14.0f, updCard.right - 220.0f, updCard.top + 38.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+
+        std::wstring updSub = m_updateStatusText.empty()
+            ? Loc(L"Updates are fetched directly from GitHub Releases.", L"Güncellemeler doğrudan GitHub Releases üzerinden indirilir.")
+            : m_updateStatusText;
+        D2D1_COLOR_F subColor = m_updateAvailable ? Theme::Success : Theme::TextSecondary;
+        m_d2d.DrawTextStr(updSub,
+                          D2D1::RectF(updCard.left + 18.0f, updCard.top + 44.0f, updCard.right - 220.0f, updCard.top + 72.0f),
+                          m_d2d.FontSmall(), subColor);
+
+        D2D1_RECT_F updBtn = D2D1::RectF(updCard.right - 210.0f, updCard.top + 26.0f, updCard.right - 14.0f, updCard.top + 60.0f);
+        std::wstring updBtnLabel;
+        if (m_updateChecking) {
+            updBtnLabel = Loc(L"Checking...", L"Kontrol ediliyor...");
+        } else if (m_updateAvailable) {
+            updBtnLabel = std::wstring(Loc(L"Install v", L"Yükle v")) + m_pendingUpdate.latestVersion +
+                          Loc(L" & Restart", L" & Yeniden Başlat");
+        } else {
+            updBtnLabel = Loc(L"Check for Updates", L"Güncellemeleri Kontrol Et");
+        }
+        m_d2d.DrawButton(updBtn, updBtnLabel, m_updateAvailable, m_hoverZoneId == Z_SYS_CHECK_UPDATE, m_updateChecking);
+        if (!m_updateChecking) {
+            m_zones.push_back({Z_SYS_CHECK_UPDATE, updBtn});
+        }
+
+        y += updH + 14.0f;
     } break;
 
     default:
@@ -2910,6 +2953,38 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_SYS_START_MIN:
             cfg.startMinimizedToTray = !cfg.startMinimizedToTray;
             break;
+        case Z_SYS_AUTO_UPDATE:
+            cfg.autoUpdateOnStartup = !cfg.autoUpdateOnStartup;
+            break;
+        case Z_SYS_CHECK_UPDATE: {
+            if (m_updateChecking) return;
+            if (m_updateAvailable && m_pendingUpdate.available) {
+                std::wstring err;
+                if (Updater::DownloadAndStageUpdate(m_pendingUpdate, true, &err)) {
+                    if (m_onRestartForUpdate) m_onRestartForUpdate();
+                } else {
+                    m_updateStatusText = err.empty()
+                        ? Loc(L"Update failed. Please try again later.", L"Güncelleme başarısız oldu. Lütfen daha sonra tekrar deneyin.")
+                        : err;
+                    m_updateAvailable = false;
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
+                return;
+            }
+            m_updateChecking = true;
+            m_updateAvailable = false;
+            m_updateStatusText = Loc(L"Checking GitHub Releases...", L"GitHub Releases kontrol ediliyor...");
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            HWND targetHwnd = m_hwnd;
+            std::thread([targetHwnd]() {
+                auto* res = new std::pair<Updater::CheckStatus, Updater::UpdateInfo>();
+                res->first = Updater::CheckForUpdate(res->second, 5000);
+                if (!PostMessageW(targetHwnd, WM_APP_UPDATE_CHECK_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+                    delete res;
+                }
+            }).detach();
+            return;
+        }
         case Z_SYS_NUMLOCK_NEXT:
             cfg.startupNumLock = (cfg.startupNumLock + 1) % 3;
             if (cfg.startupNumLock == 1) {
@@ -3238,6 +3313,30 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         BeginPaint(hwnd, &ps);
         self->Paint();
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_APP_UPDATE_CHECK_DONE: {
+        auto* res = reinterpret_cast<std::pair<Updater::CheckStatus, Updater::UpdateInfo>*>(lParam);
+        self->m_updateChecking = false;
+        if (res) {
+            if (res->first == Updater::CheckStatus::UpdateAvailable && res->second.available) {
+                self->m_updateAvailable = true;
+                self->m_pendingUpdate = res->second;
+                self->m_updateStatusText = std::wstring(Loc(L"New version available: v", L"Yeni sürüm mevcut: v")) +
+                                           res->second.latestVersion;
+            } else if (res->first == Updater::CheckStatus::UpToDate) {
+                self->m_updateAvailable = false;
+                self->m_updateStatusText = std::wstring(Loc(L"You are up to date (v", L"Güncel sürüm kullanıyorsunuz (v")) +
+                                           Updater::GetCurrentVersion() + L").";
+            } else {
+                self->m_updateAvailable = false;
+                self->m_updateStatusText = res->second.errorMessage.empty()
+                    ? Loc(L"Could not check for updates.", L"Güncellemeler kontrol edilemedi.")
+                    : res->second.errorMessage;
+            }
+            delete res;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_TIMER:

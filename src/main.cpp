@@ -3,6 +3,7 @@
 #include "core/d2d_renderer.h"
 #include "core/i18n.h"
 #include "core/ui_tooltip.h"
+#include "core/updater.h"
 #include "core/system_media.h"
 #include "core/win_utils.h"
 #include "hooks/hook_manager.h"
@@ -234,8 +235,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // Parse CLI arguments (--minimized, --open "<path>")
+    // Parse CLI arguments (--minimized, --open "<path>", --skip-update, --cleanup-old)
     bool argMinimized = false;
+    bool argSkipUpdate = false;
+    bool argCleanupOld = false;
     std::wstring argOpenPath;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -245,37 +248,81 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                 argMinimized = true;
             } else if (_wcsicmp(argv[i], L"--open") == 0 && i + 1 < argc) {
                 argOpenPath = argv[++i];
+            } else if (_wcsicmp(argv[i], L"--skip-update") == 0) {
+                argSkipUpdate = true;
+            } else if (_wcsicmp(argv[i], L"--cleanup-old") == 0) {
+                argCleanupOld = true;
             }
         }
         LocalFree(argv);
     }
 
+    auto buildPreservedArgs = [&]() {
+        std::wstring args;
+        if (argMinimized) args += L"--minimized";
+        if (!argOpenPath.empty()) {
+            if (!args.empty()) args += L" ";
+            args += L"--open \"" + argOpenPath + L"\"";
+        }
+        return args;
+    };
+
     // Single-instance check + IPC forwarding
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, kMutexName);
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND existing = FindWindowW(kHostClassName, nullptr);
-        if (existing) {
-            COPYDATASTRUCT cds{};
-            if (!argOpenPath.empty()) {
-                cds.dwData = kIpcOpenPath;
-                cds.cbData = static_cast<DWORD>((argOpenPath.size() + 1) * sizeof(wchar_t));
-                cds.lpData = const_cast<wchar_t*>(argOpenPath.c_str());
-            } else {
-                cds.dwData = kIpcShowCenter;
-                cds.cbData = 0;
-                cds.lpData = nullptr;
+        // When relaunched right after an auto-update, briefly wait for the previous instance to exit
+        bool acquiredAfterUpdate = false;
+        if (argCleanupOld && hMutex) {
+            DWORD waitRes = WaitForSingleObject(hMutex, 4000);
+            if (waitRes == WAIT_OBJECT_0 || waitRes == WAIT_ABANDONED) {
+                acquiredAfterUpdate = true;
             }
-            SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
-                                SMTO_ABORTIFHUNG, 1500, nullptr);
         }
-        if (hMutex) CloseHandle(hMutex);
-        return 0;
+        if (!acquiredAfterUpdate) {
+            HWND existing = FindWindowW(kHostClassName, nullptr);
+            if (existing) {
+                COPYDATASTRUCT cds{};
+                if (!argOpenPath.empty()) {
+                    cds.dwData = kIpcOpenPath;
+                    cds.cbData = static_cast<DWORD>((argOpenPath.size() + 1) * sizeof(wchar_t));
+                    cds.lpData = const_cast<wchar_t*>(argOpenPath.c_str());
+                } else {
+                    cds.dwData = kIpcShowCenter;
+                    cds.cbData = 0;
+                    cds.lpData = nullptr;
+                }
+                SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                                    SMTO_ABORTIFHUNG, 1500, nullptr);
+            }
+            if (hMutex) CloseHandle(hMutex);
+            return 0;
+        }
     }
+
+    Updater::CleanupOldBinary(argCleanupOld);
 
     OleInitialize(nullptr);
     D2DRenderer::InitSharedFactories();
 
     AppConfig::Instance().Load();
+
+    // Startup auto-update check (before initializing hooks, taskbar, or tray)
+    if (!argSkipUpdate && AppConfig::Instance().autoUpdateOnStartup) {
+        Updater::UpdateInfo updInfo;
+        if (Updater::CheckForUpdate(updInfo, 3000) == Updater::CheckStatus::UpdateAvailable) {
+            if (Updater::DownloadAndStageUpdate(updInfo, true)) {
+                D2DRenderer::ShutdownSharedFactories();
+                OleUninitialize();
+                if (hMutex) {
+                    ReleaseMutex(hMutex);
+                    CloseHandle(hMutex);
+                    hMutex = nullptr;
+                }
+                Updater::LaunchUpdatedExecutable(buildPreservedArgs());
+                return 0;
+            }
+        }
+    }
     ContextMenuConfig::Instance().Load();
     if (AppConfig::Instance().explorerEnabled && AppConfig::Instance().registerFolderOpen) {
         WinUtils::SetDefaultFolderHandler(true);
@@ -370,6 +417,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         FileLocksmith::Instance().RefreshTheme();
     });
 
+    bool relaunchAfterUpdate = false;
+    ControlCenter::Instance().SetOnRestartForUpdate([&]() {
+        relaunchAfterUpdate = true;
+        PostQuitMessage(0);
+    });
+
     // Initial window display
     if (!argOpenPath.empty()) {
         CustomFileExplorer::Instance().OpenPath(argOpenPath, false);
@@ -403,6 +456,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     if (hMutex) {
         ReleaseMutex(hMutex);
         CloseHandle(hMutex);
+    }
+    if (relaunchAfterUpdate) {
+        Updater::LaunchUpdatedExecutable(L"");
     }
     return 0;
 }

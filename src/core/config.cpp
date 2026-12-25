@@ -286,6 +286,7 @@ void AppConfig::Load() {
 
     startWithWindows     = ReadBool(L"System", L"StartWithWindows", true, path);
     startMinimizedToTray = ReadBool(L"System", L"StartMinimized", true, path);
+    autoUpdateOnStartup  = ReadBool(L"System", L"AutoUpdateOnStartup", true, path);
     startupNumLock       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"System", L"StartupNumLock", 2, path.c_str())), 0, 2);
 
     accentColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Theme", L"AccentColor", RGB(59, 130, 246), path.c_str()));
@@ -472,6 +473,7 @@ void AppConfig::Save() const {
 
     WriteBool(L"System", L"StartWithWindows", startWithWindows, path);
     WriteBool(L"System", L"StartMinimized", startMinimizedToTray, path);
+    WriteBool(L"System", L"AutoUpdateOnStartup", autoUpdateOnStartup, path);
     WritePrivateProfileStringW(L"System", L"StartupNumLock", std::to_wstring(startupNumLock).c_str(), path.c_str());
     WritePrivateProfileStringW(L"System", L"Language", language.c_str(), path.c_str());
 

@@ -215,6 +215,7 @@ struct AppConfig {
 
     bool startWithWindows     = true;
     bool startMinimizedToTray = true;
+    bool autoUpdateOnStartup  = true;
     int  startupNumLock       = 2; // 0=Default, 1=On, 2=Off
     std::wstring language     = L"en"; // "en" (default) or "tr"
 

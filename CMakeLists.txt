@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(WinCustomizer LANGUAGES CXX)
+
+set(WINCUSTOMIZER_VERSION "1.0.0" CACHE STRING "Application semantic version (major.minor.patch)")
+project(WinCustomizer VERSION ${WINCUSTOMIZER_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -8,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(WinCustomizer WIN32
     src/main.cpp
     src/core/config.cpp
+    src/core/updater.cpp
     src/core/context_menu_config.cpp
     src/core/shell_extensions.cpp
     src/core/explorer_store.cpp
@@ -59,6 +62,11 @@ target_compile_definitions(WinCustomizer PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
+    APP_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    APP_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    APP_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    APP_VERSION_STR="${PROJECT_VERSION}"
+    APP_VERSION_WSTR=L"${PROJECT_VERSION}"
 )
 
 if(MSVC)
@@ -99,5 +107,7 @@ target_link_libraries(WinCustomizer PRIVATE
     pdh
     rstrtmgr
     version
+    winhttp
+    bcrypt
     windowsapp
 )

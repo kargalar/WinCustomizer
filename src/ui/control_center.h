@@ -1,6 +1,7 @@
 #pragma once
 #include "core/d2d_renderer.h"
 #include "core/scroll_helper.h"
+#include "core/updater.h"
 #include "modules/shortcut_manager.h"
 #include <functional>
 #include <string>
@@ -34,6 +35,7 @@ public:
     void SetOnOpenClipboard(std::function<void()> cb) { m_onOpenClipboard = std::move(cb); }
     void SetOnConfigChanged(std::function<void()> cb) { m_onConfigChanged = std::move(cb); }
     void SetOnThemeChanged(std::function<void()> cb) { m_onThemeChanged = std::move(cb); }
+    void SetOnRestartForUpdate(std::function<void()> cb) { m_onRestartForUpdate = std::move(cb); }
 
     void Show();
     void ShowTab(ControlCenterTab tab);
@@ -82,4 +84,11 @@ private:
     std::function<void()> m_onOpenClipboard;
     std::function<void()> m_onConfigChanged;
     std::function<void()> m_onThemeChanged;
+    std::function<void()> m_onRestartForUpdate;
+
+    // Manual update check state
+    bool m_updateChecking = false;
+    bool m_updateAvailable = false;
+    std::wstring m_updateStatusText;
+    Updater::UpdateInfo m_pendingUpdate{};
 };
