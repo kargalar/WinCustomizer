@@ -96,6 +96,7 @@ private:
     void AutoHideTick();
     void RefreshRunningApps();
     void RefreshSystemTrayIcons();
+    void RefreshAudioBrightnessState();
     void RefreshResourceStats();
     void ShutdownGpuMonitor();
     void LoadTrayPinOverrides();
@@ -176,6 +177,7 @@ private:
     std::map<std::wstring, HICON> m_exeIconHandles;
     int m_bgRefreshCounter = 0;
     int m_statsRefreshCounter = 0;
+    ULONGLONG m_lastStatsTick = 0;
 
     // Real-time system resource monitoring (CPU, RAM, GPU, Network)
     struct ResourceStats {
@@ -203,10 +205,15 @@ private:
     int m_hoverAppIdx = -1;
     int m_hoverBgAppIdx = -1;
     bool m_hoverChevron = false;
-    int m_hoverTrayIdx = -1; // 0=Volume, 1=Brightness, 2=Monitor, 3=Settings
+    int m_hoverTrayIdx = -1; // 0=Volume, 1=Display (Brightness+Monitor), 2=Settings
     bool m_hoverClock = false;
+    bool m_hoverNotifBadge = false;
     bool m_hoverStats = false;
     bool m_trackingMouse = false;
+
+    int m_cachedVolPct = 100;
+    bool m_cachedMuted = false;
+    int m_cachedBriPct = 75;
 
     // Overflow popup & drag-and-drop state
     int m_overflowHoverIdx = -1;
@@ -224,7 +231,8 @@ private:
     // Layout rects
     D2D1_RECT_F m_leftBtns[3]{};
     D2D1_RECT_F m_chevronRect{};
-    D2D1_RECT_F m_trayBtns[4]{};
+    D2D1_RECT_F m_trayBtns[3]{};
+    D2D1_RECT_F m_notifBadgeRect{};
     D2D1_RECT_F m_clockRect{};
     D2D1_RECT_F m_statsRect{};
     float m_leftZoneEndX = 0.0f;

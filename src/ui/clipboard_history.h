@@ -1,5 +1,6 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
 #include "modules/shortcut_manager.h"
 #include <cstdint>
 #include <map>
@@ -108,6 +109,7 @@ private:
     int m_selectedIdx = 0;
     float m_scrollY = 0.0f;
     float m_contentHeight = 0.0f;
+    ScrollUI::Controller m_scroll;
 
     // Hover states
     int m_hoverCard = -1;

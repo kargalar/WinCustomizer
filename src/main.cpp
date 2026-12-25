@@ -1,6 +1,8 @@
 #include "core/config.h"
 #include "core/context_menu_config.h"
 #include "core/d2d_renderer.h"
+#include "core/i18n.h"
+#include "core/ui_tooltip.h"
 #include "core/system_media.h"
 #include "core/win_utils.h"
 #include "hooks/hook_manager.h"
@@ -46,21 +48,21 @@ void ShowTrayMenu() {
     auto& cfg = AppConfig::Instance();
 
     std::vector<DarkMenuItem> items;
-    items.push_back({L"Kontrol Merkezi", L"", L"\uE713", false, true, false, true,
+    items.push_back({Loc(L"Control Center", L"Kontrol Merkezi"), L"", L"\uE713", false, true, false, true,
                      []() { ControlCenter::Instance().Show(); }});
-    items.push_back({L"Özel Başlat Menüsü", L"Win", L"\uE80F", false, false, false, true,
+    items.push_back({Loc(L"Custom Start Menu", L"Özel Başlat Menüsü"), L"Win", L"\uE80F", false, false, false, true,
                      []() { CustomStartMenu::Instance().Toggle(); }});
-    items.push_back({L"Özel Explorer'ı Aç", L"Win+E", L"\uE8B7", false, false, false, true,
+    items.push_back({Loc(L"Open Custom Explorer", L"Özel Explorer'ı Aç"), L"Win+E", L"\uE8B7", false, false, false, true,
                      []() { CustomFileExplorer::Instance().OpenPath(); }});
-    items.push_back({L"Ekrandan Metin Yakala", cfg.textCaptureShortcut, L"\uE8C8", false, false, false, true,
+    items.push_back({Loc(L"Capture Text from Screen", L"Ekrandan Metin Yakala"), cfg.textCaptureShortcut, L"\uE8C8", false, false, false, true,
                      []() { TextCapture::Instance().StartCapture(); }});
-    items.push_back({L"Pano Geçmişi", cfg.clipboardShortcut, L"\uE77F", false, false, false, true,
+    items.push_back({Loc(L"Clipboard History", L"Pano Geçmişi"), cfg.clipboardShortcut, L"\uE77F", false, false, false, true,
                      []() { ClipboardHistory::Instance().Toggle(); }});
-    items.push_back({L"Bildirim Merkezi", L"Win+N", L"\uEA8F", false, false, false, true,
+    items.push_back({Loc(L"Notification Center", L"Bildirim Merkezi"), L"Win+N", L"\uEA8F", false, false, false, true,
                      []() { NotificationCenter::Instance().Toggle(); }});
     items.push_back(DarkMenuItem::Separator());
 
-    items.push_back({cfg.startMenuEnabled ? L"✓ Başlat Menüsü: Açık" : L"○ Başlat Menüsü: Kapalı",
+    items.push_back({cfg.startMenuEnabled ? Loc(L"✓ Start Menu: On", L"✓ Başlat Menüsü: Açık") : Loc(L"○ Start Menu: Off", L"○ Başlat Menüsü: Kapalı"),
                      L"", L"\uE80F", false, false, false, true,
                      []() {
                          auto& c = AppConfig::Instance();
@@ -68,7 +70,7 @@ void ShowTrayMenu() {
                          c.Save();
                          HookManager::Instance().ApplyConfig();
                      }});
-    items.push_back({cfg.windowManagerEnabled ? L"✓ Pencere Yöneticisi (Zones+AltSnap): Açık" : L"○ Pencere Yöneticisi: Kapalı",
+    items.push_back({cfg.windowManagerEnabled ? Loc(L"✓ Window Manager (Zones+AltSnap): On", L"✓ Pencere Yöneticisi (Zones+AltSnap): Açık") : Loc(L"○ Window Manager: Off", L"○ Pencere Yöneticisi: Kapalı"),
                      L"", L"\uF0E2", false, false, false, true,
                      []() {
                          auto& c = AppConfig::Instance();
@@ -78,7 +80,7 @@ void ShowTrayMenu() {
                          WindowManager::Instance().ApplyConfig();
                      }});
 
-    items.push_back({cfg.explorerEnabled ? L"✓ Özel Explorer: Açık" : L"○ Özel Explorer: Kapalı",
+    items.push_back({cfg.explorerEnabled ? Loc(L"✓ Custom Explorer: On", L"✓ Özel Explorer: Açık") : Loc(L"○ Custom Explorer: Off", L"○ Özel Explorer: Kapalı"),
                      L"", L"\uE8B7", false, false, false, true,
                      []() {
                          auto& c = AppConfig::Instance();
@@ -88,7 +90,7 @@ void ShowTrayMenu() {
                          c.Save();
                          HookManager::Instance().ApplyConfig();
                      }});
-    items.push_back({cfg.contextMenuEnabled ? L"✓ Sağ Tık Menüsü: Açık" : L"○ Sağ Tık Menüsü: Kapalı",
+    items.push_back({cfg.contextMenuEnabled ? Loc(L"✓ Context Menu: On", L"✓ Sağ Tık Menüsü: Açık") : Loc(L"○ Context Menu: Off", L"○ Sağ Tık Menüsü: Kapalı"),
                      L"", L"\uE700", false, false, false, true,
                      []() {
                          auto& c = AppConfig::Instance();
@@ -97,8 +99,8 @@ void ShowTrayMenu() {
                          HookManager::Instance().ApplyConfig();
                      }});
     std::wstring clipLabel = cfg.clipboardEnabled
-        ? (cfg.clipboardShortcut.empty() ? L"✓ Pano Geçmişi: Açık" : (L"✓ Pano Geçmişi (" + cfg.clipboardShortcut + L"): Açık"))
-        : L"○ Pano Geçmişi: Kapalı";
+        ? (cfg.clipboardShortcut.empty() ? std::wstring(Loc(L"✓ Clipboard History: On", L"✓ Pano Geçmişi: Açık")) : (std::wstring(Loc(L"✓ Clipboard History (", L"✓ Pano Geçmişi (")) + cfg.clipboardShortcut + Loc(L"): On", L"): Açık")))
+        : std::wstring(Loc(L"○ Clipboard History: Off", L"○ Pano Geçmişi: Kapalı"));
     items.push_back({clipLabel,
                      L"", L"\uE77F", false, false, false, true,
                      []() {
@@ -110,9 +112,9 @@ void ShowTrayMenu() {
                      }});
 
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Belleği Optimize Et", L"", L"\uE945", false, false, false, true,
+    items.push_back({Loc(L"Optimize Memory", L"Belleği Optimize Et"), L"", L"\uE945", false, false, false, true,
                      []() { WinUtils::TrimWorkingSet(); }});
-    items.push_back({L"Çıkış", L"", L"\uE7E8", false, false, true, true,
+    items.push_back({Loc(L"Exit", L"Çıkış"), L"", L"\uE7E8", false, false, true, true,
                      []() { PostQuitMessage(0); }});
 
     DarkContextMenu::Instance().Show(pt, std::move(items));
@@ -126,9 +128,10 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     switch (msg) {
     case WM_APP_SHOW_CONTEXT_MENU: {
         POINT pt{static_cast<LONG>(wParam), static_cast<LONG>(lParam)};
+        bool shiftHeld = HookManager::Instance().ConsumeLastRightClickShift();
         const auto& cfg = AppConfig::Instance();
-        ShellContext ctx = ShellInspector::InspectAtPoint(pt, cfg.contextMenuDesktop, cfg.contextMenuExplorer);
-        if (ctx.kind != ShellTargetKind::None) {
+        ShellContext ctx = ShellInspector::InspectAtPoint(pt, cfg.contextMenuDesktop, false);
+        if (ctx.kind == ShellTargetKind::DesktopBackground || ctx.kind == ShellTargetKind::DesktopItem) {
             DarkContextMenu::Instance().ShowForFiles(
                 ctx.screenPt, ctx.currentDir, ctx.selectedPaths, true,
                 [](const std::wstring& dir) { CustomFileExplorer::Instance().OpenPath(dir, false); },
@@ -137,7 +140,11 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                         CustomFileExplorer::Instance().RefreshActiveTab();
                     }
                 },
-                []() { ControlCenter::Instance().Show(); });
+                []() { ControlCenter::Instance().Show(); },
+                {},
+                CTX_LOC_DESKTOP,
+                {},
+                shiftHeld);
         }
         return 0;
     }
@@ -283,6 +290,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
                                     0, 0, 0, 0, 0, nullptr, nullptr, hInstance, nullptr);
 
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    // Allow IPC and shell broadcasts from standard-privilege processes when running elevated
+    ChangeWindowMessageFilterEx(hostHwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    if (g_msgTaskbarCreated != 0) {
+        ChangeWindowMessageFilterEx(hostHwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, nullptr);
+    }
     g_tray.Create(hostHwnd, WM_APP_TRAY_ICON);
     WindowManager::Instance().Initialize(hostHwnd);
     MonitorPresetManager::Instance().Initialize(hostHwnd);
@@ -372,6 +384,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     CustomTaskbar::Instance().Shutdown();
     SystemMedia::Shutdown();
     g_tray.Destroy();
+    UiTooltip::Instance().Shutdown();
     D2DRenderer::ShutdownSharedFactories();
     OleUninitialize();
     if (hMutex) {

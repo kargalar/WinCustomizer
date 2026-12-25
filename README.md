@@ -1,30 +1,58 @@
-# WinCustomizer
+<p align="center">
+  <img src="docs/banner.svg" alt="WinCustomizer" width="100%"/>
+</p>
 
-Saf **C++20 + Native Win32 + Direct2D/DirectWrite + Windows Shell COM** ile geliştirilmiş, ultra hafif, modern karanlık temalı modüler Windows özelleştirme aracı.
+<p align="center">
+  <a href="https://github.com/kargalar/WinCustomizer/releases/latest">
+    <img src="https://img.shields.io/github/v/release/kargalar/WinCustomizer?style=flat-square&color=3B82F6&label=Download" alt="Latest Release"/>
+  </a>
+  <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square" alt="C++20"/>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square" alt="Windows 10/11"/>
+  <img src="https://img.shields.io/badge/UI-Direct2D%20%2F%20Win32-18181B?style=flat-square" alt="Direct2D"/>
+  <img src="https://img.shields.io/badge/Languages-English%20%7C%20T%C3%BCrk%C3%A7e-22C55E?style=flat-square" alt="Languages"/>
+</p>
 
-- **Tek yürütülebilir dosya:** ~220 KB (harici DLL/runtime gerektirmez)
-- **Arka planda boşta bellek kullanımı:** ~0.4–2.0 MB RAM
-- **Güvenli tasarım:** `explorer.exe`'ye DLL enjekte etmez; yalnızca kullanıcı düzeyinde (`HKCU`) ve geri alınabilir ayarlar ile düşük seviyeli Win32 hook'ları kullanır.
+<p align="center">
+  <b>WinCustomizer</b> is a lightweight, single-binary, dark-themed modular customization suite for Windows.<br/>
+  Built with pure <b>C++20, Native Win32, Direct2D, and Shell COM</b> — zero external runtimes, no DLL injection.
+</p>
 
-## Modüller
+---
 
-1. **Kontrol Merkezi & Sistem Tepsisi**
-   - Tüm modülleri tek tıkla açma/kapatma
-   - Canlı RAM göstergesi ve tek tıkla bellek optimizasyonu
-   - Windows açılışında otomatik başlatma ve tepside küçültülmüş başlatma
-2. **Özel Dosya Yöneticisi (Karanlık Tema)**
-   - Sekmeli gezinme (`Ctrl+T`, `Ctrl+W`, orta tıkla kapat)
-   - Tıklanabilir Breadcrumb adres çubuğu (`Ctrl+L`) ve anlık canlı arama/filtreleme (`Ctrl+F`)
-   - Sanallaştırılmış liste (binlerce dosyada 60+ FPS akıcı kaydırma)
-   - Hızlı Erişim + disk doluluk çubuklu dinamik Sürücüler kenar çubuğu
-   - `Win + E` kısayol yönlendirmesi ve isteğe bağlı güvenli varsayılan klasör açıcı (`HKCU`)
-   - Tam dosya işlemleri: Kes/Kopyala/Yapıştır (Windows panosuyla uyumlu), Yeniden Adlandır (`F2`), Sil (`Del` / `Shift+Del`), Yeni Klasör (`Ctrl+Shift+N`), Terminalde Aç, Özellikler
-3. **Özel Sağ Tık Menüsü (Karanlık Tema)**
-   - Masaüstü ve Windows File Explorer dosya alanında yerel Windows menüsü yerine özel karanlık menü açar
-   - Windows Shell COM (`IShellWindows` / `IFolderView`) ile seçili dosya ve klasörleri algılar
-   - **Güvenli kaçış yolu:** `Shift + Sağ Tık` yaptığınızda veya menüden **"Windows Menüsünü Göster"** seçtiğinizde her zaman orijinal Windows menüsü açılır.
+## Features
 
-## Derleme (Visual Studio / MSVC + CMake + Ninja)
+| Module | Highlights |
+| :--- | :--- |
+| **Custom Start Menu** | Free or grid pin layout, instant app & Windows Settings search, custom colors & size (`Win`) |
+| **Custom File Explorer** | Tabbed dark explorer, breadcrumbs, live filter, custom folder icons, `Win+E` integration |
+| **Custom Taskbar** | Full bar or floating dock, opacity/color, live CPU/RAM/GPU/Net stats, tray groups & mouse gestures |
+| **Window Manager** | Tiling zones, `Alt`+Drag/Resize, magnetic snap, always-on-top colored border (`Alt+F`) |
+| **Context Menu** | Dark right-click menu with drag-and-drop editor, submenu groups, extension filters & custom commands |
+| **Clipboard History** | Text, image & file history with pinning, search, and auto-paste (`Win+V`) |
+| **Screen OCR** | Select any screen region to copy text via Windows OCR (`Alt+Q`) |
+| **Shortcuts & Automations** | Text expander, global key/mouse shortcuts, and automation scripts |
+| **Notifications & Media** | Dark toast cards & Notification Center (`Win+N`), Volume/Brightness/Media HUD & Monitor Presets |
+| **File Locksmith** | Find and close processes locking any file or folder in one click |
+
+> **Multilingual:** English by default; switch to **Türkçe** anytime under *Control Center → System & Performance*.
+
+---
+
+## Download
+
+Grab the latest portable build from [**Releases**](https://github.com/kargalar/WinCustomizer/releases/latest) — no installation required, just run `WinCustomizer.exe`.
+
+```powershell
+.\WinCustomizer.exe              # Launch with Control Center
+.\WinCustomizer.exe --minimized  # Start silently in the system tray
+.\WinCustomizer.exe --open "C:\" # Open a folder in Custom Explorer
+```
+
+---
+
+## Build from Source
+
+Requires **Visual Studio (MSVC)** with **CMake** and **Ninja**:
 
 ```powershell
 $vs = "C:\Program Files\Microsoft Visual Studio\18\Community"
@@ -32,9 +60,3 @@ $cmake = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 $ninja = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
 cmd /c "call `"$vs\VC\Auxiliary\Build\vcvars64.bat`" && `"$cmake`" -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM=`"$ninja`" -DCMAKE_BUILD_TYPE=Release && `"$cmake`" --build build"
 ```
-
-## Çalıştırma
-
-- Normal başlatma (Kontrol Merkezi ile): `.\build\WinCustomizer.exe`
-- Sistem tepsisinde sessiz başlatma: `.\build\WinCustomizer.exe --minimized`
-- Belirli bir klasörü Özel Explorer'da açma: `.\build\WinCustomizer.exe --open "C:\Users"`

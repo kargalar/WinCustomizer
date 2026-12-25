@@ -1,7 +1,26 @@
 #pragma once
 #include "modules/shortcut_manager.h"
+#include <functional>
 #include <string>
 #include <windows.h>
+
+enum class DialogSeverity {
+    Error,
+    Warning,
+    Info
+};
+
+// Modern dark modal error/warning/info dialog
+class DarkMessageDialog {
+public:
+    static void Show(HWND parent,
+                     const std::wstring& title,
+                     const std::wstring& message,
+                     const std::wstring& detail = L"",
+                     DialogSeverity severity = DialogSeverity::Error,
+                     const std::wstring& actionLabel = L"",
+                     std::function<void()> onAction = nullptr);
+};
 
 // Lightweight modern dark modal input dialog (for Rename / New Folder / etc.)
 class DarkInputDialog {

@@ -1,6 +1,8 @@
 #include "ui/notification_toast.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 
 #include <algorithm>
 #include <windowsx.h>
@@ -31,7 +33,7 @@ std::wstring FormatShortTime(const FILETIME& ft) {
         swprintf_s(buf, L"%02u:%02u", st.wHour, st.wMinute);
         return buf;
     }
-    return L"Şimdi";
+    return Loc(L"Now", L"Şimdi");
 }
 
 } // namespace
@@ -136,6 +138,7 @@ void NotificationToast::DismissCard(ToastCard* card) {
 
     HWND hwnd = (*it)->hwnd;
     if (hwnd) {
+        UiTooltip::Instance().Hide(hwnd);
         KillTimer(hwnd, kTimerTick);
         (*it)->imageBmp.Reset();
         (*it)->d2d.Detach();
@@ -294,10 +297,16 @@ LRESULT CALLBACK NotificationToast::CardWndProc(HWND hwnd, UINT msg, WPARAM wPar
         if (!wasHov || wasClose != card->hoverClose) {
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (card->hoverClose) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Dismiss Notification", L"Bildirimi Kapat"), card->closeRect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
         card->trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
         card->hovered = false;
         card->hoverClose = false;
         InvalidateRect(hwnd, nullptr, FALSE);

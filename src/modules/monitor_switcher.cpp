@@ -1,6 +1,8 @@
 #include "modules/monitor_switcher.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "ui/media_flyout.h"
 #include "ui/monitor_preset_editor.h"
 #include <algorithm>
@@ -132,7 +134,7 @@ std::wstring QueryTargetStableIdAndName(LUID adapterId, UINT32 targetId, int fal
         } else if (targetName.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
                    targetName.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
                    targetName.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS) {
-            outName = L"Dahili Ekran";
+            outName = Loc(L"Internal Display", L"Dahili Ekran");
         } else if (targetName.monitorFriendlyDeviceName[0]) {
             outName = targetName.monitorFriendlyDeviceName;
         }
@@ -142,7 +144,7 @@ std::wstring QueryTargetStableIdAndName(LUID adapterId, UINT32 targetId, int fal
         stableId = L"target:" + std::to_wstring(LuidToU64(adapterId)) + L":" + std::to_wstring(targetId);
     }
     if (outName.empty()) {
-        outName = L"Monitör " + std::to_wstring(fallbackIndex);
+        outName = std::wstring(Loc(L"Monitor ", L"Monitör ")) + std::to_wstring(fallbackIndex);
     }
     return stableId;
 }
@@ -427,7 +429,8 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
     std::vector<DISPLAYCONFIG_MODE_INFO> allModes;
     if (!QueryAllDisplayPaths(allPaths, allModes, QDC_ALL_PATHS)) {
         if (showToast) {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulanamadı", L"Ekran yapılandırması okunamadı.", L"\uE7BA");
+            MediaFlyout::Instance().ShowToast(Loc(L"Could Not Apply Monitor Layout", L"Monitör Düzeni Uygulanamadı"),
+                                              Loc(L"Could not read display configuration.", L"Ekran yapılandırması okunamadı."), L"\uE7BA");
         }
         return false;
     }
@@ -470,8 +473,8 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
 
     if (toEnable.empty()) {
         if (showToast) {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulanamadı",
-                                              L"Bu presetteki aktif monitörler şu an bağlı değil.", L"\uE7BA");
+            MediaFlyout::Instance().ShowToast(Loc(L"Could Not Apply Monitor Layout", L"Monitör Düzeni Uygulanamadı"),
+                                              Loc(L"Active monitors in this preset are not currently connected.", L"Bu presetteki aktif monitörler şu an bağlı değil."), L"\uE7BA");
         }
         return false;
     }
@@ -530,7 +533,8 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
 
     if (applyPaths.empty()) {
         if (showToast) {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulanamadı", L"Geçerli görüntü yolu oluşturulamadı.", L"\uE7BA");
+            MediaFlyout::Instance().ShowToast(Loc(L"Could Not Apply Monitor Layout", L"Monitör Düzeni Uygulanamadı"),
+                                              Loc(L"Could not build a valid display path.", L"Geçerli görüntü yolu oluşturulamadı."), L"\uE7BA");
         }
         return false;
     }
@@ -713,11 +717,11 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
 
     if (showToast) {
         if (res == ERROR_SUCCESS) {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulandı",
-                                              label.empty() ? L"Özel monitör düzeni aktif" : label, L"\uE7F4");
+            MediaFlyout::Instance().ShowToast(Loc(L"Monitor Layout Applied", L"Monitör Düzeni Uygulandı"),
+                                              label.empty() ? Loc(L"Custom monitor layout active", L"Özel monitör düzeni aktif") : label, L"\uE7F4");
         } else {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulanamadı",
-                                              L"Windows bu monitör kombinasyonunu reddetti.", L"\uE7BA");
+            MediaFlyout::Instance().ShowToast(Loc(L"Could Not Apply Monitor Layout", L"Monitör Düzeni Uygulanamadı"),
+                                              Loc(L"Windows rejected this monitor combination.", L"Windows bu monitör kombinasyonunu reddetti."), L"\uE7BA");
         }
     }
     return res == ERROR_SUCCESS;
@@ -779,11 +783,11 @@ namespace MonitorSwitcher {
 
 const wchar_t* TopologyName(MonitorTopology mode) {
     switch (mode) {
-    case MonitorTopology::Internal: return L"Yalnızca PC Ekranı";
-    case MonitorTopology::Clone:    return L"Yinele (Çoğalt)";
-    case MonitorTopology::Extend:   return L"Genişlet";
-    case MonitorTopology::External: return L"Yalnızca İkinci Ekran";
-    default: return L"Genişlet";
+    case MonitorTopology::Internal: return Loc(L"PC Screen Only", L"Yalnızca PC Ekranı");
+    case MonitorTopology::Clone:    return Loc(L"Duplicate", L"Yinele (Çoğalt)");
+    case MonitorTopology::Extend:   return Loc(L"Extend", L"Genişlet");
+    case MonitorTopology::External: return Loc(L"Second Screen Only", L"Yalnızca İkinci Ekran");
+    default: return Loc(L"Extend", L"Genişlet");
     }
 }
 
@@ -799,9 +803,10 @@ bool ApplyTopology(MonitorTopology mode, bool showToast) {
     LONG res = SetDisplayConfig(0, nullptr, 0, nullptr, flags);
     if (showToast) {
         if (res == ERROR_SUCCESS) {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Değiştirildi", TopologyName(mode), L"\uE7F4");
+            MediaFlyout::Instance().ShowToast(Loc(L"Monitor Layout Changed", L"Monitör Düzeni Değiştirildi"), TopologyName(mode), L"\uE7F4");
         } else {
-            MediaFlyout::Instance().ShowToast(L"Monitör Düzeni Uygulanamadı", L"İkinci ekran bağlı olmayabilir.", L"\uE7BA");
+            MediaFlyout::Instance().ShowToast(Loc(L"Could Not Apply Monitor Layout", L"Monitör Düzeni Uygulanamadı"),
+                                              Loc(L"A second display may not be connected.", L"İkinci ekran bağlı olmayabilir."), L"\uE7BA");
         }
     }
     return res == ERROR_SUCCESS;
@@ -819,17 +824,20 @@ void ShowQuickMenu(POINT screenPt) {
         items.push_back(DarkMenuItem::Separator());
     }
 
-    items.push_back({L"Yalnızca PC Ekranı", L"Ctrl+Alt+1", L"\uE7F4", false, false, false, true,
+    items.push_back({Loc(L"PC Screen Only", L"Yalnızca PC Ekranı"), L"Ctrl+Alt+1", L"\uE7F4", false, false, false, true,
                      []() { ApplyTopology(MonitorTopology::Internal, true); }});
-    items.push_back({L"Yinele (Çoğalt)", L"Ctrl+Alt+2", L"\uE7F4", false, false, false, true,
+    items.push_back({Loc(L"Duplicate", L"Yinele (Çoğalt)"), L"Ctrl+Alt+2", L"\uE7F4", false, false, false, true,
                      []() { ApplyTopology(MonitorTopology::Clone, true); }});
-    items.push_back({L"Genişlet", L"Ctrl+Alt+3", L"\uE7F4", false, true, false, true,
+    items.push_back({Loc(L"Extend", L"Genişlet"), L"Ctrl+Alt+3", L"\uE7F4", false, true, false, true,
                      []() { ApplyTopology(MonitorTopology::Extend, true); }});
-    items.push_back({L"Yalnızca İkinci Ekran", L"Ctrl+Alt+4", L"\uE7F4", false, false, false, true,
+    items.push_back({Loc(L"Second Screen Only", L"Yalnızca İkinci Ekran"), L"Ctrl+Alt+4", L"\uE7F4", false, false, false, true,
                      []() { ApplyTopology(MonitorTopology::External, true); }});
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Monitör Presetlerini Yönet...", L"", L"\uE713", false, false, false, true,
+    items.push_back({Loc(L"Manage Monitor Presets...", L"Monitör Presetlerini Yönet..."), L"", L"\uE713", false, false, false, true,
                      []() { MonitorPresetEditor::Instance().Show(); }});
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::MediaMonitor); }});
 
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }

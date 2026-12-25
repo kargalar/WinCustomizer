@@ -2,8 +2,11 @@
 #include "ui/input_dialog.h"
 #include "core/config.h"
 #include "core/d2d_renderer.h"
+#include "core/i18n.h"
+#include "core/scroll_helper.h"
 #include "core/explorer_store.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <commctrl.h>
@@ -100,7 +103,7 @@ public:
     FileDialogInstance(HWND owner, const FileDialogOptions& opts)
         : m_owner(owner), m_opts(opts) {
         if (m_opts.mode == FileDialogOptions::Mode::OpenFile && m_opts.filters.empty()) {
-            m_opts.filters.push_back({L"Tüm Dosyalar (*.*)", {}});
+            m_opts.filters.push_back({Loc(L"All Files (*.*)", L"Tüm Dosyalar (*.*)"), {}});
         }
     }
 
@@ -143,8 +146,8 @@ public:
         std::wstring title = m_opts.title;
         if (title.empty()) {
             title = (m_opts.mode == FileDialogOptions::Mode::SelectFolder)
-                        ? L"Klasör Seç — WinCustomizer"
-                        : L"Dosya Seç — WinCustomizer";
+                        ? Loc(L"Select Folder — WinCustomizer", L"Klasör Seç — WinCustomizer")
+                        : Loc(L"Select File — WinCustomizer", L"Dosya Seç — WinCustomizer");
         }
 
         DWORD exStyle = WS_EX_DLGMODALFRAME;
@@ -219,7 +222,7 @@ private:
             if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
                 di.label = std::wstring(vol) + L" (" + std::wstring(p, 2) + L")";
             } else {
-                di.label = L"Yerel Disk (" + std::wstring(p, 2) + L")";
+                di.label = std::wstring(Loc(L"Local Disk (", L"Yerel Disk (")) + std::wstring(p, 2) + L")";
             }
             ULARGE_INTEGER avail{}, total{}, freeBytes{};
             if (GetDiskFreeSpaceExW(p, &avail, &total, &freeBytes)) {
@@ -251,12 +254,14 @@ private:
             }
         }
 
-        ReloadEntries();
+        ReloadEntries(m_hwnd != nullptr && IsWindowVisible(m_hwnd));
         Invalidate();
     }
 
-    void ReloadEntries() {
+    void ReloadEntries(bool showErrorDialog = false) {
         m_allEntries.clear();
+        m_lastLoadError = ERROR_SUCCESS;
+        m_lastLoadErrorText.clear();
 
         std::wstring search = m_currentPath;
         if (!search.empty() && search.back() != L'\\') search += L'\\';
@@ -266,7 +271,18 @@ private:
         HANDLE hFind = FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd,
                                         FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
         if (hFind == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
+                m_lastLoadError = err;
+                m_lastLoadErrorText = WinUtils::FormatWin32Error(err);
+            }
             ApplyFilterAndSort();
+            if (showErrorDialog && m_lastLoadError != ERROR_SUCCESS && m_hwnd) {
+                Invalidate();
+                WinUtils::ShowFileErrorDialog(m_hwnd, Loc(L"Could Not Open Folder", L"Klasör Açılamadı"),
+                                              Loc(L"Could not read the contents of this folder.", L"Bu klasörün içeriği okunamadı."),
+                                              m_lastLoadError, {m_currentPath});
+            }
             return;
         }
 
@@ -295,7 +311,7 @@ private:
             fe.dateStr = WinUtils::FormatFileTime(fd.ftLastWriteTime);
 
             if (isDir) {
-                fe.typeLabel = L"Klasör";
+                fe.typeLabel = Loc(L"Folder", L"Klasör");
                 fe.folderIcon = ExplorerStore::GetFolderIcon(fe.fullPath);
             } else {
                 fe.extLower = WinUtils::GetFileExtensionLower(fe.name);
@@ -303,9 +319,9 @@ private:
                     std::wstring up = fe.extLower.substr(1);
                     std::transform(up.begin(), up.end(), up.begin(),
                                    [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
-                    fe.typeLabel = up + L" Dosyası";
+                    fe.typeLabel = up + Loc(L" File", L" Dosyası");
                 } else {
-                    fe.typeLabel = L"Dosya";
+                    fe.typeLabel = Loc(L"File", L"Dosya");
                 }
                 ULARGE_INTEGER sz{};
                 sz.LowPart = fd.nFileSizeLow;
@@ -494,9 +510,9 @@ private:
 
     void CreateNewFolderPrompt() {
         std::wstring name;
-        if (DarkInputDialog::Show(m_hwnd, L"Yeni Klasör", L"Klasör adı:", L"Yeni Klasör", name) && !name.empty()) {
+        if (DarkInputDialog::Show(m_hwnd, Loc(L"New Folder", L"Yeni Klasör"), Loc(L"Folder name:", L"Klasör adı:"), Loc(L"New Folder", L"Yeni Klasör"), name) && !name.empty()) {
             std::wstring created;
-            if (WinUtils::CreateNewFolder(m_currentPath, name, &created)) {
+            if (WinUtils::CreateNewFolder(m_currentPath, name, &created, m_hwnd)) {
                 ReloadEntries();
                 // Select newly created folder
                 std::wstring low = ToLower(created);
@@ -709,7 +725,7 @@ private:
         m_searchRect = D2D1::RectF(rx - searchW, 9.0f, rx, kToolBarH - 9.0f);
         m_d2d.DrawTextField(m_searchRect, m_inlineEditActive && m_editingSearch, false, 7.0f, L"\uE721");
         if (!(m_inlineEditActive && m_editingSearch)) {
-            std::wstring q = m_searchQuery.empty() ? L"Ara... (Ctrl+F)" : m_searchQuery;
+            std::wstring q = m_searchQuery.empty() ? std::wstring(Loc(L"Search... (Ctrl+F)", L"Ara... (Ctrl+F)")) : m_searchQuery;
             m_d2d.DrawTextStr(q,
                               D2D1::RectF(m_searchRect.left + 30.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
                               m_d2d.FontSmall(), m_searchQuery.empty() ? Theme::TextMuted : Theme::TextPrimary);
@@ -780,7 +796,7 @@ private:
         rt->PushAxisAlignedClip(D2D1::RectF(0, contentTop, kSidebarW, contentBot), D2D1_ANTIALIAS_MODE_ALIASED);
 
         float sy = contentTop + 12.0f;
-        m_d2d.DrawTextStr(L"HIZLI ERİŞİM", D2D1::RectF(14.0f, sy, kSidebarW - 10.0f, sy + 18.0f),
+        m_d2d.DrawTextStr(Loc(L"QUICK ACCESS", L"HIZLI ERİŞİM"), D2D1::RectF(14.0f, sy, kSidebarW - 10.0f, sy + 18.0f),
                           m_d2d.FontSmall(), Theme::TextMuted);
         sy += 22.0f;
 
@@ -805,7 +821,7 @@ private:
         }
 
         sy += 12.0f;
-        m_d2d.DrawTextStr(L"SÜRÜCÜLER", D2D1::RectF(14.0f, sy, kSidebarW - 10.0f, sy + 18.0f),
+        m_d2d.DrawTextStr(Loc(L"DRIVES", L"SÜRÜCÜLER"), D2D1::RectF(14.0f, sy, kSidebarW - 10.0f, sy + 18.0f),
                           m_d2d.FontSmall(), Theme::TextMuted);
         sy += 22.0f;
 
@@ -854,7 +870,12 @@ private:
             m_d2d.FillRoundRect(m_headerRect, 0.0f, Theme::BgBase);
             m_d2d.DrawLine(listX, contentTop + kHeaderH, sz.width, contentTop + kHeaderH, Theme::BorderSubtle, 1.0f);
 
-            const wchar_t* titles[4] = {L"Ad", L"Değiştirme Tarihi", L"Tür", L"Boyut"};
+            const wchar_t* titles[4] = {
+                Loc(L"Name", L"Ad"),
+                Loc(L"Date Modified", L"Değiştirme Tarihi"),
+                Loc(L"Type", L"Tür"),
+                Loc(L"Size", L"Boyut")
+            };
             float cx = listX + 12.0f;
             for (int c = 0; c < 4; ++c) {
                 m_colRects[c] = D2D1::RectF(cx, contentTop, cx + colW[c], contentTop + kHeaderH);
@@ -881,13 +902,22 @@ private:
 
         float viewH = m_listRect.bottom - m_listRect.top;
         if (m_visibleIndices.empty()) {
-            const wchar_t* emptyMsg = !m_searchQuery.empty()
-                                          ? L"Aramayla eşleşen öğe bulunamadı."
-                                          : (m_opts.mode == FileDialogOptions::Mode::SelectFolder
-                                                 ? L"Bu klasörde alt klasör yok."
-                                                 : L"Bu klasörde uygun dosya yok.");
-            m_d2d.DrawTextStr(emptyMsg, m_listRect, m_d2d.FontBody(), Theme::TextMuted,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            m_scroll.ClearPane(0);
+            if (m_lastLoadError != ERROR_SUCCESS) {
+                std::wstring errMsg = m_lastLoadErrorText.empty()
+                                          ? std::wstring(Loc(L"Could not access this folder.", L"Bu klasöre erişilemedi."))
+                                          : m_lastLoadErrorText;
+                m_d2d.DrawTextStr(errMsg, m_listRect, m_d2d.FontBody(), Theme::Warning,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                const wchar_t* emptyMsg = !m_searchQuery.empty()
+                                              ? Loc(L"No items match your search.", L"Aramayla eşleşen öğe bulunamadı.")
+                                              : (m_opts.mode == FileDialogOptions::Mode::SelectFolder
+                                                     ? Loc(L"No subfolders in this folder.", L"Bu klasörde alt klasör yok.")
+                                                     : Loc(L"No matching files in this folder.", L"Bu klasörde uygun dosya yok."));
+                m_d2d.DrawTextStr(emptyMsg, m_listRect, m_d2d.FontBody(), Theme::TextMuted,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
         } else if (!m_isGrid) {
             float totalH = static_cast<float>(m_visibleIndices.size()) * kRowH;
             float maxScroll = std::max(0.0f, totalH - viewH);
@@ -925,12 +955,10 @@ private:
                 }
             }
 
-            if (maxScroll > 0.0f) {
-                float thumbH = std::max(28.0f, (viewH / totalH) * viewH);
-                float thumbY = m_listRect.top + (m_scrollY / maxScroll) * (viewH - thumbH);
-                m_d2d.FillRoundRect(D2D1::RectF(sz.width - 9.0f, thumbY, sz.width - 3.0f, thumbY + thumbH),
-                                    3.0f, Theme::BorderSubtle);
-            }
+            ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+                sz.width - 1.0f, m_listRect.top, m_listRect.bottom, totalH, m_scrollY, 28.0f, 14.0f, 2.5f, 5.5f);
+            m_scroll.SetPane(0, sb);
+            m_scroll.DrawPane(m_d2d, 0);
         } else {
             float availW = (m_listRect.right - m_listRect.left) - 28.0f;
             m_gridCols = std::max(1, static_cast<int>((availW + kGridGap) / (kGridCellW + kGridGap)));
@@ -971,14 +999,13 @@ private:
                 }
             }
 
-            if (maxScroll > 0.0f) {
-                float thumbH = std::max(28.0f, (viewH / totalH) * viewH);
-                float thumbY = m_listRect.top + (m_scrollY / maxScroll) * (viewH - thumbH);
-                m_d2d.FillRoundRect(D2D1::RectF(sz.width - 9.0f, thumbY, sz.width - 3.0f, thumbY + thumbH),
-                                    3.0f, Theme::BorderSubtle);
-            }
+            ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+                sz.width - 1.0f, m_listRect.top, m_listRect.bottom, totalH, m_scrollY, 28.0f, 14.0f, 2.5f, 5.5f);
+            m_scroll.SetPane(0, sb);
+            m_scroll.DrawPane(m_d2d, 0);
         }
         rt->PopAxisAlignedClip();
+        m_scroll.DrawAutoScrollIndicator(m_d2d);
 
         // 4. BOTTOM ACTION BAR
         float fy = contentBot;
@@ -990,7 +1017,7 @@ private:
         float btnY = fy + (kFooterH - btnH) * 0.5f;
         std::wstring okLabel = m_opts.confirmButtonText;
         if (okLabel.empty()) {
-            okLabel = (m_opts.mode == FileDialogOptions::Mode::SelectFolder) ? L"Klasörü Seç" : L"Seç";
+            okLabel = (m_opts.mode == FileDialogOptions::Mode::SelectFolder) ? Loc(L"Select Folder", L"Klasörü Seç") : Loc(L"Select", L"Seç");
         }
         float okW = (m_opts.mode == FileDialogOptions::Mode::SelectFolder) ? 124.0f : 96.0f;
         float cancelW = 86.0f;
@@ -999,7 +1026,7 @@ private:
         m_cancelBtnRect = D2D1::RectF(m_okBtnRect.left - 10.0f - cancelW, btnY, m_okBtnRect.left - 10.0f, btnY + btnH);
 
         bool canOk = CanConfirm();
-        m_d2d.DrawButton(m_cancelBtnRect, L"İptal", false, m_hoverCancel);
+        m_d2d.DrawButton(m_cancelBtnRect, Loc(L"Cancel", L"İptal"), false, m_hoverCancel);
         m_d2d.DrawButton(m_okBtnRect, okLabel, true, m_hoverOk && canOk, !canOk);
 
         // Filter pills (OpenFile mode with multiple filters)
@@ -1043,7 +1070,7 @@ private:
                 pillText = m_currentPath;
                 pillCol = Theme::TextPrimary;
             } else {
-                pillText = L"Bir dosya seçin...";
+                pillText = Loc(L"Select a file...", L"Bir dosya seçin...");
                 pillCol = Theme::TextMuted;
             }
 
@@ -1295,6 +1322,13 @@ private:
             float x = GET_X_LPARAM(lParam) / scale;
             float y = GET_Y_LPARAM(lParam) / scale;
 
+            bool sbHoverChanged = false;
+            if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int, float newScroll) {
+                    self->m_scrollY = newScroll;
+                }, sbHoverChanged)) {
+                return 0;
+            }
+
             int hTb = -1, hBc = -1, hSide = -1, hItem = -1, hFilt = -1;
             for (int i = 0; i < 6; ++i) {
                 if (PtIn(self->m_toolbarBtns[i], x, y)) { hTb = i; break; }
@@ -1314,11 +1348,13 @@ private:
             for (int i = 0; i < static_cast<int>(self->m_filterRects.size()); ++i) {
                 if (PtIn(self->m_filterRects[i], x, y)) { hFilt = i; break; }
             }
-            hItem = self->HitTestItem(x, y);
+            if (!self->m_scroll.HitAnyScrollbar(x, y, 1)) {
+                hItem = self->HitTestItem(x, y);
+            }
             bool hOk = PtIn(self->m_okBtnRect, x, y);
             bool hCan = PtIn(self->m_cancelBtnRect, x, y);
 
-            if (hTb != self->m_hoverToolbar || hBc != self->m_hoverBreadcrumb ||
+            if (sbHoverChanged || hTb != self->m_hoverToolbar || hBc != self->m_hoverBreadcrumb ||
                 hSide != self->m_hoverSidebar || hItem != self->m_hoverItem ||
                 hFilt != self->m_hoverFilter || hOk != self->m_hoverOk || hCan != self->m_hoverCancel) {
                 self->m_hoverToolbar = hTb;
@@ -1330,19 +1366,78 @@ private:
                 self->m_hoverCancel = hCan;
                 self->Invalidate();
             }
+            if (hTb == 0) {
+                UiTooltip::Instance().Update(hwnd, Loc(L"Back", L"Geri"), self->m_toolbarBtns[0]);
+            } else if (hTb == 1) {
+                UiTooltip::Instance().Update(hwnd, Loc(L"Forward", L"İleri"), self->m_toolbarBtns[1]);
+            } else if (hTb == 2) {
+                UiTooltip::Instance().Update(hwnd, Loc(L"Up", L"Üst Klasör"), self->m_toolbarBtns[2]);
+            } else if (hTb == 3) {
+                UiTooltip::Instance().Update(hwnd, Loc(L"Refresh", L"Yenile"), self->m_toolbarBtns[3]);
+            } else if (hTb == 4) {
+                UiTooltip::Instance().Update(hwnd, Loc(L"New Folder", L"Yeni Klasör"), self->m_toolbarBtns[4]);
+            } else if (hTb == 5) {
+                UiTooltip::Instance().Update(hwnd, self->m_isGrid ? Loc(L"List View", L"Liste Görünümü") : Loc(L"Grid View", L"Izgara Görünümü"), self->m_toolbarBtns[5]);
+            } else {
+                UiTooltip::Instance().Hide(hwnd);
+            }
             return 0;
         }
         case WM_MOUSELEAVE:
             self->m_trackingMouse = false;
+            UiTooltip::Instance().Hide(hwnd);
+            self->m_scroll.OnMouseLeave();
             self->m_hoverToolbar = self->m_hoverBreadcrumb = self->m_hoverSidebar = self->m_hoverItem = self->m_hoverFilter = -1;
             self->m_hoverOk = self->m_hoverCancel = false;
             self->Invalidate();
             return 0;
+        case WM_TIMER:
+            if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+                float dx = 0.0f, dy = 0.0f;
+                if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                    self->m_scrollY = std::clamp(self->m_scrollY + dy, 0.0f, self->m_scroll.panes[0].maxScroll);
+                    self->Invalidate();
+                }
+                return 0;
+            }
+            break;
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
+            break;
+        case WM_CAPTURECHANGED:
+            self->m_scroll.OnCaptureChanged(hwnd);
+            return 0;
         case WM_LBUTTONDOWN: {
+            UiTooltip::Instance().Hide(hwnd);
             float scale = WinUtils::GetDpiScale(hwnd);
-            self->HandleClick(GET_X_LPARAM(lParam) / scale, GET_Y_LPARAM(lParam) / scale, false);
+            float x = GET_X_LPARAM(lParam) / scale;
+            float y = GET_Y_LPARAM(lParam) / scale;
+            if (self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
+                    self->m_scrollY = newScroll;
+                })) {
+                return 0;
+            }
+            self->HandleClick(x, y, false);
             return 0;
         }
+        case WM_LBUTTONUP:
+            if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
+            return 0;
+        case WM_MBUTTONDOWN: {
+            float scale = WinUtils::GetDpiScale(hwnd);
+            float x = GET_X_LPARAM(lParam) / scale;
+            float y = GET_Y_LPARAM(lParam) / scale;
+            if (self->m_scroll.autoScrollActive || PtIn(self->m_listRect, x, y)) {
+                self->m_scroll.StartAutoScroll(hwnd, 0, x, y);
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP:
+            if (self->m_scroll.OnMButtonUp(hwnd)) return 0;
+            return 0;
+        case WM_RBUTTONDOWN:
+            if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
+            return 0;
         case WM_LBUTTONDBLCLK: {
             float scale = WinUtils::GetDpiScale(hwnd);
             self->HandleClick(GET_X_LPARAM(lParam) / scale, GET_Y_LPARAM(lParam) / scale, true);
@@ -1355,18 +1450,21 @@ private:
             return TRUE;
         }
         case WM_MOUSEWHEEL: {
+            self->m_scroll.StopAutoScroll(hwnd);
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             self->m_scrollY = std::max(0.0f, self->m_scrollY - (delta / 120.0f) * 60.0f);
             self->Invalidate();
             return 0;
         }
         case WM_KEYDOWN:
+            if (wParam == VK_ESCAPE && self->m_scroll.StopAutoScroll(hwnd)) return 0;
             self->HandleKeyDown(wParam);
             return 0;
         case WM_CLOSE:
             self->CancelDialog();
             return 0;
         case WM_DESTROY:
+            UiTooltip::Instance().Hide(hwnd);
             self->m_iconCache.clear();
             self->m_d2d.Detach();
             if (self->m_editFont) { DeleteObject(self->m_editFont); self->m_editFont = nullptr; }
@@ -1398,6 +1496,8 @@ private:
 
     std::vector<PickerEntry> m_allEntries;
     std::vector<size_t> m_visibleIndices;
+    DWORD m_lastLoadError = ERROR_SUCCESS;
+    std::wstring m_lastLoadErrorText;
     std::wstring m_searchQuery;
     int m_activeFilter = 0;
 
@@ -1405,6 +1505,7 @@ private:
     bool m_sortAsc = true;
     bool m_isGrid = false;
     float m_scrollY = 0.0f;
+    ScrollUI::Controller m_scroll;
     int m_gridCols = 5;
     int m_selectedIdx = -1;
 

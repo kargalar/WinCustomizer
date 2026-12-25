@@ -28,15 +28,22 @@ bool ClipboardHasFiles();
 bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner = nullptr);
 
 // File operations
-bool OpenWithDefaultApp(const std::wstring& path);
+bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog = false, HWND owner = nullptr);
 bool ShowFileProperties(const std::wstring& path, HWND owner = nullptr);
 bool OpenTerminalAt(const std::wstring& dirPath);
 bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner = nullptr);
 bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool isCopy, HWND owner = nullptr);
 bool StartShellDragDrop(const std::vector<std::wstring>& paths);
-bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName, std::wstring* outNewPath = nullptr);
-bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath = nullptr);
-bool CreateNewTextFile(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath = nullptr);
+bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName, std::wstring* outNewPath = nullptr, HWND owner = nullptr);
+bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath = nullptr, HWND owner = nullptr);
+bool CreateNewTextFile(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath = nullptr, HWND owner = nullptr);
+
+// Error formatting & user-facing file error dialogs
+std::wstring FormatWin32Error(DWORD errCode);
+std::wstring FormatShellFileOpError(int opCode);
+void ShowFileErrorDialog(HWND owner, const std::wstring& title, const std::wstring& summary,
+                         DWORD errCode, const std::vector<std::wstring>& relatedPaths = {},
+                         bool isShellOpCode = false);
 bool IsDirectory(const std::wstring& path);
 std::wstring GetParentDir(const std::wstring& path);
 std::wstring GetFileName(const std::wstring& path);
@@ -74,6 +81,6 @@ bool ToggleDesktopIcons();
 bool PickCustomColor(HWND owner, COLORREF current, COLORREF& outColor);
 bool BrowseForAppFile(HWND owner, std::wstring& outPath);
 bool BrowseForIconFile(HWND owner, std::wstring& outPath);
-bool BrowseForFolder(HWND owner, std::wstring& outPath, const std::wstring& title = L"Klasör Seç");
+bool BrowseForFolder(HWND owner, std::wstring& outPath, const std::wstring& title = L"");
 
 } // namespace WinUtils

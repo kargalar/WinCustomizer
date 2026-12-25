@@ -1,5 +1,6 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
 #include <functional>
 #include <map>
 #include <string>
@@ -10,6 +11,10 @@ struct StartAppEntry {
     std::wstring name;
     std::wstring target;   // path, executable, URI (ms-settings:), or "builtin:..."
     std::wstring iconGlyph;
+    std::wstring keywords; // extra search aliases (not displayed)
+    bool isSetting = false;
+    int gridCol = -1;      // Free layout grid column (-1 = unassigned)
+    int gridRow = -1;      // Free layout grid row (-1 = unassigned)
 };
 
 class CustomStartMenu {
@@ -24,6 +29,9 @@ public:
     void RefreshTheme();
     bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
     static const wchar_t* PositionName(int pos);
+    static const wchar_t* LayoutModeName(bool freeLayout);
+    void SetFreeLayout(bool freeLayout);
+    bool IsFreeLayout() const;
 
     bool IsPinned(const std::wstring& target);
     void PinApp(const StartAppEntry& app);
@@ -50,8 +58,11 @@ private:
     void ShowPowerMenu(POINT screenPt);
     void CancelPinDrag();
     int HitTestPinDropSlot(float x, float y) const;
+    std::pair<int, int> HitTestFreeDropCell(float x, float y, int pinCols, int maxRow) const;
+    std::pair<int, int> FindFirstFreeCell(int pinCols, int excludeIdx = -1) const;
+    void EnsureFreePositions(int pinCols);
     void DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float iconSz, float maxIconDim,
-                     float labelH, bool hov, bool remHov, bool isDragging);
+                     float labelH, bool hov, bool isDragging);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -73,21 +84,23 @@ private:
     bool m_showAllApps = false;
     bool m_suppressDeactivate = false;
     float m_scrollY = 0.0f;
+    ScrollUI::Controller m_scroll;
     int m_selectedListIdx = 0;
 
     // Hover states
     int m_hoverPin = -1;
-    int m_hoverPinRemove = -1;
     int m_hoverListRow = -1;
     int m_hoverListPinBtn = -1;
     int m_hoverHeaderBtn = -1; // 0=Pinned tab, 1=All Apps tab, 2=+Add
     int m_hoverFooterBtn = -1; // 0=Explorer, 1=Lock, 2=Sleep, 3=Power
     bool m_trackingMouse = false;
 
-    // Drag-to-reorder state for pinned items
+    // Drag-to-reorder / free-drop state for pinned items
     int m_dragPinCandidate = -1;
     int m_dragPinIndex = -1;
     int m_dragTargetPin = -1;
+    int m_dragTargetCol = -1;
+    int m_dragTargetRow = -1;
     bool m_isDraggingPin = false;
     float m_dragStartX = 0.0f;
     float m_dragStartY = 0.0f;
@@ -102,7 +115,6 @@ private:
     D2D1_RECT_F m_contentRect{};
     D2D1_RECT_F m_footerBtns[4]{};
     std::vector<D2D1_RECT_F> m_pinRects;
-    std::vector<D2D1_RECT_F> m_pinRemoveRects;
     int m_pinGridCols = 4;
     float m_pinGridCardW = 100.0f;
     float m_pinGridCardH = 84.0f;

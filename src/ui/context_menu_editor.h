@@ -1,6 +1,7 @@
 #pragma once
 #include "core/context_menu_config.h"
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -36,9 +37,12 @@ private:
     void OpenGroupPickerForEntry(size_t entryIdx, const D2D1_RECT_F& anchorRect);
     void OpenIconPickerForEntry(size_t entryIdx, const D2D1_RECT_F& anchorRect);
     void OpenIconPickerForGroup(size_t groupIdx, const D2D1_RECT_F& anchorRect);
+    void OpenItemColorPicker(size_t entryIdx, const D2D1_RECT_F& anchorRect);
+    void OpenDividerColorPicker(int groupIdx, const D2D1_RECT_F& anchorRect); // groupIdx = -1 for global default
     void OpenActionTypePicker(const D2D1_RECT_F& anchorRect);
     void OpenExtPresetPicker(const D2D1_RECT_F& anchorRect);
     void OpenResetMenu(const D2D1_RECT_F& anchorRect);
+    void RenameEntryWithDialog(size_t entryIdx);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -51,6 +55,7 @@ private:
     int m_hoverFilter = -1;
 
     // Items tab state
+    bool m_selectedIsGroup = false;
     int m_selectedIndex = 0; // Real index in ContextMenuConfig::Entries()
     float m_listScrollY = 0.0f;
     float m_listContentH = 0.0f;
@@ -60,12 +65,12 @@ private:
     int m_hoverListToggle = -1;
     int m_hoverTopBtn = -1;
     int m_hoverInspZone = -1;
-    bool m_justSaved = false;
     bool m_syncingControls = false;
 
     // Drag-and-drop state (Items list)
     bool m_mouseDownInList = false;
     bool m_dragging = false;
+    bool m_dragIsGroup = false;
     int m_dragStartVisual = -1;
     int m_dragInsertVisual = -1;
     float m_dragStartY = 0.0f;
@@ -75,6 +80,8 @@ private:
     int m_selectedGroup = 0;
     float m_grpScrollY = 0.0f;
     int m_hoverGrpZone = -1;
+    D2D1_RECT_F m_grpListRect{};
+    ScrollUI::Controller m_scroll;
 
     bool m_trackingMouse = false;
 
@@ -93,6 +100,8 @@ private:
     int m_hoverEditIdx = -1;
 
     struct RowRect {
+        bool isGroupHeader = false;
+        size_t groupIndex = 0;
         size_t realIndex = 0;
         D2D1_RECT_F row{};
         D2D1_RECT_F toggleRect{};
@@ -107,7 +116,7 @@ private:
     std::vector<ClickZone> m_grpZones;
 
     D2D1_RECT_F m_tabBtns[2]{};
-    D2D1_RECT_F m_topBtns[3]{};
+    D2D1_RECT_F m_topBtns[4]{};
     D2D1_RECT_F m_filterBtns[5]{};
     D2D1_RECT_F m_listRect{};
     D2D1_RECT_F m_inspRect{};

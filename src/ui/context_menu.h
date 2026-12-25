@@ -1,4 +1,5 @@
 #pragma once
+#include "core/context_menu_config.h"
 #include "core/d2d_renderer.h"
 #include "hooks/shell_inspector.h"
 #include <functional>
@@ -18,6 +19,10 @@ struct DarkMenuItem {
     std::function<void()> action;
     std::function<void()> rightClickAction;
     std::vector<DarkMenuItem> subItems;
+    bool hasCustomColor = false;
+    D2D1_COLOR_F customColor{};
+    bool isToggle = false;
+    bool isChecked = false;
 
     bool HasSubMenu() const { return !subItems.empty(); }
 
@@ -26,6 +31,21 @@ struct DarkMenuItem {
         item.isSeparator = true;
         return item;
     }
+
+    static DarkMenuItem SeparatorWithColor(D2D1_COLOR_F color) {
+        DarkMenuItem item;
+        item.isSeparator = true;
+        item.hasCustomColor = true;
+        item.customColor = color;
+        return item;
+    }
+};
+
+struct FileMenuExtras {
+    bool isGridView = false;
+    std::function<void()> onToggleViewMode;
+    std::function<void()> onConfigureColumns;
+    std::function<void(const std::wstring&)> onNewFolder;
 };
 
 class DarkContextMenu {
@@ -45,7 +65,10 @@ public:
                       std::function<void(const std::wstring&)> onOpenInCustomExplorer,
                       std::function<void()> onRefresh,
                       std::function<void()> onOpenControlCenter,
-                      std::vector<DarkMenuItem> extraTopItems = {});
+                      std::vector<DarkMenuItem> extraTopItems = {},
+                      uint32_t activeLocation = CTX_LOC_ALL,
+                      FileMenuExtras extras = {},
+                      bool isShiftHeld = false);
 
     // Quick dark popup to pick a custom icon & color for a folder
     void ShowFolderIconPicker(POINT screenPt, const std::wstring& folderPath, std::function<void()> onChanged);

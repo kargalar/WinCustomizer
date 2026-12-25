@@ -1,6 +1,7 @@
 #include "modules/shortcut_manager.h"
 #include "modules/monitor_switcher.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/system_media.h"
 #include "core/win_utils.h"
 #include "ui/file_explorer.h"
@@ -221,35 +222,35 @@ ShortcutManager& ShortcutManager::Instance() {
 
 const wchar_t* ShortcutManager::ActionName(ShortcutActionType t) {
     switch (t) {
-    case ShortcutActionType::TypeText:             return L"Metin Yaz";
-    case ShortcutActionType::LaunchPath:           return L"Dosya / Uygulama / URL Aç";
-    case ShortcutActionType::RemapKeys:            return L"Tuş Kombinasyonu Gönder";
-    case ShortcutActionType::VolumeUp:             return L"Ses Aç (+10%)";
-    case ShortcutActionType::VolumeDown:           return L"Ses Kıs (-10%)";
-    case ShortcutActionType::VolumeMute:           return L"Sesi Kapat / Aç";
-    case ShortcutActionType::BrightnessUp:         return L"Parlaklık Artır (+10%)";
-    case ShortcutActionType::BrightnessDown:       return L"Parlaklık Azalt (-10%)";
-    case ShortcutActionType::MediaPlayPause:       return L"Medya Oynat / Duraklat";
-    case ShortcutActionType::MediaNext:            return L"Sonraki Parça";
-    case ShortcutActionType::MediaPrev:            return L"Önceki Parça";
-    case ShortcutActionType::CloseActiveWindow:    return L"Aktif Pencereyi Kapat";
-    case ShortcutActionType::MinimizeActiveWindow: return L"Aktif Pencereyi Küçült";
-    case ShortcutActionType::ToggleTopmost:        return L"Her Zaman Üstte (Pin)";
-    case ShortcutActionType::MonitorInternal:      return L"Monitör: Yalnızca PC";
-    case ShortcutActionType::MonitorClone:         return L"Monitör: Yinele";
-    case ShortcutActionType::MonitorExtend:        return L"Monitör: Genişlet";
-    case ShortcutActionType::MonitorExternal:      return L"Monitör: Yalnızca 2. Ekran";
-    case ShortcutActionType::OpenExplorer:         return L"Özel Explorer Aç";
-    case ShortcutActionType::OpenStartMenu:        return L"Özel Başlat Aç";
-    case ShortcutActionType::LockPC:               return L"Bilgisayarı Kilitle";
-    case ShortcutActionType::NextVirtualDesktop:   return L"Sonraki Masaüstü";
-    case ShortcutActionType::PrevVirtualDesktop:   return L"Önceki Masaüstü";
-    case ShortcutActionType::ShutdownPC:           return L"Bilgisayarı Kapat";
-    case ShortcutActionType::RestartPC:            return L"Bilgisayarı Yeniden Başlat";
-    case ShortcutActionType::OpenTaskManager:      return L"Görev Yöneticisini Aç";
-    case ShortcutActionType::OpenCommandPrompt:    return L"Komut İstemini Aç";
-    case ShortcutActionType::OpenDownloads:        return L"İndirilenler Klasörünü Aç";
-    default: return L"Metin Yaz";
+    case ShortcutActionType::TypeText:             return Loc(L"Type Text", L"Metin Yaz");
+    case ShortcutActionType::LaunchPath:           return Loc(L"Open File / App / URL", L"Dosya / Uygulama / URL Aç");
+    case ShortcutActionType::RemapKeys:            return Loc(L"Send Key Combination", L"Tuş Kombinasyonu Gönder");
+    case ShortcutActionType::VolumeUp:             return Loc(L"Volume Up (+10%)", L"Ses Aç (+10%)");
+    case ShortcutActionType::VolumeDown:           return Loc(L"Volume Down (-10%)", L"Ses Kıs (-10%)");
+    case ShortcutActionType::VolumeMute:           return Loc(L"Mute / Unmute", L"Sesi Kapat / Aç");
+    case ShortcutActionType::BrightnessUp:         return Loc(L"Brightness Up (+10%)", L"Parlaklık Artır (+10%)");
+    case ShortcutActionType::BrightnessDown:       return Loc(L"Brightness Down (-10%)", L"Parlaklık Azalt (-10%)");
+    case ShortcutActionType::MediaPlayPause:       return Loc(L"Media Play / Pause", L"Medya Oynat / Duraklat");
+    case ShortcutActionType::MediaNext:            return Loc(L"Next Track", L"Sonraki Parça");
+    case ShortcutActionType::MediaPrev:            return Loc(L"Previous Track", L"Önceki Parça");
+    case ShortcutActionType::CloseActiveWindow:    return Loc(L"Close Active Window", L"Aktif Pencereyi Kapat");
+    case ShortcutActionType::MinimizeActiveWindow: return Loc(L"Minimize Active Window", L"Aktif Pencereyi Küçült");
+    case ShortcutActionType::ToggleTopmost:        return Loc(L"Always on Top (Pin)", L"Her Zaman Üstte (Pin)");
+    case ShortcutActionType::MonitorInternal:      return Loc(L"Monitor: PC Only", L"Monitör: Yalnızca PC");
+    case ShortcutActionType::MonitorClone:         return Loc(L"Monitor: Duplicate", L"Monitör: Yinele");
+    case ShortcutActionType::MonitorExtend:        return Loc(L"Monitor: Extend", L"Monitör: Genişlet");
+    case ShortcutActionType::MonitorExternal:      return Loc(L"Monitor: 2nd Screen Only", L"Monitör: Yalnızca 2. Ekran");
+    case ShortcutActionType::OpenExplorer:         return Loc(L"Open Custom Explorer", L"Özel Explorer Aç");
+    case ShortcutActionType::OpenStartMenu:        return Loc(L"Open Custom Start", L"Özel Başlat Aç");
+    case ShortcutActionType::LockPC:               return Loc(L"Lock PC", L"Bilgisayarı Kilitle");
+    case ShortcutActionType::NextVirtualDesktop:   return Loc(L"Next Desktop", L"Sonraki Masaüstü");
+    case ShortcutActionType::PrevVirtualDesktop:   return Loc(L"Previous Desktop", L"Önceki Masaüstü");
+    case ShortcutActionType::ShutdownPC:           return Loc(L"Shut Down PC", L"Bilgisayarı Kapat");
+    case ShortcutActionType::RestartPC:            return Loc(L"Restart PC", L"Bilgisayarı Yeniden Başlat");
+    case ShortcutActionType::OpenTaskManager:      return Loc(L"Open Task Manager", L"Görev Yöneticisini Aç");
+    case ShortcutActionType::OpenCommandPrompt:    return Loc(L"Open Command Prompt", L"Komut İstemini Aç");
+    case ShortcutActionType::OpenDownloads:        return Loc(L"Open Downloads Folder", L"İndirilenler Klasörünü Aç");
+    default: return Loc(L"Type Text", L"Metin Yaz");
     }
 }
 
@@ -316,7 +317,7 @@ bool TriggersConflict(const ShortcutTrigger& a, const ShortcutTrigger& b) {
 }
 
 std::wstring DescribeRule(const ShortcutRule& r, bool isText) {
-    std::wstring label = isText ? L"Metin Kısayolu: " : L"Kısayol: ";
+    std::wstring label = isText ? Loc(L"Text Shortcut: ", L"Metin Kısayolu: ") : Loc(L"Shortcut: ", L"Kısayol: ");
     label += ShortcutManager::ActionName(r.action);
     if (!r.payload.empty()) {
         std::wstring p = r.payload;
@@ -379,7 +380,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
                 const auto& t = a.parsedTriggers[ti];
                 if (TriggersConflict(needle, t)) {
                     out.push_back({ShortcutSourceKind::Automation, static_cast<int>(i), static_cast<int>(ti),
-                                   t.trigger, L"Otomasyon: " + a.name});
+                                   t.trigger, std::wstring(Loc(L"Automation: ", L"Otomasyon: ")) + a.name});
                 }
             }
         }
@@ -402,7 +403,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
             pt.vk = p.vk;
             if (TriggersConflict(needle, pt)) {
                 out.push_back({ShortcutSourceKind::MonitorPreset, static_cast<int>(i), -1,
-                               p.hotkey, L"Monitör Preseti: " + p.name});
+                               p.hotkey, std::wstring(Loc(L"Monitor Preset: ", L"Monitör Preseti: ")) + p.name});
             }
         }
     }
@@ -419,7 +420,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
         }
         if (TriggersConflict(needle, opTrig)) {
             out.push_back({ShortcutSourceKind::WindowOpacity, 0, -1,
-                           cfg.wmOpacityShortcut, L"Pencere Yöneticisi: Saydamlık Kısayolu"});
+                           cfg.wmOpacityShortcut, Loc(L"Window Manager: Opacity Shortcut", L"Pencere Yöneticisi: Saydamlık Kısayolu")});
         }
     }
 
@@ -442,35 +443,35 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
 
     // Window Manager built-ins
     checkBuiltIn(cfg.windowManagerEnabled && cfg.wmAlwaysOnTopEnabled,
-                 false, true, false, false, 'F', L"Alt+F", L"Pencere Yöneticisi: Her Zaman Üstte");
+                 false, true, false, false, 'F', L"Alt+F", Loc(L"Window Manager: Always on Top", L"Pencere Yöneticisi: Her Zaman Üstte"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
-                 false, true, false, false, VK_LBUTTON, L"Alt+LMB", L"Pencere Yöneticisi: Pencere Taşıma (AltSnap)");
+                 false, true, false, false, VK_LBUTTON, L"Alt+LMB", Loc(L"Window Manager: Move Window (AltSnap)", L"Pencere Yöneticisi: Pencere Taşıma (AltSnap)"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
-                 false, true, false, false, VK_RBUTTON, L"Alt+RMB", L"Pencere Yöneticisi: Boyutlandırma (AltSnap)");
+                 false, true, false, false, VK_RBUTTON, L"Alt+RMB", Loc(L"Window Manager: Resize Window (AltSnap)", L"Pencere Yöneticisi: Boyutlandırma (AltSnap)"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
-                 false, true, false, false, VK_MBUTTON, L"Alt+MMB", L"Pencere Yöneticisi: Tam Ekran (AltSnap)");
+                 false, true, false, false, VK_MBUTTON, L"Alt+MMB", Loc(L"Window Manager: Fullscreen (AltSnap)", L"Pencere Yöneticisi: Tam Ekran (AltSnap)"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
-                 false, true, true, false, VK_MBUTTON, L"Alt+Shift+MMB", L"Pencere Yöneticisi: Pencere Menüsü (AltSnap)");
+                 false, true, true, false, VK_MBUTTON, L"Alt+Shift+MMB", Loc(L"Window Manager: Window Menu (AltSnap)", L"Pencere Yöneticisi: Pencere Menüsü (AltSnap)"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
-                 false, true, true, false, VK_MOUSE_WHEEL_ANY, L"Alt+Shift+Wheel", L"Pencere Yöneticisi: Pencereyi Katla (AltSnap)");
+                 false, true, true, false, VK_MOUSE_WHEEL_ANY, L"Alt+Shift+Wheel", Loc(L"Window Manager: Roll Window (AltSnap)", L"Pencere Yöneticisi: Pencereyi Katla (AltSnap)"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 true, true, false, true, VK_LEFT, L"Win+Ctrl+Alt+Left", L"Pencere Yöneticisi: Bölgeye Taşı");
+                 true, true, false, true, VK_LEFT, L"Win+Ctrl+Alt+Left", Loc(L"Window Manager: Move to Zone", L"Pencere Yöneticisi: Bölgeye Taşı"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 true, true, false, true, VK_RIGHT, L"Win+Ctrl+Alt+Right", L"Pencere Yöneticisi: Bölgeye Taşı");
+                 true, true, false, true, VK_RIGHT, L"Win+Ctrl+Alt+Right", Loc(L"Window Manager: Move to Zone", L"Pencere Yöneticisi: Bölgeye Taşı"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 true, true, false, true, VK_UP, L"Win+Ctrl+Alt+Up", L"Pencere Yöneticisi: Bölgeye Taşı");
+                 true, true, false, true, VK_UP, L"Win+Ctrl+Alt+Up", Loc(L"Window Manager: Move to Zone", L"Pencere Yöneticisi: Bölgeye Taşı"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 true, true, false, true, VK_DOWN, L"Win+Ctrl+Alt+Down", L"Pencere Yöneticisi: Bölgeye Taşı");
+                 true, true, false, true, VK_DOWN, L"Win+Ctrl+Alt+Down", Loc(L"Window Manager: Move to Zone", L"Pencere Yöneticisi: Bölgeye Taşı"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 false, false, false, true, VK_PRIOR, L"Win+PageUp", L"Pencere Yöneticisi: Bölge Pencere Değiştir");
+                 false, false, false, true, VK_PRIOR, L"Win+PageUp", Loc(L"Window Manager: Cycle Zone Window", L"Pencere Yöneticisi: Bölge Pencere Değiştir"));
     checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
-                 false, false, false, true, VK_NEXT, L"Win+PageDown", L"Pencere Yöneticisi: Bölge Pencere Değiştir");
+                 false, false, false, true, VK_NEXT, L"Win+PageDown", Loc(L"Window Manager: Cycle Zone Window", L"Pencere Yöneticisi: Bölge Pencere Değiştir"));
 
     // Monitor Switcher built-ins
-    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '1', L"Ctrl+Alt+1", L"Monitör Değiştirici: Yalnızca PC");
-    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '2', L"Ctrl+Alt+2", L"Monitör Değiştirici: Yinele");
-    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '3', L"Ctrl+Alt+3", L"Monitör Değiştirici: Genişlet");
-    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '4', L"Ctrl+Alt+4", L"Monitör Değiştirici: Yalnızca 2. Ekran");
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '1', L"Ctrl+Alt+1", Loc(L"Monitor Switcher: PC Screen Only", L"Monitör Değiştirici: Yalnızca PC"));
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '2', L"Ctrl+Alt+2", Loc(L"Monitor Switcher: Duplicate", L"Monitör Değiştirici: Yinele"));
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '3', L"Ctrl+Alt+3", Loc(L"Monitor Switcher: Extend", L"Monitör Değiştirici: Genişlet"));
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '4', L"Ctrl+Alt+4", Loc(L"Monitor Switcher: Second Screen Only", L"Monitör Değiştirici: Yalnızca 2. Ekran"));
 
     // Screen Text Capture (OCR) configurable shortcut
     if (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty() &&
@@ -481,7 +482,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
         ParseTrigger(ocrTrig);
         if (ocrTrig.vk != 0 && TriggersConflict(needle, ocrTrig)) {
             out.push_back({ShortcutSourceKind::TextCapture, 0, -1,
-                           cfg.textCaptureShortcut, L"Ekran Metin Yakalama (OCR)"});
+                           cfg.textCaptureShortcut, Loc(L"Screen Text Capture (OCR)", L"Ekran Metin Yakalama (OCR)")});
         }
     }
 
@@ -494,13 +495,13 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
         ParseTrigger(clipTrig);
         if (clipTrig.vk != 0 && TriggersConflict(needle, clipTrig)) {
             out.push_back({ShortcutSourceKind::Clipboard, 0, -1,
-                           cfg.clipboardShortcut, L"Özel Pano Geçmişi"});
+                           cfg.clipboardShortcut, Loc(L"Custom Clipboard History", L"Özel Pano Geçmişi")});
         }
     }
 
     // HookManager built-ins
-    checkBuiltIn(cfg.explorerEnabled && cfg.interceptWinE, false, false, false, true, 'E', L"Win+E", L"Özel Dosya Gezgini");
-    checkBuiltIn(cfg.notificationsEnabled && cfg.notificationsInterceptWinN, false, false, false, true, 'N', L"Win+N", L"Bildirim Merkezi");
+    checkBuiltIn(cfg.explorerEnabled && cfg.interceptWinE, false, false, false, true, 'E', L"Win+E", Loc(L"Custom File Explorer", L"Özel Dosya Gezgini"));
+    checkBuiltIn(cfg.notificationsEnabled && cfg.notificationsInterceptWinN, false, false, false, true, 'N', L"Win+N", Loc(L"Notification Center", L"Bildirim Merkezi"));
 
     return out;
 }
@@ -840,18 +841,27 @@ void ShortcutManager::LoadAutomations() {
             ParseAutomationHotkey(a);
             m_automations.push_back(std::move(a));
         };
-        addDef(L"Otomatik Sol Tık", L"F1", true,
-               L"# F1'e basınca başlar, tekrar F1'e basınca durur\n"
-               L"click left\n"
-               L"sleep 50");
-        addDef(L"Seçili Metni Google'da Ara", L"Alt+S", false,
-               L"# Seçili metni kopyalar ve Google'da aratır\n"
-               L"copy_selection\n"
-               L"open https://www.google.com/search?q={SELECTION_URL}");
-        addDef(L"Seçili Metni Sitede Ara", L"Alt+G", false,
-               L"# İstediğiniz sitenin arama URL'sini yazabilirsiniz\n"
-               L"copy_selection\n"
-               L"open https://www.youtube.com/results?search_query={SELECTION_URL}");
+        addDef(Loc(L"Auto Left Click", L"Otomatik Sol Tık"), L"F1", true,
+               Loc(L"# Press F1 to start, press F1 again to stop\n"
+                   L"click left\n"
+                   L"sleep 50",
+                   L"# F1'e basınca başlar, tekrar F1'e basınca durur\n"
+                   L"click left\n"
+                   L"sleep 50"));
+        addDef(Loc(L"Search Selected Text on Google", L"Seçili Metni Google'da Ara"), L"Alt+S", false,
+               Loc(L"# Copies the selected text and searches it on Google\n"
+                   L"copy_selection\n"
+                   L"open https://www.google.com/search?q={SELECTION_URL}",
+                   L"# Seçili metni kopyalar ve Google'da aratır\n"
+                   L"copy_selection\n"
+                   L"open https://www.google.com/search?q={SELECTION_URL}"));
+        addDef(Loc(L"Search Selected Text on Site", L"Seçili Metni Sitede Ara"), L"Alt+G", false,
+               Loc(L"# You can enter the search URL of any website\n"
+                   L"copy_selection\n"
+                   L"open https://www.youtube.com/results?search_query={SELECTION_URL}",
+                   L"# İstediğiniz sitenin arama URL'sini yazabilirsiniz\n"
+                   L"copy_selection\n"
+                   L"open https://www.youtube.com/results?search_query={SELECTION_URL}"));
         SaveAutomations();
         return;
     }
@@ -866,7 +876,7 @@ void ShortcutManager::LoadAutomations() {
         AutomationRule a;
         a.enabled = GetPrivateProfileIntW(sec.c_str(), L"Enabled", 1, path.c_str()) != 0;
         a.toggleLoop = GetPrivateProfileIntW(sec.c_str(), L"ToggleLoop", 0, path.c_str()) != 0;
-        a.name = name[0] ? name : L"Otomasyon";
+        a.name = name[0] ? name : Loc(L"Automation", L"Otomasyon");
         a.trigger = trig;
         a.script = UnescapeIniMultiline(script);
         ParseAutomationHotkey(a);

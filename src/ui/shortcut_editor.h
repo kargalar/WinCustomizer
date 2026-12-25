@@ -1,5 +1,6 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
 #include "modules/shortcut_manager.h"
 #include <string>
 #include <vector>
@@ -13,6 +14,8 @@ public:
     void SetBounds(int xPx, int yPx, int wPx, int hPx);
     void Show();
     void Hide();
+    void SelectRule(int ruleIndex, int trigIndex = -1);
+    void SelectAutomation(int autoIndex);
     bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
 
 private:
@@ -61,16 +64,22 @@ private:
     int m_hoverRuleBtn = -1;     // 0=Action, 1=AddHotkey, 2=AddText, 4=CapturePayload
     int m_hoverTrigRow = -1;
     int m_hoverTrigDel = -1;
-    int m_hoverTrigType = -1;
     ShortcutRule m_editRule{};
     float m_trigScrollY = 0.0f;
+    ScrollUI::Controller m_scroll;
 
     struct TriggerHitRect {
         D2D1_RECT_F row{};
-        D2D1_RECT_F typeBtn{};
         D2D1_RECT_F delBtn{};
+        D2D1_RECT_F warnBtn{};
+        ShortcutConflict conflict{};
     };
     std::vector<TriggerHitRect> m_trigHitRects;
+    D2D1_RECT_F m_ruleWarnRect{};
+    ShortcutConflict m_ruleWarnTarget{};
+    D2D1_RECT_F m_autoWarnRect{};
+    ShortcutConflict m_autoWarnTarget{};
+    int m_hoverWarn = -1; // -1=none, 0=rule banner, 1=auto banner, 2+=trig row i
 
     // Automations tab state
     float m_autoScrollY = 0.0f;

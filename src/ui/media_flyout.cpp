@@ -1,7 +1,9 @@
 ﻿#include "ui/media_flyout.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/system_media.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <dwmapi.h>
@@ -11,13 +13,29 @@ constexpr UINT_PTR kTimerOsdAutoHide   = 5101;
 constexpr UINT_PTR kTimerMediaAutoHide = 5102;
 constexpr UINT_PTR kTimerRefreshMedia  = 5103;
 
-constexpr float kOsdW   = 320.0f;
-constexpr float kOsdH   = 58.0f;
-constexpr float kToastW = 340.0f;
-constexpr float kToastH = 74.0f;
+constexpr float kOsdW    = 160.0f;
+constexpr float kOsdVolH = 46.0f;
+constexpr float kMonRowH = 44.0f;
+constexpr float kMonPadY = 6.0f;
+constexpr float kToastW  = 340.0f;
+constexpr float kToastH  = 74.0f;
 
 constexpr float kMediaW = 356.0f;
 constexpr float kMediaH = 92.0f;
+constexpr int kEdgeMarginDip = 18;
+constexpr int kBottomOffsetDip = 18;
+
+int GetSafeBottomEdge(const MONITORINFO& mi, float scale) {
+    int bottom = mi.rcWork.bottom;
+    const auto& cfg = AppConfig::Instance();
+    if (cfg.taskbarEnabled) {
+        int barH = WinUtils::Scale(std::clamp(cfg.taskbarHeight, 36, 60), scale);
+        int dockMargin = cfg.taskbarDockMode ? WinUtils::Scale(8, scale) : 0;
+        int taskbarTop = mi.rcMonitor.bottom - (barH + dockMargin);
+        bottom = std::min(bottom, taskbarTop);
+    }
+    return bottom;
+}
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -49,7 +67,7 @@ void MediaFlyout::EnsureOsdWindow() {
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"WinCustomizer_MediaFlyout", L"",
         WS_POPUP,
-        0, 0, static_cast<int>(kOsdW), static_cast<int>(kOsdH),
+        0, 0, static_cast<int>(kOsdW), static_cast<int>(kOsdVolH),
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
 
     if (m_hwnd) {
@@ -71,11 +89,17 @@ void MediaFlyout::PresentOsd(FlyoutMode mode) {
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
     float dipW = (mode == FlyoutMode::Toast) ? kToastW : kOsdW;
-    float dipH = (mode == FlyoutMode::Toast) ? kToastH : kOsdH;
+    float dipH = kOsdVolH;
+    if (mode == FlyoutMode::Toast) {
+        dipH = kToastH;
+    } else if (mode == FlyoutMode::Brightness) {
+        size_t count = std::max<size_t>(1, m_monitors.size());
+        dipH = kMonPadY * 2.0f + static_cast<float>(count) * kMonRowH;
+    }
     int pxW = WinUtils::Scale(static_cast<int>(dipW), scale);
     int pxH = WinUtils::Scale(static_cast<int>(dipH), scale);
     int x = (mi.rcWork.left + mi.rcWork.right - pxW) / 2;
-    int y = mi.rcWork.bottom - pxH - WinUtils::Scale(18, scale);
+    int y = GetSafeBottomEdge(mi, scale) - pxH - WinUtils::Scale(kBottomOffsetDip, scale);
 
     SetWindowPos(m_hwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     m_d2d.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH));
@@ -97,7 +121,7 @@ void MediaFlyout::ShowVolume() {
 
 void MediaFlyout::ShowBrightness() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
-    m_brightness = SystemMedia::GetBrightnessPercent();
+    m_monitors = SystemMedia::GetMonitorBrightnessList();
     PresentOsd(FlyoutMode::Brightness);
     ShowMediaIfActive();
 }
@@ -125,27 +149,128 @@ void MediaFlyout::PaintOsd() {
         return;
     }
 
-    bool isBright = (m_mode == FlyoutMode::Brightness);
-    int pct = isBright ? m_brightness : (m_muted ? 0 : m_volume);
-    std::wstring icon = isBright ? L"\uE706" : (m_muted || m_volume == 0 ? L"\uE74F" : L"\uE767");
+    if (m_mode == FlyoutMode::Brightness) {
+        m_monSliderTracks.resize(m_monitors.size());
+        m_monSliderHits.resize(m_monitors.size());
 
-    m_muteBtn = D2D1::RectF(14.0f, 14.0f, 44.0f, 44.0f);
-    if (!isBright && m_muteHovered) m_d2d.FillRoundRect(m_muteBtn, 7.0f, Theme::BgHover);
-    m_d2d.DrawTextStr(icon, m_muteBtn, m_d2d.FontIcon(), m_muted && !isBright ? Theme::Danger : Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        float y = kMonPadY;
+        for (size_t i = 0; i < m_monitors.size(); ++i) {
+            const auto& mon = m_monitors[i];
+            int pct = std::clamp(mon.brightnessPercent, 0, 100);
 
-    m_sliderRect = D2D1::RectF(52.0f, 22.0f, sz.width - 58.0f, 36.0f);
-    D2D1_RECT_F track = D2D1::RectF(m_sliderRect.left, 26.0f, m_sliderRect.right, 32.0f);
-    m_d2d.FillRoundRect(track, 3.0f, Theme::BgElevated);
-    float fillW = (track.right - track.left) * (pct / 100.0f);
-    if (fillW > 1.0f) {
-        m_d2d.FillRoundRect(D2D1::RectF(track.left, track.top, track.left + fillW, track.bottom), 3.0f, Theme::Accent);
+            if (i > 0) {
+                m_d2d.DrawLine(10.0f, y, sz.width - 10.0f, y, Theme::BorderSubtle, 1.0f);
+            }
+
+            // Top line: Monitor name + percentage
+            std::wstring pctStr = std::to_wstring(pct) + L"%";
+            m_d2d.DrawTextStr(mon.name, D2D1::RectF(10.0f, y + 2.0f, sz.width - 42.0f, y + 19.0f),
+                              m_d2d.FontSmall(), Theme::TextPrimary);
+            m_d2d.DrawTextStr(pctStr, D2D1::RectF(sz.width - 42.0f, y + 2.0f, sz.width - 10.0f, y + 19.0f),
+                              m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            // Bottom line: Sun icon + draggable slider
+            float ctrlY = y + 20.0f;
+            float trackCY = ctrlY + 11.0f;
+            m_d2d.DrawTextStr(L"\uE706", D2D1::RectF(8.0f, ctrlY, 26.0f, ctrlY + 22.0f),
+                              m_d2d.FontSmall(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            D2D1_RECT_F track = D2D1::RectF(30.0f, trackCY - 2.5f, sz.width - 12.0f, trackCY + 2.5f);
+            m_monSliderTracks[i] = track;
+            m_monSliderHits[i] = D2D1::RectF(track.left - 6.0f, ctrlY, track.right + 6.0f, ctrlY + 22.0f);
+
+            m_d2d.FillRoundRect(track, 2.5f, Theme::BgElevated);
+            float knobX = track.left + (track.right - track.left) * (pct / 100.0f);
+            if (pct > 0) {
+                m_d2d.FillRoundRect(D2D1::RectF(track.left, track.top, knobX, track.bottom), 2.5f, Theme::Accent);
+            }
+            D2D1_RECT_F knobR = D2D1::RectF(knobX - 5.5f, trackCY - 5.5f, knobX + 5.5f, trackCY + 5.5f);
+            m_d2d.FillRoundRect(knobR, 5.5f, Theme::AccentHover);
+            m_d2d.StrokeRoundRect(knobR, 5.5f, Theme::BgBase, 1.0f);
+
+            y += kMonRowH;
+        }
+        m_d2d.EndDraw();
+        return;
     }
 
+    int pct = m_muted ? 0 : m_volume;
+    std::wstring icon = (m_muted || m_volume == 0) ? L"\uE74F" : L"\uE767";
+
+    m_muteBtn = D2D1::RectF(6.0f, 10.0f, 30.0f, 36.0f);
+    if (m_muteHovered) m_d2d.FillRoundRect(m_muteBtn, 6.0f, Theme::BgHover);
+    m_d2d.DrawTextStr(icon, m_muteBtn, m_d2d.FontIcon(), m_muted ? Theme::Danger : Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    float trackCY = sz.height * 0.5f;
+    m_sliderTrack = D2D1::RectF(34.0f, trackCY - 2.5f, sz.width - 42.0f, trackCY + 2.5f);
+    m_sliderHit = D2D1::RectF(m_sliderTrack.left - 4.0f, 6.0f, m_sliderTrack.right + 4.0f, sz.height - 6.0f);
+    m_d2d.FillRoundRect(m_sliderTrack, 2.5f, Theme::BgElevated);
+    float knobX = m_sliderTrack.left + (m_sliderTrack.right - m_sliderTrack.left) * (pct / 100.0f);
+    if (pct > 0) {
+        m_d2d.FillRoundRect(D2D1::RectF(m_sliderTrack.left, m_sliderTrack.top, knobX, m_sliderTrack.bottom), 2.5f, Theme::Accent);
+    }
+    D2D1_RECT_F knobR = D2D1::RectF(knobX - 5.5f, trackCY - 5.5f, knobX + 5.5f, trackCY + 5.5f);
+    m_d2d.FillRoundRect(knobR, 5.5f, m_muted ? Theme::TextMuted : Theme::AccentHover);
+    m_d2d.StrokeRoundRect(knobR, 5.5f, Theme::BgBase, 1.0f);
+
     std::wstring pctStr = std::to_wstring(pct) + L"%";
-    m_d2d.DrawTextStr(pctStr, D2D1::RectF(sz.width - 52.0f, 14.0f, sz.width - 12.0f, 44.0f),
-                      m_d2d.FontMono(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    m_d2d.DrawTextStr(pctStr, D2D1::RectF(sz.width - 39.0f, 10.0f, sz.width - 7.0f, 36.0f),
+                      m_d2d.FontSmall(), m_muted ? Theme::TextMuted : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
     m_d2d.EndDraw();
+}
+
+void MediaFlyout::UpdateVolumeFromX(float x) {
+    float w = std::max(1.0f, m_sliderTrack.right - m_sliderTrack.left);
+    float frac = std::clamp((x - m_sliderTrack.left) / w, 0.0f, 1.0f);
+    int pct = static_cast<int>(frac * 100.0f + 0.5f);
+    if (pct != m_volume || (pct > 0 && m_muted)) {
+        SystemMedia::SetVolumePercent(pct);
+        m_volume = pct;
+        if (pct > 0) m_muted = false;
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void MediaFlyout::UpdateMonitorBrightnessFromX(int index, float x) {
+    if (index < 0 || index >= static_cast<int>(m_monitors.size()) ||
+        index >= static_cast<int>(m_monSliderTracks.size())) {
+        return;
+    }
+    const auto& track = m_monSliderTracks[index];
+    float w = std::max(1.0f, track.right - track.left);
+    float frac = std::clamp((x - track.left) / w, 0.0f, 1.0f);
+    int pct = static_cast<int>(frac * 100.0f + 0.5f);
+    if (pct != m_monitors[index].brightnessPercent) {
+        m_monitors[index].brightnessPercent = pct;
+        SystemMedia::SetMonitorBrightnessPercent(m_monitors[index].id, pct);
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void MediaFlyout::HandleOsdMouseDown(float x, float y) {
+    if (m_mode == FlyoutMode::Toast) return;
+    ResetOsdAutoHideTimer();
+
+    if (m_mode == FlyoutMode::Brightness) {
+        for (size_t i = 0; i < m_monSliderHits.size(); ++i) {
+            if (PtIn(m_monSliderHits[i], x, y)) {
+                m_dragMode = 2;
+                m_dragMonitorIdx = static_cast<int>(i);
+                SetCapture(m_hwnd);
+                UpdateMonitorBrightnessFromX(m_dragMonitorIdx, x);
+                return;
+            }
+        }
+        return;
+    }
+
+    if (PtIn(m_sliderHit, x, y)) {
+        m_dragMode = 1;
+        SetCapture(m_hwnd);
+        UpdateVolumeFromX(x);
+        return;
+    }
 }
 
 void MediaFlyout::HandleOsdClick(float x, float y) {
@@ -158,22 +283,7 @@ void MediaFlyout::HandleOsdClick(float x, float y) {
     }
     ResetOsdAutoHideTimer();
 
-    if (PtIn(m_sliderRect, x, y)) {
-        float frac = std::clamp((x - m_sliderRect.left) / std::max(1.0f, m_sliderRect.right - m_sliderRect.left), 0.0f, 1.0f);
-        int pct = static_cast<int>(frac * 100.0f + 0.5f);
-        if (m_mode == FlyoutMode::Brightness) {
-            SystemMedia::SetBrightnessPercent(pct);
-            m_brightness = pct;
-        } else {
-            SystemMedia::SetVolumePercent(pct);
-            m_volume = pct;
-            m_muted = false;
-        }
-        InvalidateRect(m_hwnd, nullptr, FALSE);
-        return;
-    }
-
-    if (m_mode != FlyoutMode::Brightness && PtIn(m_muteBtn, x, y)) {
+    if (m_mode == FlyoutMode::Volume && PtIn(m_muteBtn, x, y)) {
         m_muted = SystemMedia::ToggleMute();
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
@@ -198,11 +308,18 @@ LRESULT CALLBACK MediaFlyout::OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_TIMER:
-        if (wParam == kTimerOsdAutoHide && !self->m_osdHovered) {
+        if (wParam == kTimerOsdAutoHide && !self->m_osdHovered && self->m_dragMode == 0) {
             KillTimer(hwnd, kTimerOsdAutoHide);
+            UiTooltip::Instance().Hide(hwnd);
             ShowWindow(hwnd, SW_HIDE);
         }
         return 0;
+    case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        self->HandleOsdMouseDown(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale);
+        return 0;
+    }
     case WM_MOUSEMOVE: {
         self->m_osdHovered = true;
         if (!self->m_osdTrackingMouse) {
@@ -213,10 +330,25 @@ LRESULT CALLBACK MediaFlyout::OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
-        bool mh = PtIn(self->m_muteBtn, x, y);
+        if (self->m_dragMode == 1) {
+            self->ResetOsdAutoHideTimer();
+            self->UpdateVolumeFromX(x);
+            return 0;
+        }
+        if (self->m_dragMode == 2) {
+            self->ResetOsdAutoHideTimer();
+            self->UpdateMonitorBrightnessFromX(self->m_dragMonitorIdx, x);
+            return 0;
+        }
+        bool mh = (self->m_mode == FlyoutMode::Volume) && PtIn(self->m_muteBtn, x, y);
         if (mh != self->m_muteHovered) {
             self->m_muteHovered = mh;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (mh) {
+            UiTooltip::Instance().Update(hwnd, self->m_muted ? Loc(L"Unmute", L"Sesi Aç") : Loc(L"Mute", L"Sessize Al"), self->m_muteBtn);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
@@ -224,14 +356,27 @@ LRESULT CALLBACK MediaFlyout::OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->m_osdHovered = false;
         self->m_osdTrackingMouse = false;
         self->m_muteHovered = false;
+        UiTooltip::Instance().Hide(hwnd);
         self->ResetOsdAutoHideTimer();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
+        if (self->m_dragMode != 0) {
+            self->m_dragMode = 0;
+            self->m_dragMonitorIdx = -1;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            self->ResetOsdAutoHideTimer();
+            return 0;
+        }
         float scale = WinUtils::GetDpiScale(hwnd);
         self->HandleOsdClick(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+        self->m_dragMode = 0;
+        self->m_dragMonitorIdx = -1;
+        return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_ERASEBKGND:
@@ -305,9 +450,9 @@ void MediaFlyout::PresentMedia() {
     float scale = WinUtils::GetDpiScale(m_mediaHwnd);
     int pxW = WinUtils::Scale(static_cast<int>(kMediaW), scale);
     int pxH = WinUtils::Scale(static_cast<int>(kMediaH), scale);
-    int margin = WinUtils::Scale(18, scale);
+    int margin = WinUtils::Scale(kEdgeMarginDip, scale);
     int x = mi.rcWork.left + margin;
-    int y = mi.rcWork.bottom - pxH - margin;
+    int y = GetSafeBottomEdge(mi, scale) - pxH - WinUtils::Scale(kBottomOffsetDip, scale);
 
     SetWindowPos(m_mediaHwnd, HWND_TOPMOST, x, y, pxW, pxH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     m_mediaD2d.Resize(static_cast<UINT>(pxW), static_cast<UINT>(pxH));
@@ -332,10 +477,15 @@ void MediaFlyout::ShowMedia() {
 
 void MediaFlyout::Hide() {
     if (m_hwnd) {
+        UiTooltip::Instance().Hide(m_hwnd);
         KillTimer(m_hwnd, kTimerOsdAutoHide);
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+        m_dragMode = 0;
+        m_dragMonitorIdx = -1;
         ShowWindow(m_hwnd, SW_HIDE);
     }
     if (m_mediaHwnd) {
+        UiTooltip::Instance().Hide(m_mediaHwnd);
         KillTimer(m_mediaHwnd, kTimerMediaAutoHide);
         KillTimer(m_mediaHwnd, kTimerRefreshMedia);
         ShowWindow(m_mediaHwnd, SW_HIDE);
@@ -382,7 +532,7 @@ void MediaFlyout::PaintMedia() {
     float textLeft = 92.0f;
     float textRight = sz.width - 14.0f;
 
-    std::wstring mainTitle = m_mediaInfo.title.empty() ? L"Aktif Medya Yok" : m_mediaInfo.title;
+    std::wstring mainTitle = m_mediaInfo.title.empty() ? std::wstring(Loc(L"No Active Media", L"Aktif Medya Yok")) : m_mediaInfo.title;
     std::wstring subTitle;
     if (m_mediaInfo.hasMedia) {
         if (!m_mediaInfo.artist.empty()) {
@@ -391,7 +541,7 @@ void MediaFlyout::PaintMedia() {
             subTitle = m_mediaInfo.sourceApp;
         }
     } else {
-        subTitle = L"Medya oynatılmıyor";
+        subTitle = Loc(L"No media playing", L"Medya oynatılmıyor");
     }
 
     m_mediaD2d.DrawTextStr(mainTitle, D2D1::RectF(textLeft, 12.0f, textRight, 34.0f),
@@ -460,6 +610,7 @@ LRESULT CALLBACK MediaFlyout::MediaWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     case WM_TIMER:
         if (wParam == kTimerMediaAutoHide && !self->m_mediaHovered) {
             KillTimer(hwnd, kTimerMediaAutoHide);
+            UiTooltip::Instance().Hide(hwnd);
             ShowWindow(hwnd, SW_HIDE);
         } else if (wParam == kTimerRefreshMedia) {
             KillTimer(hwnd, kTimerRefreshMedia);
@@ -485,16 +636,28 @@ LRESULT CALLBACK MediaFlyout::MediaWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             self->m_mediaHoverBtn = hb;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (hb == 0) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Previous Track", L"Önceki Parça"), self->m_mediaBtns[0]);
+        } else if (hb == 1) {
+            bool playing = self->m_mediaInfo.hasMedia && self->m_mediaInfo.isPlaying;
+            UiTooltip::Instance().Update(hwnd, playing ? Loc(L"Pause", L"Duraklat") : Loc(L"Play", L"Oynat"), self->m_mediaBtns[1]);
+        } else if (hb == 2) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Next Track", L"Sonraki Parça"), self->m_mediaBtns[2]);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_mediaHovered = false;
         self->m_mediaTrackingMouse = false;
         self->m_mediaHoverBtn = -1;
+        UiTooltip::Instance().Hide(hwnd);
         self->ResetMediaAutoHideTimer();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
+        UiTooltip::Instance().Hide(hwnd);
         float scale = WinUtils::GetDpiScale(hwnd);
         self->HandleMediaClick(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale);
         return 0;

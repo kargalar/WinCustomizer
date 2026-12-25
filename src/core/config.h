@@ -67,15 +67,17 @@ struct TaskbarActionBinding {
 struct AppConfig {
     bool explorerEnabled      = true;
     bool interceptWinE        = true;
-    bool registerFolderOpen   = false; // Opt-in registry integration (safely reversible)
+    bool registerFolderOpen   = true;  // Opt-in registry integration (safely reversible)
     bool showHiddenFiles      = false;
-    int  explorerSidebarWidth = 212; // 140..420
+    bool explorerShowRecycleBin = true;
+    bool explorerShowSettingsBtn = false;
+    bool explorerShowTerminalBtn = false;
+    int  explorerSidebarWidth = 140; // 140..420
 
     bool contextMenuEnabled   = true;
     bool contextMenuDesktop   = true;
-    bool contextMenuExplorer  = true;
-    bool ctxShowOpen          = true;
-    bool ctxShowOpenExplorer  = true;
+    bool ctxShowOpen          = false;
+    bool ctxShowOpenExplorer  = false;
     bool ctxShowTerminal      = true;
     bool ctxShowFolderIcon    = true;
     bool ctxShowFileLocksmith = true;
@@ -86,11 +88,11 @@ struct AppConfig {
     bool ctxShowCopy          = true;
     bool ctxShowPaste         = true;
     bool ctxShowCopyPath      = true;
-    bool ctxShowRename        = true;
+    bool ctxShowRename        = false;
     bool ctxShowDelete        = true;
-    bool ctxShowRefresh       = true;
+    bool ctxShowRefresh       = false;
     bool ctxShowProperties    = true;
-    bool ctxShowControlCenter = true;
+    bool ctxShowControlCenter = false;
     bool ctxShowNativeMenu    = true;
     bool ctxShowToggleHidden  = true;
     bool ctxShowToggleExt     = true;
@@ -100,35 +102,45 @@ struct AppConfig {
 
     bool startMenuEnabled     = true;
     bool interceptWinKey      = true;
-    int  startMenuWidth       = 580; // 420..1200
-    int  startMenuHeight      = 600; // 360..1000
-    int  startMenuColumns     = 4;   // 2..10
-    int  startMenuCardHeight  = 84;  // 60..140
-    int  startMenuIconSize    = 34;  // 20..64
-    int  startMenuPinGap      = 10;  // 4..24
-    int  startMenuPosition    = 0;   // 0=Orta, 1=Sol, 2=SaÄŸ
-    bool startShowAllAppsBtn  = true;
-    bool startShowAddBtn      = true;
-    bool startShowUser        = true;
-    bool startShowExplorerBtn = true;
-    bool startShowLockBtn     = true;
-    bool startShowSleepBtn    = true;
+    int  startMenuWidth       = 1200; // 420..2400
+    int  startMenuHeight      = 1000; // 360..2000
+    int  startMenuColumns     = 10;   // 2..20
+    int  startMenuIconSize    = 30;   // 20..64
+    int  startMenuPinGap      = 4;    // 4..24
+    int  startMenuPosition    = 0;    // 0=Orta, 1=Sol, 2=Sağ
+    bool startMenuFreeLayout  = true; // false=Sıralı, true=Serbest
+    bool startMenuIconsOnly   = false; // Sadece simge olarak göster
+    bool startMenuUseCustomBg = false;
+    COLORREF startMenuBgColor = RGB(9, 9, 9);
+    bool startShowAllAppsBtn  = false;
+    bool startShowAddBtn      = false;
+    bool startShowUser        = false;
+    bool startShowExplorerBtn = false;
+    bool startShowLockBtn     = false;
+    bool startShowSleepBtn    = false;
     bool startShowPowerBtn    = true;
 
     // Unified Window Manager (FancyZones + AltSnap)
     bool windowManagerEnabled = true;
     bool zonesEnabled         = true;
     bool altSnapEnabled       = true;
-    bool zoneRequireShift     = true;
+    bool zoneRequireShift     = false;
     bool zoneAutoPlaceNew     = true;
     bool magneticSnap         = true;
-    bool moveTranslucency     = false;
-    int  zoneLayout           = 3; // 0=2Col, 1=3Col, 2=2x2, 3=Priority(25/50/25), 4=Custom
-    int  zoneColumns          = 3;
+    bool moveTranslucency     = true;
+    int  zoneLayout           = 4; // 0=2Col, 1=3Col, 2=2x2, 3=Priority(25/50/25), 4=Custom
+    int  zoneColumns          = 2;
     int  zoneRows             = 2;
-    int  zoneGap              = 8;
-    COLORREF zoneColor        = RGB(120, 160, 255); // Zone highlight/tint color
-    int  zoneOpacity          = 70;  // 0..100 (% zone overlay opacity)
+    int  zoneGap              = 0;
+    COLORREF zoneColor             = RGB(3, 97, 114);    // Inactive zone fill color
+    int  zoneOpacity               = 2;   // 0..100 (% inactive zone fill opacity)
+    COLORREF zoneActiveColor       = RGB(4, 147, 172);   // Active zone fill color
+    int  zoneActiveOpacity         = 5;   // 0..100 (% active zone fill opacity)
+    COLORREF zoneBorderColor       = RGB(3, 90, 105);    // Inactive zone border color
+    int  zoneBorderThickness       = 0;   // 0..10 (px inactive zone border thickness)
+    COLORREF zoneActiveBorderColor = RGB(4, 123, 145);   // Active zone border color
+    int  zoneActiveBorderThickness = 2;   // 0..10 (px active zone border thickness)
+    bool zoneShowNumbers           = false; // Show zone number badges on overlay
     bool wmAlwaysOnTopEnabled = true;
     COLORREF wmTopmostBorderColor = RGB(255, 160, 0); // Vivid Amber border for Always-On-Top windows
     std::wstring wmOpacityShortcut; // Empty by default (e.g. "Ctrl+Shift+Wheel" if assigned)
@@ -148,47 +160,55 @@ struct AppConfig {
     std::wstring clipboardShortcut = L"Win+V";
     bool clipboardAutoPaste     = true;
     bool clipboardCaptureImages = true;
-    int  clipboardMaxItems      = 50; // 10..200
+    int  clipboardMaxItems      = 150; // 10..200
 
     // Custom Notification Center & Toast Manager (Win+N)
     bool notificationsEnabled        = true;
     bool notificationsSuppressNative = true;
     bool notificationsInterceptWinN  = true;
     bool notificationsDoNotDisturb   = false;
-    int  notificationsPosition       = 0;   // 0=SaÄŸ Alt, 1=SaÄŸ Ãœst, 2=Sol Alt, 3=Sol Ãœst
-    int  notificationsDurationSec    = 5;   // 2..15 seconds
+    bool notificationsHideDefender   = false;
+    int  notificationsPosition       = 0;   // 0=Sağ Alt, 1=Sağ Üst, 2=Sol Alt, 3=Sol Üst
+    int  notificationsDurationSec    = 2;   // 2..15 seconds
     int  notificationsMaxVisible     = 4;   // 1..8 stacked toasts
     int  notificationsMaxHistory     = 100; // 20..300 stored items
 
     // Custom Dark Taskbar
-    bool taskbarEnabled         = false; // Opt-in toggle (cleanly restores native taskbar on off/exit)
-    int  taskbarHeight          = 46;
-    int  taskbarIconSize        = 24;
+    bool taskbarEnabled         = true; // Opt-in toggle (cleanly restores native taskbar on off/exit)
+    int  taskbarHeight          = 36;
+    int  taskbarIconSize        = 36;
     int  taskbarWidthPercent    = 100;   // 40..100 (% of screen width)
     int  taskbarOpacity         = 100;   // 20..100 (% window opacity)
     bool taskbarDockMode        = false; // false=Full Bottom, true=Floating Dock
     bool taskbarUseCustomBg     = false;
     COLORREF taskbarBgColor     = RGB(9, 9, 9);
-    bool taskbarShowStart       = true;
-    bool taskbarShowExplorer    = true;
+    COLORREF taskbarTrayGroupLineColor = RGB(120, 160, 255);
+    bool taskbarShowStart       = false;
+    bool taskbarShowExplorer    = false;
     bool taskbarShowTrayIcons   = true;
+    bool taskbarShowVolume      = true;
+    bool taskbarShowDisplay     = true;
+    bool taskbarShowSettings    = true;
+    bool taskbarShowNotifBadge  = true;
     bool taskbarShowClock       = true;
     bool taskbarShowCpu         = false;
     bool taskbarShowRam         = false;
     bool taskbarShowGpu         = false;
-    bool taskbarShowNet         = false;
+    bool taskbarShowNet         = true;
+    int  taskbarStatsIntervalSec = 1;     // 1..30 seconds
     bool taskbarAutoHide        = false;
-    int  taskbarRightWheelAction = 0; // Legacy (migrated to taskbarActions)
+    int  taskbarRightWheelAction = 3; // Legacy (migrated to taskbarActions)
     int  taskbarRightClickAction = 0; // Legacy (migrated to taskbarActions)
     TaskbarActionBinding taskbarActions[static_cast<int>(TaskbarZone::COUNT)][static_cast<int>(TaskbarGesture::COUNT)]{};
 
     void ResetTaskbarActionsToDefault();
 
-    bool startWithWindows     = false;
-    bool startMinimizedToTray = false;
-    int  startupNumLock       = 0; // 0=VarsayÄ±lan, 1=AÃ§Ä±k, 2=KapalÄ±
+    bool startWithWindows     = true;
+    bool startMinimizedToTray = true;
+    int  startupNumLock       = 2; // 0=Default, 1=On, 2=Off
+    std::wstring language     = L"en"; // "en" (default) or "tr"
 
-    COLORREF accentColor      = RGB(245, 245, 245); // Default Pure White on Neutral Black/Gray
+    COLORREF accentColor      = RGB(59, 130, 246); // Default Vivid Blue (#3B82F6)
 
     std::wstring lastExplorerPath;
 

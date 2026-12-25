@@ -1,4 +1,5 @@
 #include "core/system_media.h"
+#include "core/i18n.h"
 #include <unknwn.h>
 #include <algorithm>
 #include <atomic>
@@ -383,7 +384,7 @@ std::wstring FriendlyAppName(const std::wstring& raw) {
     if (low == L"vivaldi") return L"Vivaldi";
     if (low == L"spotify") return L"Spotify";
     if (low == L"vlc") return L"VLC";
-    if (low == L"zunemusic" || low == L"microsoft.media.player") return L"Medya Oynatıcı";
+    if (low == L"zunemusic" || low == L"microsoft.media.player") return Loc(L"Media Player", L"Medya Oynatıcı");
     if (low.find(L"applemusic") != std::wstring::npos) return L"Apple Music";
     if (low == L"discord") return L"Discord";
 
@@ -391,7 +392,7 @@ std::wstring FriendlyAppName(const std::wstring& raw) {
     return s;
 }
 
-std::wstring GetProcessExeName(DWORD pid) {
+std::wstring GetProcessExePath(DWORD pid) {
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) return {};
     wchar_t path[MAX_PATH] = {};
@@ -399,10 +400,15 @@ std::wstring GetProcessExeName(DWORD pid) {
     std::wstring res;
     if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
         res.assign(path, len);
-        size_t slash = res.find_last_of(L"\\/");
-        if (slash != std::wstring::npos) res = res.substr(slash + 1);
     }
     CloseHandle(hProc);
+    return res;
+}
+
+std::wstring GetProcessExeName(DWORD pid) {
+    std::wstring res = GetProcessExePath(pid);
+    size_t slash = res.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) res = res.substr(slash + 1);
     return res;
 }
 
@@ -833,6 +839,360 @@ void StopVolumeMonitor() {
     VolumeMonitor::Instance().Stop();
 }
 
+static bool WithAudioSessionEnumerator(auto&& fn) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return false;
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) {
+            return false;
+        }
+    }
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(mgr.GetAddressOf()))) || !mgr) {
+        return false;
+    }
+    ComPtr<IAudioSessionEnumerator> sessionEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessionEnum)) || !sessionEnum) {
+        return false;
+    }
+    fn(sessionEnum.Get());
+    return true;
+}
+
+std::vector<AudioSessionInfo> GetAudioSessions() {
+    std::vector<AudioSessionInfo> result;
+    WithAudioSessionEnumerator([&](IAudioSessionEnumerator* sessionEnum) {
+        int count = 0;
+        if (FAILED(sessionEnum->GetCount(&count)) || count <= 0) return;
+
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+
+            AudioSessionState state = AudioSessionStateInactive;
+            ctrl->GetState(&state);
+            if (state == AudioSessionStateExpired) continue;
+
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+
+            bool isSys = (ctrl2->IsSystemSoundsSession() == S_OK);
+            DWORD pid = 0;
+            ctrl2->GetProcessId(&pid);
+
+            LPWSTR idStr = nullptr;
+            std::wstring instId;
+            if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&idStr)) && idStr) {
+                instId = idStr;
+                CoTaskMemFree(idStr);
+            }
+            if (instId.empty()) continue;
+
+            std::wstring exePath;
+            std::wstring name;
+            if (isSys) {
+                name = Loc(L"System Sounds", L"Sistem Sesleri");
+            } else {
+                if (pid != 0) {
+                    exePath = GetProcessExePath(pid);
+                    if (!exePath.empty()) {
+                        name = FriendlyAppName(exePath);
+                    }
+                }
+                if (name.empty()) {
+                    LPWSTR disp = nullptr;
+                    if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
+                        std::wstring d = TrimStr(disp);
+                        CoTaskMemFree(disp);
+                        if (!d.empty() && d[0] != L'@') name = d;
+                    }
+                }
+                if (name.empty()) {
+                    name = (pid != 0) ? (std::wstring(Loc(L"App (", L"Uygulama (")) + std::to_wstring(pid) + L")") : std::wstring(Loc(L"Unknown", L"Bilinmeyen"));
+                }
+            }
+
+            // Skip inactive unnamed non-system sessions if no exe exists
+            if (!isSys && exePath.empty() && state != AudioSessionStateActive) continue;
+
+            ComPtr<ISimpleAudioVolume> vol;
+            int volPct = 100;
+            bool muted = false;
+            if (SUCCEEDED(ctrl.As(&vol)) && vol) {
+                float scalar = 1.0f;
+                if (SUCCEEDED(vol->GetMasterVolume(&scalar))) {
+                    volPct = std::clamp(static_cast<int>(scalar * 100.0f + 0.5f), 0, 100);
+                }
+                BOOL bMuted = FALSE;
+                if (SUCCEEDED(vol->GetMute(&bMuted))) {
+                    muted = (bMuted != FALSE);
+                }
+            }
+
+            // Deduplicate identical exe + pid? Actually different tabs/sessions share same app name;
+            // keep unique sessionInstanceIdentifier so each can be adjusted, or group if same exePath.
+            bool merged = false;
+            if (!isSys && !exePath.empty()) {
+                std::wstring lowExe = ToLowerStr(exePath);
+                for (auto& existing : result) {
+                    if (!existing.isSystemSounds && !existing.exePath.empty() &&
+                        ToLowerStr(existing.exePath) == lowExe) {
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+            if (merged) continue;
+
+            AudioSessionInfo info;
+            info.id = std::move(instId);
+            info.name = std::move(name);
+            info.exePath = std::move(exePath);
+            info.pid = pid;
+            info.volumePercent = volPct;
+            info.muted = muted;
+            info.isSystemSounds = isSys;
+            result.push_back(std::move(info));
+        }
+    });
+
+    std::stable_sort(result.begin(), result.end(), [](const AudioSessionInfo& a, const AudioSessionInfo& b) {
+        if (a.isSystemSounds != b.isSystemSounds) return !a.isSystemSounds; // Apps first, System Sounds last
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return result;
+}
+
+static bool ForMatchingAudioSessions(const std::wstring& sessionId, auto&& applyFn) {
+    bool any = false;
+    WithAudioSessionEnumerator([&](IAudioSessionEnumerator* sessionEnum) {
+        int count = 0;
+        if (FAILED(sessionEnum->GetCount(&count)) || count <= 0) return;
+
+        // First find the executable path (if any) of the target session so multi-session apps move together
+        std::wstring targetLowExe;
+        bool targetIsSys = false;
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+            LPWSTR idStr = nullptr;
+            std::wstring instId;
+            if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&idStr)) && idStr) {
+                instId = idStr;
+                CoTaskMemFree(idStr);
+            }
+            if (instId == sessionId) {
+                targetIsSys = (ctrl2->IsSystemSoundsSession() == S_OK);
+                if (!targetIsSys) {
+                    DWORD pid = 0;
+                    ctrl2->GetProcessId(&pid);
+                    if (pid != 0) targetLowExe = ToLowerStr(GetProcessExePath(pid));
+                }
+                break;
+            }
+        }
+
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IAudioSessionControl> ctrl;
+            if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+            ComPtr<IAudioSessionControl2> ctrl2;
+            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+            LPWSTR idStr = nullptr;
+            std::wstring instId;
+            if (SUCCEEDED(ctrl2->GetSessionInstanceIdentifier(&idStr)) && idStr) {
+                instId = idStr;
+                CoTaskMemFree(idStr);
+            }
+            bool match = (instId == sessionId);
+            if (!match && !targetIsSys && !targetLowExe.empty() && ctrl2->IsSystemSoundsSession() != S_OK) {
+                DWORD pid = 0;
+                ctrl2->GetProcessId(&pid);
+                if (pid != 0 && ToLowerStr(GetProcessExePath(pid)) == targetLowExe) {
+                    match = true;
+                }
+            }
+            if (!match) continue;
+            ComPtr<ISimpleAudioVolume> vol;
+            if (SUCCEEDED(ctrl.As(&vol)) && vol) {
+                applyFn(vol.Get());
+                any = true;
+            }
+        }
+    });
+    return any;
+}
+
+bool SetAudioSessionVolume(const std::wstring& sessionId, int percent) {
+    percent = std::clamp(percent, 0, 100);
+    float scalar = static_cast<float>(percent) / 100.0f;
+    return ForMatchingAudioSessions(sessionId, [scalar, percent](ISimpleAudioVolume* vol) {
+        vol->SetMasterVolume(scalar, &kSelfVolumeEventCtx);
+        if (percent > 0) vol->SetMute(FALSE, &kSelfVolumeEventCtx);
+    });
+}
+
+bool SetAudioSessionMute(const std::wstring& sessionId, bool muted) {
+    return ForMatchingAudioSessions(sessionId, [muted](ISimpleAudioVolume* vol) {
+        vol->SetMute(muted ? TRUE : FALSE, &kSelfVolumeEventCtx);
+    });
+}
+
+bool ToggleAudioSessionMute(const std::wstring& sessionId) {
+    bool newMuted = false;
+    bool queried = false;
+    ForMatchingAudioSessions(sessionId, [&](ISimpleAudioVolume* vol) {
+        if (!queried) {
+            BOOL cur = FALSE;
+            vol->GetMute(&cur);
+            newMuted = (cur == FALSE);
+            queried = true;
+        }
+        vol->SetMute(newMuted ? TRUE : FALSE, &kSelfVolumeEventCtx);
+    });
+    return newMuted;
+}
+
+std::wstring FriendlyMonitorName(const wchar_t* deviceName, const wchar_t* physDesc, int index) {
+    auto isGeneric = [](const std::wstring& s) {
+        if (s.empty()) return true;
+        std::wstring low = s;
+        for (auto& ch : low) ch = static_cast<wchar_t>(std::towlower(ch));
+        return low.find(L"generic pnp") != std::wstring::npos ||
+               low.find(L"generic non-pnp") != std::wstring::npos ||
+               low.find(L"genel pnp") != std::wstring::npos ||
+               low == L"default monitor";
+    };
+
+    std::wstring desc = physDesc ? physDesc : L"";
+    while (!desc.empty() && std::iswspace(desc.front())) desc.erase(desc.begin());
+    while (!desc.empty() && std::iswspace(desc.back())) desc.pop_back();
+
+    if (isGeneric(desc) && deviceName && deviceName[0] != L'\0') {
+        DISPLAY_DEVICEW dd{};
+        dd.cb = sizeof(dd);
+        if (EnumDisplayDevicesW(deviceName, 0, &dd, 0) && dd.DeviceString[0] != L'\0') {
+            std::wstring alt = dd.DeviceString;
+            if (!isGeneric(alt)) desc = alt;
+        }
+    }
+
+    if (isGeneric(desc)) {
+        return std::wstring(Loc(L"Monitor ", L"Monitör ")) + std::to_wstring(index);
+    }
+    return desc;
+}
+
+std::vector<MonitorBrightnessInfo> GetMonitorBrightnessList() {
+    std::vector<MonitorBrightnessInfo> result;
+
+    int lcdPct = 0;
+    if (TryGetLcdBrightness(lcdPct)) {
+        MonitorBrightnessInfo info;
+        info.id = L"LCD";
+        info.name = Loc(L"Internal Display", L"Dahili Ekran");
+        info.brightnessPercent = std::clamp(lcdPct, 0, 100);
+        info.isInternalLcd = true;
+        result.push_back(std::move(info));
+    }
+
+    struct EnumCtx {
+        std::vector<MonitorBrightnessInfo>* list;
+        int nextIdx;
+    };
+    EnumCtx ctx{&result, static_cast<int>(result.size()) + 1};
+
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+
+        DWORD count = 0;
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
+        std::vector<PHYSICAL_MONITOR> mons(count);
+        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
+
+        for (DWORD i = 0; i < count; ++i) {
+            DWORD minB = 0, curB = 0, maxB = 100;
+            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                MonitorBrightnessInfo info;
+                info.id = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
+                info.name = FriendlyMonitorName(mi.szDevice, mons[i].szPhysicalMonitorDescription, c->nextIdx++);
+                info.brightnessPercent = std::clamp(static_cast<int>(((curB - minB) * 100) / (maxB - minB)), 0, 100);
+                info.isInternalLcd = false;
+                c->list->push_back(std::move(info));
+            }
+        }
+        DestroyPhysicalMonitors(count, mons.data());
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (result.empty()) {
+        MonitorBrightnessInfo fallback;
+        fallback.id = L"DEFAULT";
+        fallback.name = Loc(L"Display 1", L"Ekran 1");
+        fallback.brightnessPercent = std::clamp(g_cachedBrightness, 0, 100);
+        result.push_back(std::move(fallback));
+    }
+
+    return result;
+}
+
+bool SetMonitorBrightnessPercent(const std::wstring& monitorId, int percent) {
+    percent = std::clamp(percent, 0, 100);
+    g_cachedBrightness = percent;
+
+    if (monitorId == L"LCD") {
+        return TrySetLcdBrightness(percent);
+    }
+    if (monitorId == L"DEFAULT") {
+        bool okLcd = TrySetLcdBrightness(percent);
+        bool okDdc = TrySetDdcBrightness(percent);
+        return okLcd || okDdc;
+    }
+
+    struct SetCtx {
+        const std::wstring* id;
+        int percent;
+        bool ok;
+    };
+    SetCtx ctx{&monitorId, percent, false};
+
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<SetCtx*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(hMon, &mi)) return TRUE;
+
+        DWORD count = 0;
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
+        std::vector<PHYSICAL_MONITOR> mons(count);
+        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
+
+        for (DWORD i = 0; i < count; ++i) {
+            std::wstring curId = std::wstring(mi.szDevice) + L"#" + std::to_wstring(i);
+            if (curId == *c->id) {
+                DWORD minB = 0, curB = 0, maxB = 100;
+                if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                    DWORD val = minB + ((maxB - minB) * static_cast<DWORD>(c->percent)) / 100;
+                    if (SetMonitorBrightness(mons[i].hPhysicalMonitor, val)) c->ok = true;
+                }
+                break;
+            }
+        }
+        DestroyPhysicalMonitors(count, mons.data());
+        return c->ok ? FALSE : TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.ok;
+}
+
 int GetBrightnessPercent() {
     int pct = g_cachedBrightness;
     if (TryGetLcdBrightness(pct) || TryGetDdcBrightness(pct)) {
@@ -895,13 +1255,13 @@ ActiveMediaInfo GetActiveMediaInfo() {
     }
 
     info.hasMedia = false;
-    info.title = L"Aktif Medya Yok";
+    info.title = Loc(L"No Active Media", L"Aktif Medya Yok");
     return info;
 }
 
 std::wstring GetActiveMediaTitle() {
     ActiveMediaInfo info = GetActiveMediaInfo();
-    if (!info.hasMedia) return L"Aktif Medya Yok";
+    if (!info.hasMedia) return Loc(L"No Active Media", L"Aktif Medya Yok");
     if (!info.artist.empty()) {
         std::wstring lowTitle = ToLowerStr(info.title);
         std::wstring lowArtist = ToLowerStr(info.artist);
@@ -909,7 +1269,7 @@ std::wstring GetActiveMediaTitle() {
             return info.title + L" - " + info.artist;
         }
     }
-    return info.title.empty() ? L"Aktif Medya Yok" : info.title;
+    return info.title.empty() ? Loc(L"No Active Media", L"Aktif Medya Yok") : info.title;
 }
 
 void Shutdown() {

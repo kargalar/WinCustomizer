@@ -1,7 +1,10 @@
 #include "ui/shortcut_editor.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "ui/input_dialog.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <commctrl.h>
@@ -36,10 +39,10 @@ bool IsLaunchAction(ShortcutActionType act) {
 }
 
 const wchar_t* PayloadLabelForAction(ShortcutActionType act) {
-    if (act == ShortcutActionType::TypeText)   return L"Yazılacak Metin ({DATE} ve {TIME} kullanılabilir)";
-    if (act == ShortcutActionType::LaunchPath) return L"Dosya / Uygulama / URL";
-    if (act == ShortcutActionType::RemapKeys)  return L"Hedef Tuş Kombinasyonu (örn: Ctrl+C, Alt+F4)";
-    return L"Parametre";
+    if (act == ShortcutActionType::TypeText)   return Loc(L"Text to Type ({DATE} and {TIME} supported)", L"Yazılacak Metin ({DATE} ve {TIME} kullanılabilir)");
+    if (act == ShortcutActionType::LaunchPath) return Loc(L"File / App / URL", L"Dosya / Uygulama / URL");
+    if (act == ShortcutActionType::RemapKeys)  return Loc(L"Target Key Combination (e.g., Ctrl+C, Alt+F4)", L"Hedef Tuş Kombinasyonu (örn: Ctrl+C, Alt+F4)");
+    return Loc(L"Parameter", L"Parametre");
 }
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
@@ -89,6 +92,74 @@ void ShortcutEditor::SetBounds(int xPx, int yPx, int wPx, int hPx) {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     MoveWindow(m_hwnd, xPx, yPx, std::max(0, wPx), std::max(0, hPx), TRUE);
     LayoutEditorControls();
+}
+
+void ShortcutEditor::SelectRule(int ruleIndex, int trigIndex) {
+    const auto& rules = ShortcutManager::Instance().Rules();
+    if (ruleIndex < 0 || ruleIndex >= static_cast<int>(rules.size())) return;
+    const auto& r = rules[static_cast<size_t>(ruleIndex)];
+
+    int targetTab = 0;
+    if (trigIndex >= 0 && trigIndex < static_cast<int>(r.triggers.size()) &&
+        r.triggers[static_cast<size_t>(trigIndex)].isTextTrigger) {
+        targetTab = 1;
+    } else if (IsLaunchAction(r.action)) {
+        targetTab = 2;
+    } else if (r.action == ShortcutActionType::RemapKeys) {
+        targetTab = 3;
+    } else {
+        bool hasHotkey = false;
+        bool hasText = false;
+        for (const auto& t : r.triggers) {
+            if (t.isTextTrigger) hasText = true;
+            else hasHotkey = true;
+        }
+        if (r.action == ShortcutActionType::TypeText) targetTab = 1;
+        else if (!hasHotkey && hasText) targetTab = 1;
+    }
+
+    m_activeTab = targetTab;
+    CurrentSelectedRule() = ruleIndex;
+
+    auto indices = FilteredRuleIndices(targetTab);
+    for (int vis = 0; vis < static_cast<int>(indices.size()); ++vis) {
+        if (indices[static_cast<size_t>(vis)] == ruleIndex) {
+            float viewH = std::max(0.0f, m_listRect.bottom - m_listRect.top);
+            float targetY = static_cast<float>(vis) * kRowH;
+            float& sc = CurrentRuleScrollY();
+            if (viewH > 0.0f) {
+                if (targetY < sc) sc = targetY;
+                else if (targetY + kRowH > sc + viewH) sc = targetY + kRowH - viewH;
+            } else {
+                sc = targetY;
+            }
+            break;
+        }
+    }
+    if (trigIndex >= 0) {
+        m_trigScrollY = static_cast<float>(trigIndex) * kTrigRowH;
+    }
+    SyncRuleControlsToSelection();
+    LayoutEditorControls();
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+void ShortcutEditor::SelectAutomation(int autoIndex) {
+    const auto& autos = ShortcutManager::Instance().Automations();
+    if (autoIndex < 0 || autoIndex >= static_cast<int>(autos.size())) return;
+    m_activeTab = 4;
+    m_selectedAuto = autoIndex;
+    float viewH = std::max(0.0f, m_autoListRect.bottom - m_autoListRect.top);
+    float targetY = static_cast<float>(autoIndex) * kAutoRowH;
+    if (viewH > 0.0f) {
+        if (targetY < m_autoScrollY) m_autoScrollY = targetY;
+        else if (targetY + kAutoRowH > m_autoScrollY + viewH) m_autoScrollY = targetY + kAutoRowH - viewH;
+    } else {
+        m_autoScrollY = targetY;
+    }
+    SyncControlsToSelection();
+    LayoutEditorControls();
+    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void ShortcutEditor::EnsureWindow(HWND parentHwnd) {
@@ -155,9 +226,9 @@ void ShortcutEditor::CreateEditorControls() {
     SendMessageW(m_editTrigger, WM_SETFONT, reinterpret_cast<WPARAM>(m_fontCode), TRUE);
     SendMessageW(m_editScript, WM_SETFONT, reinterpret_cast<WPARAM>(m_fontCode), TRUE);
 
-    SendMessageW(m_editRulePayload, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Değer girin..."));
-    SendMessageW(m_editName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Otomasyon adı..."));
-    SendMessageW(m_editTrigger, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Örn: Ctrl+Alt+M"));
+    SendMessageW(m_editRulePayload, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Enter value...", L"Değer girin...")));
+    SendMessageW(m_editName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Automation name...", L"Otomasyon adı...")));
+    SendMessageW(m_editTrigger, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"e.g., Ctrl+Alt+M", L"Örn: Ctrl+Alt+M")));
     if (m_editScript) SetWindowTheme(m_editScript, L"DarkMode_Explorer", nullptr);
 
     SyncRuleControlsToSelection();
@@ -176,13 +247,14 @@ std::vector<int> ShortcutEditor::FilteredRuleIndices(int tab) const {
         const auto& r = rules[static_cast<size_t>(i)];
         const bool isLaunch = IsLaunchAction(r.action);
         const bool isRemap = (r.action == ShortcutActionType::RemapKeys);
+        const bool isTypeText = (r.action == ShortcutActionType::TypeText);
         if (r.triggers.empty()) {
             bool matchEmpty = (tab == m_activeTab && i == curSel);
             if (!matchEmpty) {
-                if (tab == 1) matchEmpty = (r.action == ShortcutActionType::TypeText);
+                if (tab == 1) matchEmpty = isTypeText;
                 else if (tab == 2) matchEmpty = isLaunch;
                 else if (tab == 3) matchEmpty = isRemap;
-                else matchEmpty = (!isLaunch && !isRemap && r.action != ShortcutActionType::TypeText);
+                else matchEmpty = (!isLaunch && !isRemap && !isTypeText);
             }
             if (matchEmpty) result.push_back(i);
             continue;
@@ -193,8 +265,8 @@ std::vector<int> ShortcutEditor::FilteredRuleIndices(int tab) const {
             if (t.isTextTrigger) hasText = true;
             else hasHotkey = true;
         }
-        if (tab == 0 && hasHotkey && !isLaunch && !isRemap) result.push_back(i);
-        else if (tab == 1 && hasText) result.push_back(i);
+        if (tab == 0 && hasHotkey && !isLaunch && !isRemap && !isTypeText) result.push_back(i);
+        else if (tab == 1 && (hasText || isTypeText)) result.push_back(i);
         else if (tab == 2 && hasHotkey && isLaunch) result.push_back(i);
         else if (tab == 3 && hasHotkey && isRemap) result.push_back(i);
     }
@@ -369,16 +441,16 @@ void ShortcutEditor::AddTriggerToCurrentRule(bool isText) {
     std::wstring trig;
     if (isText) {
         if (!DarkInputDialog::Show(m_hwnd,
-                                   L"Metin Tetikleyici Ekle",
-                                   L"Tetikleyici metin (örn: .ib, .mail — Space/Tab ile tetiklenir):",
-                                   L".kisa",
+                                   Loc(L"Add Text Trigger", L"Metin Tetikleyici Ekle"),
+                                   Loc(L"Trigger text (e.g., .ib, .mail — triggers on Space/Tab):", L"Tetikleyici metin (örn: .ib, .mail — Space/Tab ile tetiklenir):"),
+                                   Loc(L".short", L".kisa"),
                                    trig) || trig.empty()) {
             return;
         }
     } else {
         if (!DarkInputDialog::CaptureHotkey(m_hwnd,
-                                            L"Tuş Kısayolu Ekle",
-                                            L"Atamak istediğiniz tuş/fare kombinasyonuna basın:",
+                                            Loc(L"Add Hotkey", L"Tuş Kısayolu Ekle"),
+                                            Loc(L"Press the key/mouse combination you want to assign:", L"Atamak istediğiniz tuş/fare kombinasyonuna basın:"),
                                             L"",
                                             trig,
                                             true,
@@ -401,16 +473,16 @@ void ShortcutEditor::EditTriggerInCurrentRule(size_t trigIdx) {
     std::wstring updated;
     if (t.isTextTrigger) {
         if (!DarkInputDialog::Show(m_hwnd,
-                                   L"Metin Tetikleyiciyi Düzenle",
-                                   L"Tetikleyici metin (Space/Tab ile tetiklenir):",
+                                   Loc(L"Edit Text Trigger", L"Metin Tetikleyiciyi Düzenle"),
+                                   Loc(L"Trigger text (triggers on Space/Tab):", L"Tetikleyici metin (Space/Tab ile tetiklenir):"),
                                    t.trigger,
                                    updated) || updated.empty()) {
             return;
         }
     } else {
         if (!DarkInputDialog::CaptureHotkey(m_hwnd,
-                                            L"Tuş Kısayolunu Düzenle",
-                                            L"Yeni tuş/fare kombinasyonuna basın:",
+                                            Loc(L"Edit Hotkey", L"Tuş Kısayolunu Düzenle"),
+                                            Loc(L"Press the new key/mouse combination:", L"Yeni tuş/fare kombinasyonuna basın:"),
                                             t.trigger,
                                             updated,
                                             true,
@@ -452,7 +524,7 @@ void ShortcutEditor::SaveCurrentAutomation() {
 
     AutomationRule updated = autos[static_cast<size_t>(m_selectedAuto)];
     updated.name = GetEditText(m_editName);
-    if (updated.name.empty()) updated.name = L"Otomasyon";
+    if (updated.name.empty()) updated.name = Loc(L"Automation", L"Otomasyon");
     updated.trigger = GetEditText(m_editTrigger);
     updated.script = ToLf(GetEditText(m_editScript));
     updated.toggleLoop = m_editToggleLoop;
@@ -466,14 +538,21 @@ void ShortcutEditor::CreateNewAutomation() {
     AutomationRule a;
     a.enabled = true;
     a.toggleLoop = false;
-    a.name = L"Yeni Otomasyon";
+    a.name = Loc(L"New Automation", L"Yeni Otomasyon");
     a.trigger = L"F2";
-    a.script = L"# Örnek otomasyon kodu:\n"
-               L"click left\n"
-               L"sleep 100\n"
-               L"# veya seçili metni aramak için:\n"
-               L"# copy_selection\n"
-               L"# open https://www.google.com/search?q={SELECTION_URL}";
+    a.script = Loc(
+        L"# Example automation script:\n"
+        L"click left\n"
+        L"sleep 100\n"
+        L"# or to search selected text:\n"
+        L"# copy_selection\n"
+        L"# open https://www.google.com/search?q={SELECTION_URL}",
+        L"# Örnek otomasyon kodu:\n"
+        L"click left\n"
+        L"sleep 100\n"
+        L"# veya seçili metni aramak için:\n"
+        L"# copy_selection\n"
+        L"# open https://www.google.com/search?q={SELECTION_URL}");
 
     size_t idx = ShortcutManager::Instance().AddAutomation(std::move(a));
     m_selectedAuto = static_cast<int>(idx);
@@ -488,6 +567,9 @@ void ShortcutEditor::CreateNewAutomation() {
 
 void ShortcutEditor::Show() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    if (m_editRulePayload) SendMessageW(m_editRulePayload, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Enter value...", L"Değer girin...")));
+    if (m_editName) SendMessageW(m_editName, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Automation name...", L"Otomasyon adı...")));
+    if (m_editTrigger) SendMessageW(m_editTrigger, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"e.g., Ctrl+Alt+M", L"Örn: Ctrl+Alt+M")));
     SyncRuleControlsToSelection();
     SyncControlsToSelection();
     LayoutEditorControls();
@@ -503,19 +585,19 @@ void ShortcutEditor::StartAddWizard(bool isText, bool isLaunch, bool isRemap) {
     std::wstring trigger;
     if (isText) {
         if (!DarkInputDialog::Show(m_hwnd,
-                                   L"Yeni Metin Tetikleyici",
-                                   L"Tetikleyici metin (örn: .ib, .mail — Space/Tab ile tetiklenir):",
-                                   L".kisa",
+                                   Loc(L"New Text Trigger", L"Yeni Metin Tetikleyici"),
+                                   Loc(L"Trigger text (e.g., .ib, .mail — triggers on Space/Tab):", L"Tetikleyici metin (örn: .ib, .mail — Space/Tab ile tetiklenir):"),
+                                   Loc(L".short", L".kisa"),
                                    trigger) || trigger.empty()) {
             return;
         }
     } else {
-        const wchar_t* title = isRemap ? L"Yeni Tuş Çevirimi (Kaynak)"
-                             : isLaunch ? L"Yeni Program Kısayolu"
-                                        : L"Yeni Tuş Kısayolu";
+        const wchar_t* title = isRemap ? Loc(L"New Key Remap (Source)", L"Yeni Tuş Çevirimi (Kaynak)")
+                             : isLaunch ? Loc(L"New App Shortcut", L"Yeni Program Kısayolu")
+                                        : Loc(L"New Hotkey", L"Yeni Tuş Kısayolu");
         if (!DarkInputDialog::CaptureHotkey(m_hwnd,
                                             title,
-                                            L"Atamak istediğiniz tuş/fare kombinasyonuna basın:",
+                                            Loc(L"Press the key/mouse combination you want to assign:", L"Atamak istediğiniz tuş/fare kombinasyonuna basın:"),
                                             L"",
                                             trigger,
                                             true,
@@ -528,8 +610,8 @@ void ShortcutEditor::StartAddWizard(bool isText, bool isLaunch, bool isRemap) {
     if (isRemap) {
         std::wstring payload;
         if (!DarkInputDialog::CaptureHotkey(m_hwnd,
-                                            L"Hedef Tuş Kombinasyonu",
-                                            L"Gönderilecek tuş kombinasyonuna basın:",
+                                            Loc(L"Target Key Combination", L"Hedef Tuş Kombinasyonu"),
+                                            Loc(L"Press the key combination to send:", L"Gönderilecek tuş kombinasyonuna basın:"),
                                             L"",
                                             payload,
                                             true,
@@ -561,14 +643,14 @@ void ShortcutEditor::StartAddWizard(bool isText, bool isLaunch, bool isRemap) {
                          [this, isText, trigger, act]() {
                              std::wstring payload;
                              if (act == ShortcutActionType::TypeText) {
-                                 if (!DarkInputDialog::Show(m_hwnd, L"Yazılacak Metin",
-                                                            L"Metin ({DATE} ve {TIME} kullanılabilir):", L"", payload)) return;
+                                 if (!DarkInputDialog::Show(m_hwnd, Loc(L"Text to Type", L"Yazılacak Metin"),
+                                                            Loc(L"Text ({DATE} and {TIME} supported):", L"Metin ({DATE} ve {TIME} kullanılabilir):"), L"", payload)) return;
                              } else if (act == ShortcutActionType::LaunchPath) {
-                                 if (!DarkInputDialog::Show(m_hwnd, L"Dosya / Uygulama / URL",
-                                                            L"Yol veya URL (örn: notepad.exe veya https://google.com):", L"", payload)) return;
+                                 if (!DarkInputDialog::Show(m_hwnd, Loc(L"File / App / URL", L"Dosya / Uygulama / URL"),
+                                                            Loc(L"Path or URL (e.g., notepad.exe or https://google.com):", L"Yol veya URL (örn: notepad.exe veya https://google.com):"), L"", payload)) return;
                              } else if (act == ShortcutActionType::RemapKeys) {
-                                 if (!DarkInputDialog::CaptureHotkey(m_hwnd, L"Hedef Tuş Kombinasyonu",
-                                                                     L"Gönderilecek tuş kombinasyonuna basın:", L"", payload,
+                                 if (!DarkInputDialog::CaptureHotkey(m_hwnd, Loc(L"Target Key Combination", L"Hedef Tuş Kombinasyonu"),
+                                                                     Loc(L"Press the key combination to send:", L"Gönderilecek tuş kombinasyonuna basın:"), L"", payload,
                                                                      true, false) || payload.empty()) return;
                              }
                              ShortcutRule rule;
@@ -624,7 +706,11 @@ void ShortcutEditor::Paint() {
 
     // Segmented tab buttons (responsive to available width so they never collide with m_topBtn)
     const wchar_t* tabLabels[5] = {
-        L"Kısayollar", L"Metin Kısayolları", L"Program Açma", L"Tuş Çevirme", L"Otomasyonlar"
+        Loc(L"Shortcuts", L"Kısayollar"),
+        Loc(L"Text Triggers", L"Metin Kısayolları"),
+        Loc(L"Launch Apps", L"Program Açma"),
+        Loc(L"Key Remap", L"Tuş Çevirme"),
+        Loc(L"Automations", L"Otomasyonlar")
     };
     const float baseTabW[5] = { 92.0f, 130.0f, 112.0f, 102.0f, 112.0f };
     const float tabGap = 6.0f;
@@ -668,22 +754,25 @@ void ShortcutEditor::Paint() {
     }
 
     if (m_activeTab == 0) {
-        m_d2d.DrawButton(m_topBtn, L"+ Tuş Kısayolu", true, m_hoverTopBtn == 0);
+        m_d2d.DrawButton(m_topBtn, Loc(L"+ Add Hotkey", L"+ Tuş Kısayolu"), true, m_hoverTopBtn == 0);
         PaintShortcutsTab(rt, sz);
     } else if (m_activeTab == 1) {
-        m_d2d.DrawButton(m_topBtn, L"+ Metin Kısayolu", true, m_hoverTopBtn == 0);
+        m_d2d.DrawButton(m_topBtn, Loc(L"+ Text Trigger", L"+ Metin Kısayolu"), true, m_hoverTopBtn == 0);
         PaintShortcutsTab(rt, sz);
     } else if (m_activeTab == 2) {
-        m_d2d.DrawButton(m_topBtn, L"+ Program Kısayolu", true, m_hoverTopBtn == 0);
+        m_d2d.DrawButton(m_topBtn, Loc(L"+ App Shortcut", L"+ Program Kısayolu"), true, m_hoverTopBtn == 0);
         PaintShortcutsTab(rt, sz);
     } else if (m_activeTab == 3) {
-        m_d2d.DrawButton(m_topBtn, L"+ Tuş Çevirimi", true, m_hoverTopBtn == 0);
+        m_d2d.DrawButton(m_topBtn, Loc(L"+ Key Remap", L"+ Tuş Çevirimi"), true, m_hoverTopBtn == 0);
         PaintShortcutsTab(rt, sz);
     } else {
-        m_d2d.DrawButton(m_topBtn, L"+ Yeni Otomasyon", true, m_hoverTopBtn == 0);
+        m_scroll.ClearPane(0);
+        m_scroll.ClearPane(1);
+        m_d2d.DrawButton(m_topBtn, Loc(L"+ New Automation", L"+ Yeni Otomasyon"), true, m_hoverTopBtn == 0);
         PaintAutomationsTab(rt, sz);
     }
 
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
     m_d2d.EndDraw();
 }
 
@@ -691,6 +780,9 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
     float listW = std::min(kRuleListW, std::max(240.0f, sz.width * 0.42f));
     m_listRect = D2D1::RectF(14.0f, kHeaderH + 10.0f, 14.0f + listW, sz.height - 12.0f);
     m_ruleEditorRect = D2D1::RectF(m_listRect.right + 14.0f, kHeaderH + 10.0f, sz.width - 14.0f, sz.height - 12.0f);
+
+    // Clear automations pane scrollbar when on rules tabs
+    m_scroll.ClearPane(2);
 
     // Left pane: filtered list of shortcut rules
     rt->PushAxisAlignedClip(m_listRect, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -758,7 +850,7 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
             ++shown;
         }
         if (r.triggers.empty()) {
-            m_d2d.DrawTextStr(L"Tetikleyici yok", D2D1::RectF(px, card.top + 32.0f, maxPx, card.bottom - 7.0f),
+            m_d2d.DrawTextStr(Loc(L"No triggers", L"Tetikleyici yok"), D2D1::RectF(px, card.top + 32.0f, maxPx, card.bottom - 7.0f),
                               m_d2d.FontSmall(), Theme::TextMuted);
         }
 
@@ -772,6 +864,12 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
         m_d2d.DrawTextStr(L"×", delR, m_d2d.FontHeading(), i == m_hoverDel ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
+    ScrollUI::ScrollbarGeom ruleSb = ScrollUI::ComputeVertical(
+        m_listRect.right, m_listRect.top, m_listRect.bottom,
+        totalH, scrollY, 26.0f, 12.0f, 0.5f, 4.5f);
+    m_scroll.SetPane(0, ruleSb);
+    m_scroll.DrawPane(m_d2d, 0);
+
     rt->PopAxisAlignedClip();
 
     // Right pane: Rule Editor card
@@ -780,14 +878,15 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
     m_trigHitRects.clear();
 
     if (indices.empty() || selRule < 0 || selRule >= static_cast<int>(rules.size())) {
+        m_scroll.ClearPane(1);
         m_ruleActionBtn = m_ruleCapturePayloadBtn = m_ruleTrigListRect = m_ruleAddHotkeyBtn = m_ruleAddTextBtn = D2D1::RectF(0, 0, 0, 0);
         m_d2d.DrawTextStr(m_activeTab == 1
-                              ? L"Düzenlemek için soldan bir metin kısayolu seçin veya \"+ Metin Kısayolu\" ekleyin."
+                              ? Loc(L"Select a text trigger on the left to edit, or add \"+ Text Trigger\".", L"Düzenlemek için soldan bir metin kısayolu seçin veya \"+ Metin Kısayolu\" ekleyin.")
                               : (m_activeTab == 2
-                                     ? L"Düzenlemek için soldan bir program kısayolu seçin veya \"+ Program Kısayolu\" ekleyin."
+                                     ? Loc(L"Select an app shortcut on the left to edit, or add \"+ App Shortcut\".", L"Düzenlemek için soldan bir program kısayolu seçin veya \"+ Program Kısayolu\" ekleyin.")
                                      : (m_activeTab == 3
-                                            ? L"Düzenlemek için soldan bir tuş çevirimi seçin veya \"+ Tuş Çevirimi\" ekleyin."
-                                            : L"Düzenlemek için soldan bir kısayol seçin veya \"+ Tuş Kısayolu\" ekleyin.")),
+                                            ? Loc(L"Select a key remap on the left to edit, or add \"+ Key Remap\".", L"Düzenlemek için soldan bir tuş çevirimi seçin veya \"+ Tuş Çevirimi\" ekleyin.")
+                                            : Loc(L"Select a shortcut on the left to edit, or add \"+ Add Hotkey\".", L"Düzenlemek için soldan bir kısayol seçin veya \"+ Tuş Kısayolu\" ekleyin."))),
                           m_ruleEditorRect, m_d2d.FontBody(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         return;
     }
@@ -797,7 +896,7 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
     float innerRight = m_ruleEditorRect.right - pad;
 
     // Action selector
-    m_d2d.DrawTextStr(L"Eylem",
+    m_d2d.DrawTextStr(Loc(L"Action", L"Eylem"),
                       D2D1::RectF(innerLeft, m_ruleEditorRect.top + 10.0f, innerRight, m_ruleEditorRect.top + 30.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
     m_ruleActionBtn = D2D1::RectF(innerLeft, m_ruleEditorRect.top + 32.0f, innerRight, m_ruleEditorRect.top + 64.0f);
@@ -812,12 +911,12 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
 
     // Payload section
     bool hasPayload = ActionHasPayload(m_editRule.action);
-    m_d2d.DrawTextStr(hasPayload ? PayloadLabelForAction(m_editRule.action) : L"Parametre",
+    m_d2d.DrawTextStr(hasPayload ? PayloadLabelForAction(m_editRule.action) : Loc(L"Parameter", L"Parametre"),
                       D2D1::RectF(innerLeft, m_ruleEditorRect.top + 74.0f, innerRight, m_ruleEditorRect.top + 94.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
     if (m_editRule.action == ShortcutActionType::RemapKeys) {
         m_ruleCapturePayloadBtn = D2D1::RectF(innerRight - 74.0f, m_ruleEditorRect.top + 96.0f, innerRight, m_ruleEditorRect.top + 126.0f);
-        m_d2d.DrawButton(m_ruleCapturePayloadBtn, L"Dinle", false, m_hoverRuleBtn == 4);
+        m_d2d.DrawButton(m_ruleCapturePayloadBtn, Loc(L"Capture", L"Dinle"), false, m_hoverRuleBtn == 4);
     } else {
         m_ruleCapturePayloadBtn = D2D1::RectF(0, 0, 0, 0);
     }
@@ -832,7 +931,7 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
         D2D1_RECT_F noPayR = D2D1::RectF(innerLeft, m_ruleEditorRect.top + 96.0f, innerRight, m_ruleEditorRect.top + 126.0f);
         m_d2d.FillRoundRect(noPayR, 7.0f, Theme::BgBase);
         m_d2d.StrokeRoundRect(noPayR, 7.0f, Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(L"Bu eylem ek parametre gerektirmez.",
+        m_d2d.DrawTextStr(Loc(L"This action requires no extra parameter.", L"Bu eylem ek parametre gerektirmez."),
                           D2D1::RectF(noPayR.left + 10.0f, noPayR.top, noPayR.right - 10.0f, noPayR.bottom),
                           m_d2d.FontSmall(), Theme::TextMuted);
     }
@@ -842,15 +941,15 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
     bool hasSelConflict = !selConflicts.empty();
 
     float trigHeaderY = m_ruleEditorRect.top + 140.0f;
-    m_d2d.DrawTextStr(L"Tetikleyiciler (birden fazla kısayol/metin atayabilirsiniz)",
+    m_d2d.DrawTextStr(Loc(L"Triggers (you can assign multiple hotkeys/text triggers)", L"Tetikleyiciler (birden fazla kısayol/metin atayabilirsiniz)"),
                       D2D1::RectF(innerLeft, trigHeaderY, innerRight, trigHeaderY + 20.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
 
     float addRowY = m_ruleEditorRect.bottom - (hasSelConflict ? 108.0f : 94.0f);
     m_ruleAddHotkeyBtn = D2D1::RectF(innerLeft, addRowY, innerLeft + 132.0f, addRowY + 30.0f);
     m_ruleAddTextBtn   = D2D1::RectF(m_ruleAddHotkeyBtn.right + 10.0f, addRowY, m_ruleAddHotkeyBtn.right + 142.0f, addRowY + 30.0f);
-    m_d2d.DrawButton(m_ruleAddHotkeyBtn, L"+ Tuş Ekle", false, m_hoverRuleBtn == 1);
-    m_d2d.DrawButton(m_ruleAddTextBtn, L"+ Metin Ekle", false, m_hoverRuleBtn == 2);
+    m_d2d.DrawButton(m_ruleAddHotkeyBtn, Loc(L"+ Add Hotkey", L"+ Tuş Ekle"), false, m_hoverRuleBtn == 1);
+    m_d2d.DrawButton(m_ruleAddTextBtn, Loc(L"+ Add Text", L"+ Metin Ekle"), false, m_hoverRuleBtn == 2);
 
     m_ruleTrigListRect = D2D1::RectF(innerLeft, trigHeaderY + 24.0f, innerRight, addRowY - 10.0f);
     m_d2d.FillRoundRect(m_ruleTrigListRect, 8.0f, Theme::BgBase);
@@ -866,14 +965,12 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
         const auto& t = m_editRule.triggers[i];
         float ty = m_ruleTrigListRect.top + 4.0f + static_cast<float>(i) * kTrigRowH - m_trigScrollY;
         D2D1_RECT_F rowR = D2D1::RectF(m_ruleTrigListRect.left + 6.0f, ty + 2.0f, m_ruleTrigListRect.right - 6.0f, ty + kTrigRowH - 2.0f);
-        D2D1_RECT_F typeBtn = D2D1::RectF(rowR.left + 6.0f, rowR.top + 4.0f, rowR.left + 58.0f, rowR.bottom - 4.0f);
         D2D1_RECT_F delBtn = D2D1::RectF(rowR.right - 28.0f, rowR.top + 3.0f, rowR.right - 4.0f, rowR.bottom - 3.0f);
-        m_trigHitRects[i] = {rowR, typeBtn, delBtn};
+        m_trigHitRects[i] = {rowR, delBtn};
 
         if (rowR.bottom < m_ruleTrigListRect.top || rowR.top > m_ruleTrigListRect.bottom) continue;
 
         bool hovRow = (static_cast<int>(i) == m_hoverTrigRow);
-        bool hovType = (static_cast<int>(i) == m_hoverTrigType);
         bool hovDel = (static_cast<int>(i) == m_hoverTrigDel);
         std::vector<ShortcutConflict> trigConflicts;
         if (m_editRule.enabled) {
@@ -885,21 +982,26 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
         m_d2d.FillRoundRect(rowR, 6.0f, hovRow ? Theme::BgHover : (hasTrigConflict ? Theme::WarningSoft : Theme::BgSurface));
         m_d2d.StrokeRoundRect(rowR, 6.0f, hasTrigConflict ? Theme::Warning : (hovRow ? Theme::BorderAccent : Theme::BorderSubtle), 1.0f);
 
-        m_d2d.FillRoundRect(typeBtn, 4.0f, t.isTextTrigger ? Theme::AccentSoft : Theme::BgElevated);
-        m_d2d.StrokeRoundRect(typeBtn, 4.0f, hovType ? Theme::BorderAccent : (t.isTextTrigger ? Theme::BorderAccent : Theme::BorderSubtle), 1.0f);
-        m_d2d.DrawTextStr(t.isTextTrigger ? L"Metin" : L"Tuş", typeBtn, m_d2d.FontSmall(),
-                          t.isTextTrigger ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-
+        float trigLeft = rowR.left + 12.0f;
         if (hasTrigConflict) {
             float trigTextW = std::clamp(static_cast<float>(t.trigger.size()) * 8.2f + 16.0f, 64.0f, 180.0f);
-            float splitX = std::min(typeBtn.right + 10.0f + trigTextW, delBtn.left - 90.0f);
-            m_d2d.DrawTextStr(t.trigger, D2D1::RectF(typeBtn.right + 10.0f, rowR.top, splitX, rowR.bottom),
+            float splitX = std::min(trigLeft + trigTextW, delBtn.left - 90.0f);
+            m_d2d.DrawTextStr(t.trigger, D2D1::RectF(trigLeft, rowR.top, splitX, rowR.bottom),
                               m_d2d.FontMono(), Theme::Warning);
-            std::wstring warnStr = L"⚠ " + ShortcutManager::FormatConflictSummary(trigConflicts, 1);
-            m_d2d.DrawTextStr(warnStr, D2D1::RectF(splitX + 6.0f, rowR.top, delBtn.left - 6.0f, rowR.bottom),
+            D2D1_RECT_F warnR = D2D1::RectF(splitX + 6.0f, rowR.top + 3.0f, delBtn.left - 6.0f, rowR.bottom - 3.0f);
+            bool hovTrigWarn = (m_hoverWarn == 2 + static_cast<int>(i));
+            if (hovTrigWarn) {
+                m_d2d.FillRoundRect(warnR, 4.0f, Theme::WarningSoft);
+                m_d2d.StrokeRoundRect(warnR, 4.0f, Theme::Warning, 1.0f);
+            }
+            m_trigHitRects[i].warnBtn = warnR;
+            m_trigHitRects[i].conflict = trigConflicts.front();
+            std::wstring warnStr = L"⚠ " + ShortcutManager::FormatConflictSummary(trigConflicts, 1) +
+                                   (hovTrigWarn ? L" →" : L"");
+            m_d2d.DrawTextStr(warnStr, D2D1::RectF(warnR.left + 4.0f, warnR.top, warnR.right - 4.0f, warnR.bottom),
                               m_d2d.FontSmall(), Theme::Warning, DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
-            m_d2d.DrawTextStr(t.trigger, D2D1::RectF(typeBtn.right + 10.0f, rowR.top, delBtn.left - 8.0f, rowR.bottom),
+            m_d2d.DrawTextStr(t.trigger, D2D1::RectF(trigLeft, rowR.top, delBtn.left - 8.0f, rowR.bottom),
                               m_d2d.FontMono(), Theme::TextPrimary);
         }
 
@@ -907,25 +1009,35 @@ void ShortcutEditor::PaintShortcutsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz
         m_d2d.DrawTextStr(L"×", delBtn, m_d2d.FontBody(), hovDel ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
     if (m_editRule.triggers.empty()) {
-        m_d2d.DrawTextStr(L"Henüz tetikleyici yok. Aşağıdan \"+ Tuş Ekle\" veya \"+ Metin Ekle\" kullanın.",
+        m_d2d.DrawTextStr(Loc(L"No triggers yet. Use \"+ Add Hotkey\" or \"+ Add Text\" below.", L"Henüz tetikleyici yok. Aşağıdan \"+ Tuş Ekle\" veya \"+ Metin Ekle\" kullanın."),
                           m_ruleTrigListRect, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
+    ScrollUI::ScrollbarGeom trigSb = ScrollUI::ComputeVertical(
+        m_ruleTrigListRect.right - 1.0f, m_ruleTrigListRect.top + 2.0f, m_ruleTrigListRect.bottom - 2.0f,
+        trigTotalH, m_trigScrollY, 22.0f, 12.0f, 2.0f, 4.0f);
+    m_scroll.SetPane(1, trigSb);
+    m_scroll.DrawPane(m_d2d, 1);
     rt->PopAxisAlignedClip();
 
     if (hasSelConflict) {
         D2D1_RECT_F warnBox = D2D1::RectF(innerLeft, addRowY + 38.0f, innerRight, m_ruleEditorRect.bottom - 30.0f);
-        m_d2d.FillRoundRect(warnBox, 6.0f, Theme::WarningSoft);
-        m_d2d.StrokeRoundRect(warnBox, 6.0f, Theme::Warning, 1.0f);
-        std::wstring warnTxt = L"⚠ Kısayol Çakışması: " + ShortcutManager::FormatConflictSummary(selConflicts, 2);
+        m_ruleWarnRect = warnBox;
+        m_ruleWarnTarget = selConflicts.front();
+        bool hovW = (m_hoverWarn == 0);
+        m_d2d.FillRoundRect(warnBox, 6.0f, hovW ? D2D1::ColorF(0.961f, 0.620f, 0.043f, 0.26f) : Theme::WarningSoft);
+        m_d2d.StrokeRoundRect(warnBox, 6.0f, Theme::Warning, hovW ? 1.5f : 1.0f);
+        std::wstring warnTxt = std::wstring(Loc(L"⚠ Shortcut Conflict: ", L"⚠ Kısayol Çakışması: ")) + ShortcutManager::FormatConflictSummary(selConflicts, 2) + Loc(L"  → Click to jump", L"  → Gitmek için tıkla");
         m_d2d.DrawTextStr(warnTxt, D2D1::RectF(warnBox.left + 10.0f, warnBox.top + 2.0f, warnBox.right - 10.0f, warnBox.bottom - 2.0f),
                           m_d2d.FontSmall(), Theme::Warning);
         D2D1_RECT_F footR = D2D1::RectF(innerLeft, m_ruleEditorRect.bottom - 26.0f, innerRight, m_ruleEditorRect.bottom - 6.0f);
-        m_d2d.DrawTextStr(L"Satıra tıkla: düzenle • Tuş/Metin etiketine tıkla: tipi değiştir • Otomatik kaydedilir",
+        m_d2d.DrawTextStr(Loc(L"Click a row to edit • Auto-saved", L"Satıra tıkla: düzenle • Otomatik kaydedilir"),
                           footR, m_d2d.FontSmall(), Theme::TextMuted);
     } else {
+        m_ruleWarnRect = {};
+        m_ruleWarnTarget = {};
         // Footer: hint (auto-save enabled)
         float footY = m_ruleEditorRect.bottom - 44.0f;
-        m_d2d.DrawTextStr(L"Satıra tıkla: düzenle • Tuş/Metin etiketine tıkla: tipi değiştir • Değişiklikler otomatik kaydedilir",
+        m_d2d.DrawTextStr(Loc(L"Click a row to edit • Changes are saved automatically", L"Satıra tıkla: düzenle • Değişiklikler otomatik kaydedilir"),
                           D2D1::RectF(innerLeft, footY, innerRight, footY + 30.0f),
                           m_d2d.FontSmall(), Theme::TextMuted);
     }
@@ -969,7 +1081,7 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
         m_d2d.DrawTextStr(trigDisp, pill, m_d2d.FontMono(),
                           autoConflict ? Theme::Warning : (a.enabled ? Theme::AccentHover : Theme::TextMuted), DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        std::wstring badge = running ? L"● Çalışıyor" : (a.toggleLoop ? L"Döngü" : L"Tek Sefer");
+        std::wstring badge = running ? Loc(L"● Running", L"● Çalışıyor") : (a.toggleLoop ? Loc(L"Loop", L"Döngü") : Loc(L"Once", L"Tek Sefer"));
         D2D1_COLOR_F badgeClr = running ? Theme::Success : Theme::TextSecondary;
         m_d2d.DrawTextStr(badge, D2D1::RectF(pill.right + 8.0f, card.top + 32.0f, card.right - 84.0f, card.bottom - 7.0f),
                           m_d2d.FontSmall(), badgeClr);
@@ -983,6 +1095,11 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
         if (i == m_hoverAutoDel) m_d2d.FillRoundRect(delR, 5.0f, Theme::DangerSoft);
         m_d2d.DrawTextStr(L"×", delR, m_d2d.FontHeading(), i == m_hoverAutoDel ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
+    ScrollUI::ScrollbarGeom autoSb = ScrollUI::ComputeVertical(
+        m_autoListRect.right, m_autoListRect.top, m_autoListRect.bottom,
+        totalH, m_autoScrollY, 26.0f, 12.0f, 0.5f, 4.5f);
+    m_scroll.SetPane(2, autoSb);
+    m_scroll.DrawPane(m_d2d, 2);
     rt->PopAxisAlignedClip();
 
     // Right pane: Code Editor card
@@ -990,7 +1107,7 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
     m_d2d.StrokeRoundRect(m_autoEditorRect, 10.0f, Theme::BorderSubtle, 1.0f);
 
     if (autos.empty() || m_selectedAuto < 0 || m_selectedAuto >= static_cast<int>(autos.size())) {
-        m_d2d.DrawTextStr(L"Düzenlemek için soldan bir otomasyon seçin veya \"+ Yeni Otomasyon\" oluşturun.",
+        m_d2d.DrawTextStr(Loc(L"Select an automation on the left to edit, or create \"+ New Automation\".", L"Düzenlemek için soldan bir otomasyon seçin veya \"+ Yeni Otomasyon\" oluşturun."),
                           m_autoEditorRect, m_d2d.FontBody(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         return;
     }
@@ -1001,15 +1118,15 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
     float trigX = m_autoEditorRect.left + pad + nameW + 12.0f;
 
     // Labels & frames for Name & Trigger EDITs
-    m_d2d.DrawTextStr(L"Otomasyon Adı",
+    m_d2d.DrawTextStr(Loc(L"Automation Name", L"Otomasyon Adı"),
                       D2D1::RectF(m_autoEditorRect.left + pad, m_autoEditorRect.top + 10.0f, m_autoEditorRect.left + pad + nameW, m_autoEditorRect.top + 30.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
-    m_d2d.DrawTextStr(L"Kısayol Tuşu (virgülle çoklu)",
+    m_d2d.DrawTextStr(Loc(L"Hotkey (comma for multiple)", L"Kısayol Tuşu (virgülle çoklu)"),
                       D2D1::RectF(trigX, m_autoEditorRect.top + 10.0f, m_autoEditorRect.right - pad, m_autoEditorRect.top + 30.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
     m_autoCaptureBtn = D2D1::RectF(m_autoEditorRect.right - pad - 68.0f, m_autoEditorRect.top + 32.0f,
                                    m_autoEditorRect.right - pad, m_autoEditorRect.top + 62.0f);
-    m_d2d.DrawButton(m_autoCaptureBtn, L"Dinle", false, m_hoverAutoBtn == 3);
+    m_d2d.DrawButton(m_autoCaptureBtn, Loc(L"Capture", L"Dinle"), false, m_hoverAutoBtn == 3);
 
     float trigW = std::max(80.0f, (m_autoEditorRect.right - pad) - trigX - 68.0f - 8.0f);
     m_autoNameFrame = D2D1::RectF(m_autoEditorRect.left + pad, m_autoEditorRect.top + 32.0f,
@@ -1030,14 +1147,14 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
     m_autoRunBtn  = D2D1::RectF(m_autoEditorRect.right - pad - 110.0f, row2Y, m_autoEditorRect.right - pad, row2Y + 30.0f);
 
     m_d2d.DrawButton(m_autoModeBtn,
-                     m_editToggleLoop ? L"Mod: Aç-Kapa Döngü (Toggle)" : L"Mod: Tek Seferlik",
+                     m_editToggleLoop ? Loc(L"Mode: Toggle Loop", L"Mod: Aç-Kapa Döngü (Toggle)") : Loc(L"Mode: Run Once", L"Mod: Tek Seferlik"),
                      false, m_hoverAutoBtn == 0);
     if (m_autoRunBtn.left > m_autoModeBtn.right + 120.0f) {
-        m_d2d.DrawTextStr(L"Otomatik kaydedilir",
+        m_d2d.DrawTextStr(Loc(L"Auto-saved", L"Otomatik kaydedilir"),
                           D2D1::RectF(m_autoModeBtn.right + 10.0f, row2Y, m_autoRunBtn.left - 10.0f, row2Y + 30.0f),
                           m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
     }
-    m_d2d.DrawButton(m_autoRunBtn, running ? L"Durdur" : L"Çalıştır", true, m_hoverAutoBtn == 1);
+    m_d2d.DrawButton(m_autoRunBtn, running ? Loc(L"Stop", L"Durdur") : Loc(L"Run", L"Çalıştır"), true, m_hoverAutoBtn == 1);
 
     // Optional conflict warning banner for selected automation
     auto selAutoConflicts = ShortcutManager::Instance().FindAutomationConflicts(static_cast<size_t>(m_selectedAuto));
@@ -1045,16 +1162,22 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
     if (autoHasConflict) {
         D2D1_RECT_F warnBox = D2D1::RectF(m_autoEditorRect.left + pad, m_autoEditorRect.top + 108.0f,
                                           m_autoEditorRect.right - pad, m_autoEditorRect.top + 138.0f);
-        m_d2d.FillRoundRect(warnBox, 6.0f, Theme::WarningSoft);
-        m_d2d.StrokeRoundRect(warnBox, 6.0f, Theme::Warning, 1.0f);
-        std::wstring warnTxt = L"⚠ Kısayol Çakışması: " + ShortcutManager::FormatConflictSummary(selAutoConflicts, 2);
+        m_autoWarnRect = warnBox;
+        m_autoWarnTarget = selAutoConflicts.front();
+        bool hovW = (m_hoverWarn == 1);
+        m_d2d.FillRoundRect(warnBox, 6.0f, hovW ? D2D1::ColorF(0.961f, 0.620f, 0.043f, 0.26f) : Theme::WarningSoft);
+        m_d2d.StrokeRoundRect(warnBox, 6.0f, Theme::Warning, hovW ? 1.5f : 1.0f);
+        std::wstring warnTxt = std::wstring(Loc(L"⚠ Shortcut Conflict: ", L"⚠ Kısayol Çakışması: ")) + ShortcutManager::FormatConflictSummary(selAutoConflicts, 2) + Loc(L"  → Click to jump", L"  → Gitmek için tıkla");
         m_d2d.DrawTextStr(warnTxt, D2D1::RectF(warnBox.left + 10.0f, warnBox.top + 2.0f, warnBox.right - 10.0f, warnBox.bottom - 2.0f),
                           m_d2d.FontSmall(), Theme::Warning);
+    } else {
+        m_autoWarnRect = {};
+        m_autoWarnTarget = {};
     }
 
     // Script label & frame
     float scriptLblY = m_autoEditorRect.top + (autoHasConflict ? 146.0f : 110.0f);
-    m_d2d.DrawTextStr(L"Otomasyon Kodu",
+    m_d2d.DrawTextStr(Loc(L"Automation Script", L"Otomasyon Kodu"),
                       D2D1::RectF(m_autoEditorRect.left + pad, scriptLblY, m_autoEditorRect.right - pad, scriptLblY + 20.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
     float scriptTop = m_autoEditorRect.top + (autoHasConflict ? 168.0f : 132.0f);
@@ -1069,8 +1192,10 @@ void ShortcutEditor::PaintAutomationsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F 
     D2D1_RECT_F hintR = D2D1::RectF(m_autoEditorRect.left + pad, m_autoEditorRect.bottom - 46.0f,
                                     m_autoEditorRect.right - pad, m_autoEditorRect.bottom - 8.0f);
     m_d2d.DrawTextStr(
-        L"Komutlar: click left|right|double [x y]  •  sleep ms  •  key Ctrl+C  •  type metin\n"
-        L"copy_selection  •  open URL ({SELECTION_URL})  •  search_google  •  search_url URL  •  repeat N ... end",
+        Loc(L"Commands: click left|right|double [x y]  •  sleep ms  •  key Ctrl+C  •  type text\n"
+            L"copy_selection  •  open URL ({SELECTION_URL})  •  search_google  •  search_url URL  •  repeat N ... end",
+            L"Komutlar: click left|right|double [x y]  •  sleep ms  •  key Ctrl+C  •  type metin\n"
+            L"copy_selection  •  open URL ({SELECTION_URL})  •  search_google  •  search_url URL  •  repeat N ... end"),
         hintR, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
@@ -1100,8 +1225,8 @@ void ShortcutEditor::HandleClick(float x, float y) {
             if (PtIn(m_ruleCapturePayloadBtn, x, y)) {
                 std::wstring captured;
                 if (DarkInputDialog::CaptureHotkey(m_hwnd,
-                                                   L"Hedef Tuş Kombinasyonu",
-                                                   L"Gönderilecek tuş kombinasyonuna basın:",
+                                                   Loc(L"Target Key Combination", L"Hedef Tuş Kombinasyonu"),
+                                                   Loc(L"Press the key combination to send:", L"Gönderilecek tuş kombinasyonuna basın:"),
                                                    GetEditText(m_editRulePayload),
                                                    captured,
                                                    true,
@@ -1119,6 +1244,10 @@ void ShortcutEditor::HandleClick(float x, float y) {
                 SetFocus(m_editRulePayload);
                 return;
             }
+            if (m_ruleWarnRect.right > m_ruleWarnRect.left && PtIn(m_ruleWarnRect, x, y)) {
+                ControlCenter::Instance().NavigateToConflict(m_ruleWarnTarget);
+                return;
+            }
             if (PtIn(m_ruleAddHotkeyBtn, x, y)) { AddTriggerToCurrentRule(false); return; }
             if (PtIn(m_ruleAddTextBtn, x, y)) { AddTriggerToCurrentRule(true); return; }
 
@@ -1130,14 +1259,8 @@ void ShortcutEditor::HandleClick(float x, float y) {
                         SaveCurrentRule();
                         return;
                     }
-                    if (PtIn(hr.typeBtn, x, y)) {
-                        auto& t = m_editRule.triggers[i];
-                        t.isTextTrigger = !t.isTextTrigger;
-                        ShortcutManager::ParseTrigger(t);
-                        SaveCurrentRule();
-                        SyncRuleControlsToSelection();
-                        LayoutEditorControls();
-                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                    if (hr.warnBtn.right > hr.warnBtn.left && PtIn(hr.warnBtn, x, y)) {
+                        ControlCenter::Instance().NavigateToConflict(hr.conflict);
                         return;
                     }
                     if (PtIn(hr.row, x, y)) {
@@ -1211,8 +1334,8 @@ void ShortcutEditor::HandleClick(float x, float y) {
             std::wstring cur = GetEditText(m_editTrigger);
             std::wstring captured;
             if (DarkInputDialog::CaptureHotkey(m_hwnd,
-                                               L"Otomasyon Kısayolu Ata",
-                                               L"Otomasyonu tetikleyecek tuş/fare kombinasyonuna basın:",
+                                               Loc(L"Assign Automation Hotkey", L"Otomasyon Kısayolu Ata"),
+                                               Loc(L"Press the key/mouse combination to trigger this automation:", L"Otomasyonu tetikleyecek tuş/fare kombinasyonuna basın:"),
                                                cur,
                                                captured,
                                                true,
@@ -1232,6 +1355,10 @@ void ShortcutEditor::HandleClick(float x, float y) {
     if (PtIn(m_autoModeBtn, x, y)) {
         m_editToggleLoop = !m_editToggleLoop;
         SaveCurrentAutomation();
+        return;
+    }
+    if (m_autoWarnRect.right > m_autoWarnRect.left && PtIn(m_autoWarnRect, x, y)) {
+        ControlCenter::Instance().NavigateToConflict(m_autoWarnTarget);
         return;
     }
     if (PtIn(m_autoRunBtn, x, y)) {
@@ -1338,8 +1465,17 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
-        int ht = -1, hb = -1, hr = -1, hd = -1, hrb = -1, htr = -1, htd = -1, htt = -1;
-        int har = -1, had = -1, hab = -1, hed = -1;
+        bool sbHoverChanged = false;
+        if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int pane, float newScroll) {
+                if (pane == 0) self->CurrentRuleScrollY() = newScroll;
+                else if (pane == 1) self->m_trigScrollY = newScroll;
+                else if (pane == 2) self->m_autoScrollY = newScroll;
+            }, sbHoverChanged, 3)) {
+            return 0;
+        }
+
+        int ht = -1, hb = -1, hr = -1, hd = -1, hrb = -1, htr = -1, htd = -1;
+        int har = -1, had = -1, hab = -1, hed = -1, hw = -1;
         if (PtIn(self->m_tabBtns[0], x, y)) ht = 0;
         else if (PtIn(self->m_tabBtns[1], x, y)) ht = 1;
         else if (PtIn(self->m_tabBtns[2], x, y)) ht = 2;
@@ -1347,7 +1483,8 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         else if (PtIn(self->m_tabBtns[4], x, y)) ht = 4;
         else if (PtIn(self->m_topBtn, x, y)) hb = 0;
         else if (self->m_activeTab <= 3) {
-            if (PtIn(self->m_ruleActionBtn, x, y)) hrb = 0;
+            if (self->m_ruleWarnRect.right > self->m_ruleWarnRect.left && PtIn(self->m_ruleWarnRect, x, y)) hw = 0;
+            else if (PtIn(self->m_ruleActionBtn, x, y)) hrb = 0;
             else if (PtIn(self->m_ruleCapturePayloadBtn, x, y)) hrb = 4;
             else if (PtIn(self->m_rulePayloadFrame, x, y)) hed = 0;
             else if (PtIn(self->m_ruleAddHotkeyBtn, x, y)) hrb = 1;
@@ -1358,7 +1495,7 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     if (PtIn(tr.row, x, y)) {
                         htr = static_cast<int>(i);
                         if (PtIn(tr.delBtn, x, y)) htd = static_cast<int>(i);
-                        else if (PtIn(tr.typeBtn, x, y)) htt = static_cast<int>(i);
+                        else if (tr.warnBtn.right > tr.warnBtn.left && PtIn(tr.warnBtn, x, y)) hw = 2 + static_cast<int>(i);
                         break;
                     }
                 }
@@ -1372,7 +1509,8 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             }
         } else if (self->m_activeTab == 4) {
-            if (PtIn(self->m_autoModeBtn, x, y)) hab = 0;
+            if (self->m_autoWarnRect.right > self->m_autoWarnRect.left && PtIn(self->m_autoWarnRect, x, y)) hw = 1;
+            else if (PtIn(self->m_autoModeBtn, x, y)) hab = 0;
             else if (PtIn(self->m_autoCaptureBtn, x, y)) hab = 3;
             else if (PtIn(self->m_autoRunBtn, x, y)) hab = 1;
             else if (PtIn(self->m_autoNameFrame, x, y)) hed = 1;
@@ -1386,29 +1524,118 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 }
             }
         }
-        if (ht != self->m_hoverTab || hb != self->m_hoverTopBtn || hr != self->m_hoverRow || hd != self->m_hoverDel ||
-            hrb != self->m_hoverRuleBtn || htr != self->m_hoverTrigRow || htd != self->m_hoverTrigDel || htt != self->m_hoverTrigType ||
-            har != self->m_hoverAutoRow || had != self->m_hoverAutoDel || hab != self->m_hoverAutoBtn || hed != self->m_hoverEditIdx) {
+        if (sbHoverChanged || ht != self->m_hoverTab || hb != self->m_hoverTopBtn || hr != self->m_hoverRow || hd != self->m_hoverDel ||
+            hrb != self->m_hoverRuleBtn || htr != self->m_hoverTrigRow || htd != self->m_hoverTrigDel ||
+            har != self->m_hoverAutoRow || had != self->m_hoverAutoDel || hab != self->m_hoverAutoBtn || hed != self->m_hoverEditIdx ||
+            hw != self->m_hoverWarn) {
             self->m_hoverTab = ht; self->m_hoverTopBtn = hb; self->m_hoverRow = hr; self->m_hoverDel = hd;
-            self->m_hoverRuleBtn = hrb; self->m_hoverTrigRow = htr; self->m_hoverTrigDel = htd; self->m_hoverTrigType = htt;
+            self->m_hoverRuleBtn = hrb; self->m_hoverTrigRow = htr; self->m_hoverTrigDel = htd;
             self->m_hoverAutoRow = har; self->m_hoverAutoDel = had; self->m_hoverAutoBtn = hab; self->m_hoverEditIdx = hed;
+            self->m_hoverWarn = hw;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hd >= 0) {
+            auto indices = self->FilteredRuleIndices(self->m_activeTab);
+            bool found = false;
+            for (int visIdx = 0; visIdx < static_cast<int>(indices.size()); ++visIdx) {
+                if (indices[static_cast<size_t>(visIdx)] != hd) continue;
+                float ry = self->m_listRect.top + visIdx * kRowH - self->CurrentRuleScrollY();
+                D2D1_RECT_F delR = D2D1::RectF(self->m_listRect.right - 36.0f, ry + 18.0f, self->m_listRect.right - 10.0f, ry + 46.0f);
+                UiTooltip::Instance().Update(hwnd, Loc(L"Delete Rule", L"Kuralı Sil"), delR);
+                found = true;
+                break;
+            }
+            if (!found) UiTooltip::Instance().Hide(hwnd);
+        } else if (htd >= 0 && htd < static_cast<int>(self->m_trigHitRects.size())) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Delete Trigger", L"Tetikleyiciyi Sil"), self->m_trigHitRects[htd].delBtn);
+        } else if (had >= 0) {
+            float ry = self->m_autoListRect.top + had * kAutoRowH - self->m_autoScrollY;
+            D2D1_RECT_F delR = D2D1::RectF(self->m_autoListRect.right - 36.0f, ry + 18.0f, self->m_autoListRect.right - 10.0f, ry + 46.0f);
+            UiTooltip::Instance().Update(hwnd, Loc(L"Delete Automation", L"Otomasyonu Sil"), delR);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.OnMouseLeave();
         self->m_hoverTab = self->m_hoverTopBtn = self->m_hoverRow = self->m_hoverDel = -1;
-        self->m_hoverRuleBtn = self->m_hoverTrigRow = self->m_hoverTrigDel = self->m_hoverTrigType = -1;
+        self->m_hoverRuleBtn = self->m_hoverTrigRow = self->m_hoverTrigDel = -1;
         self->m_hoverAutoRow = self->m_hoverAutoDel = self->m_hoverAutoBtn = self->m_hoverEditIdx = -1;
+        self->m_hoverWarn = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_TIMER:
+        if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                int p = self->m_scroll.autoPane;
+                if (p == 0) self->CurrentRuleScrollY() = std::clamp(self->CurrentRuleScrollY() + dy, 0.0f, self->m_scroll.panes[0].maxScroll);
+                else if (p == 1) self->m_trigScrollY = std::clamp(self->m_trigScrollY + dy, 0.0f, self->m_scroll.panes[1].maxScroll);
+                else if (p == 2) self->m_autoScrollY = std::clamp(self->m_autoScrollY + dy, 0.0f, self->m_scroll.panes[2].maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        self->m_scroll.OnCaptureChanged(hwnd);
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
+        if (LOWORD(lParam) == HTCLIENT && self->m_hoverWarn >= 0) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int pane, float newScroll) {
+            if (pane == 0) self->CurrentRuleScrollY() = newScroll;
+            else if (pane == 1) self->m_trigScrollY = newScroll;
+            else if (pane == 2) self->m_autoScrollY = newScroll;
+        }, ScrollUI::Controller::kDefaultTimerId, 3);
+        return 0;
+    }
+    case WM_MBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.autoScrollActive) {
+            self->m_scroll.StopAutoScroll(hwnd);
+            return 0;
+        }
+        if (self->m_activeTab <= 3) {
+            if (PtIn(self->m_ruleTrigListRect, x, y)) self->m_scroll.StartAutoScroll(hwnd, 1, x, y);
+            else if (PtIn(self->m_listRect, x, y)) self->m_scroll.StartAutoScroll(hwnd, 0, x, y);
+        } else {
+            if (PtIn(self->m_autoListRect, x, y)) self->m_scroll.StartAutoScroll(hwnd, 2, x, y);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (self->m_scroll.OnMButtonUp(hwnd)) return 0;
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        return 0;
     case WM_LBUTTONUP: {
+        if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
         float scale = WinUtils::GetDpiScale(hwnd);
         self->HandleClick(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale);
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.StopAutoScroll(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
         ScreenToClient(hwnd, &pt);
@@ -1428,6 +1655,7 @@ LRESULT CALLBACK ShortcutEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_CLOSE:
+        UiTooltip::Instance().Hide(hwnd);
         self->Hide();
         return 0;
     case WM_DESTROY:

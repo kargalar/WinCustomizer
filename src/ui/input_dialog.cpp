@@ -1,5 +1,7 @@
 #include "ui/input_dialog.h"
+#include "ui/control_center.h"
 #include "core/d2d_renderer.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include <atomic>
@@ -103,8 +105,8 @@ LRESULT CALLBACK InputDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             bool focused = st->editFocused || (st->edit && GetFocus() == st->edit);
             st->d2d.DrawTextField(st->editFrame, focused, st->hoverEdit, 8.0f);
 
-            st->d2d.DrawButton(st->cancelRect, L"İptal", false, st->hoverBtn == 0);
-            st->d2d.DrawButton(st->okRect, L"Tamam", true, st->hoverBtn == 1);
+            st->d2d.DrawButton(st->cancelRect, Loc(L"Cancel", L"İptal"), false, st->hoverBtn == 0);
+            st->d2d.DrawButton(st->okRect, Loc(L"OK", L"Tamam"), true, st->hoverBtn == 1);
 
             st->d2d.EndDraw();
         }
@@ -290,6 +292,11 @@ struct HotkeyCaptureState {
     bool checkConflicts = false;
     ShortcutBindingRef excludeOwner{};
     std::wstring conflictWarning;
+    std::vector<ShortcutConflict> conflicts;
+    RECT warnRect{};
+    bool hoverWarn = false;
+    bool navigateOnClose = false;
+    ShortcutConflict navigateTarget{};
 
     bool modCtrl = false;
     bool modAlt = false;
@@ -388,14 +395,17 @@ void InjectWinSuppressDummy() {
 
 void RefreshConflictWarning(HotkeyCaptureState* st) {
     if (!st || !st->checkConflicts || st->captured.empty()) {
-        if (st) st->conflictWarning.clear();
+        if (st) {
+            st->conflictWarning.clear();
+            st->conflicts.clear();
+        }
         return;
     }
-    auto conflicts = ShortcutManager::Instance().FindConflictsForHotkeyString(st->captured, st->excludeOwner);
-    if (conflicts.empty()) {
+    st->conflicts = ShortcutManager::Instance().FindConflictsForHotkeyString(st->captured, st->excludeOwner);
+    if (st->conflicts.empty()) {
         st->conflictWarning.clear();
     } else {
-        st->conflictWarning = L"⚠ Çakışıyor: " + ShortcutManager::FormatConflictSummary(conflicts, 2);
+        st->conflictWarning = std::wstring(Loc(L"⚠ Conflicts with: ", L"⚠ Çakışıyor: ")) + ShortcutManager::FormatConflictSummary(st->conflicts, 2) + Loc(L"  → Go", L"  → Git");
     }
 }
 
@@ -576,15 +586,15 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         int btnH = WinUtils::Scale(30, scale);
         int btnY = rc.bottom - pad - btnH;
 
-        CreateWindowExW(0, L"BUTTON", L"Temizle",
+        CreateWindowExW(0, L"BUTTON", Loc(L"Clear", L"Temizle"),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                         pad, btnY, btnW, btnH,
                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HK_CLEAR)), nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"İptal",
+        CreateWindowExW(0, L"BUTTON", Loc(L"Cancel", L"İptal"),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                         w - pad - btnW * 2 - WinUtils::Scale(10, scale), btnY, btnW, btnH,
                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HK_CANCEL)), nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Tamam",
+        CreateWindowExW(0, L"BUTTON", Loc(L"OK", L"Tamam"),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                         w - pad - btnW, btnY, btnW, btnH,
                         hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_HK_OK)), nullptr, nullptr);
@@ -638,7 +648,7 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             display = st->captured;
             displayColor = hasConflict ? RGB(251, 191, 36) : Theme::ColorRefText;
         } else {
-            display = L"Tuşlara basın...";
+            display = Loc(L"Press keys...", L"Tuşlara basın...");
             displayColor = RGB(145, 145, 155);
         }
         SetTextColor(hdc, displayColor);
@@ -649,19 +659,20 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         SetTextColor(hdc, RGB(155, 155, 165));
         SelectObject(hdc, st->fontSmall);
         std::wstring hint = st->hasCaptured
-            ? L"● Dinleniyor — Değiştirmek için tekrar basın • Esc: İptal"
-            : L"● Dinleniyor — İstediğiniz kombinasyona basın • Esc: İptal";
+            ? Loc(L"● Listening — Press again to change • Esc: Cancel", L"● Dinleniyor — Değiştirmek için tekrar basın • Esc: İptal")
+            : Loc(L"● Listening — Press any combination • Esc: Cancel", L"● Dinleniyor — İstediğiniz kombinasyona basın • Esc: İptal");
         RECT hintR{pad, WinUtils::Scale(106, scale), rc.right - pad, WinUtils::Scale(124, scale)};
         DrawTextW(hdc, hint.c_str(), -1, &hintR, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         // Conflict warning banner (when captured hotkey conflicts with another app-wide shortcut)
         if (hasConflict) {
             RECT warnR{pad, WinUtils::Scale(130, scale), rc.right - pad, WinUtils::Scale(164, scale)};
-            HBRUSH brWarn = CreateSolidBrush(RGB(44, 30, 10));
+            st->warnRect = warnR;
+            HBRUSH brWarn = CreateSolidBrush(st->hoverWarn ? RGB(68, 46, 14) : RGB(44, 30, 10));
             FillRect(hdc, &warnR, brWarn);
             DeleteObject(brWarn);
 
-            HPEN penWarn = CreatePen(PS_SOLID, 1, RGB(245, 158, 11));
+            HPEN penWarn = CreatePen(PS_SOLID, st->hoverWarn ? 2 : 1, RGB(245, 158, 11));
             HGDIOBJ oldWPen = SelectObject(hdc, penWarn);
             HGDIOBJ oldWBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Rectangle(hdc, warnR.left, warnR.top, warnR.right, warnR.bottom);
@@ -675,9 +686,39 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             SelectObject(hdc, st->fontSmall);
             DrawTextW(hdc, st->conflictWarning.c_str(), -1, &warnTxtR,
                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
+            st->warnRect = {};
+            st->hoverWarn = false;
         }
 
         EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        bool inside = (st->warnRect.right > st->warnRect.left && PtInRect(&st->warnRect, pt));
+        if (inside != st->hoverWarn) {
+            st->hoverWarn = inside;
+            InvalidateRect(hwnd, &st->warnRect, FALSE);
+        }
+        return 0;
+    }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && st->hoverWarn) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONUP: {
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        if (st->warnRect.right > st->warnRect.left && PtInRect(&st->warnRect, pt) && !st->conflicts.empty()) {
+            st->navigateOnClose = true;
+            st->navigateTarget = st->conflicts.front();
+            st->accepted = false;
+            st->closed = true;
+            DestroyWindow(hwnd);
+            return 0;
+        }
         return 0;
     }
     case WM_DRAWITEM: {
@@ -700,6 +741,9 @@ LRESULT CALLBACK HotkeyDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             st->captured.clear();
             st->livePreview.clear();
             st->conflictWarning.clear();
+            st->conflicts.clear();
+            st->warnRect = {};
+            st->hoverWarn = false;
             st->hasCaptured = true;
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -810,9 +854,335 @@ bool DarkInputDialog::CaptureHotkey(HWND parent, const std::wstring& title, cons
         SetForegroundWindow(parent);
     }
 
+    if (st.navigateOnClose) {
+        ControlCenter::Instance().NavigateToConflict(st.navigateTarget);
+        return false;
+    }
+
     if (st.accepted) {
         outValue = st.captured;
         return true;
     }
     return false;
+}
+
+namespace {
+
+struct MessageDlgState {
+    std::wstring message;
+    std::wstring detail;
+    std::wstring actionLabel;
+    std::function<void()> onAction;
+    DialogSeverity severity = DialogSeverity::Error;
+    bool closed = false;
+    bool runAction = false;
+    int hoverBtn = -1; // 0=Action, 1=OK
+    bool trackingMouse = false;
+    D2DRenderer d2d;
+    ComPtr<IDWriteTextFormat> fmtWrapBody;
+    ComPtr<IDWriteTextFormat> fmtWrapDetail;
+    D2D1_RECT_F msgRect{};
+    D2D1_RECT_F detailCard{};
+    D2D1_RECT_F detailRect{};
+    D2D1_RECT_F actionRect{};
+    D2D1_RECT_F okRect{};
+};
+
+void EnsureMsgWrapFormats(MessageDlgState& st) {
+    auto* dw = D2DRenderer::WriteFactory();
+    if (!dw) return;
+    if (!st.fmtWrapBody) {
+        dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             13.5f, L"tr-TR", &st.fmtWrapBody);
+        if (st.fmtWrapBody) {
+            st.fmtWrapBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            st.fmtWrapBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            st.fmtWrapBody->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+    }
+    if (!st.fmtWrapDetail) {
+        dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             12.0f, L"tr-TR", &st.fmtWrapDetail);
+        if (st.fmtWrapDetail) {
+            st.fmtWrapDetail->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            st.fmtWrapDetail->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            st.fmtWrapDetail->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+    }
+}
+
+float MeasureWrappedHeight(IDWriteTextFormat* fmt, const std::wstring& text, float maxW) {
+    auto* dw = D2DRenderer::WriteFactory();
+    if (!dw || !fmt || text.empty() || maxW <= 10.0f) return 0.0f;
+    ComPtr<IDWriteTextLayout> layout;
+    if (FAILED(dw->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
+                                    fmt, maxW, 2000.0f, &layout)) || !layout) {
+        return 22.0f;
+    }
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    return m.height;
+}
+
+LRESULT CALLBACK MessageDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<MessageDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = reinterpret_cast<MessageDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        Theme::ApplyDarkWindowChrome(hwnd, false);
+        st->d2d.Attach(hwnd);
+        EnsureMsgWrapFormats(*st);
+        return 0;
+    }
+    case WM_SIZE:
+        if (st) st->d2d.Resize(LOWORD(lParam), HIWORD(lParam));
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        if (st && st->d2d.BeginDraw()) {
+            auto* rt = st->d2d.Target();
+            D2D1_SIZE_F sz = rt->GetSize();
+            rt->Clear(Theme::BgBase);
+
+            float pad = 18.0f;
+            float iconSize = 36.0f;
+            D2D1_RECT_F iconBox = D2D1::RectF(pad, pad, pad + iconSize, pad + iconSize);
+
+            D2D1_COLOR_F badgeBg = Theme::DangerSoft;
+            D2D1_COLOR_F badgeFg = Theme::Danger;
+            const wchar_t* glyph = L"\uEA39";
+            if (st->severity == DialogSeverity::Warning) {
+                badgeBg = Theme::WarningSoft;
+                badgeFg = Theme::Warning;
+                glyph = L"\uE7BA";
+            } else if (st->severity == DialogSeverity::Info) {
+                badgeBg = Theme::AccentSoft;
+                badgeFg = Theme::Accent;
+                glyph = L"\uE946";
+            }
+
+            st->d2d.FillRoundRect(iconBox, 9.0f, badgeBg);
+            st->d2d.StrokeRoundRect(iconBox, 9.0f, badgeFg, 1.0f);
+            st->d2d.DrawTextStr(glyph, iconBox, st->d2d.FontIcon(), badgeFg,
+                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            float textLeft = pad + iconSize + 14.0f;
+            float textRight = sz.width - pad;
+            float btnH = 32.0f;
+            float btnY = sz.height - pad - btnH;
+
+            float msgH = std::max(22.0f, MeasureWrappedHeight(st->fmtWrapBody.Get(), st->message, textRight - textLeft));
+            st->msgRect = D2D1::RectF(textLeft, pad + 2.0f, textRight, pad + 2.0f + msgH + 4.0f);
+            if (st->fmtWrapBody) {
+                rt->DrawTextW(st->message.c_str(), static_cast<UINT32>(st->message.size()),
+                              st->fmtWrapBody.Get(), st->msgRect, st->d2d.Brush(Theme::TextPrimary),
+                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            if (!st->detail.empty()) {
+                float cardTop = std::max(iconBox.bottom, st->msgRect.bottom) + 10.0f;
+                float cardBot = btnY - 14.0f;
+                if (cardBot > cardTop + 20.0f) {
+                    st->detailCard = D2D1::RectF(pad, cardTop, textRight, cardBot);
+                    st->d2d.FillRoundRect(st->detailCard, 8.0f, Theme::BgSurface);
+                    st->d2d.StrokeRoundRect(st->detailCard, 8.0f, Theme::BorderSubtle, 1.0f);
+                    st->detailRect = D2D1::RectF(st->detailCard.left + 12.0f, st->detailCard.top + 10.0f,
+                                                 st->detailCard.right - 12.0f, st->detailCard.bottom - 10.0f);
+                    if (st->fmtWrapDetail) {
+                        rt->DrawTextW(st->detail.c_str(), static_cast<UINT32>(st->detail.size()),
+                                      st->fmtWrapDetail.Get(), st->detailRect, st->d2d.Brush(Theme::TextSecondary),
+                                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
+            }
+
+            float okW = 92.0f;
+            st->okRect = D2D1::RectF(textRight - okW, btnY, textRight, btnY + btnH);
+            st->d2d.DrawButton(st->okRect, Loc(L"OK", L"Tamam"), true, st->hoverBtn == 1);
+
+            if (!st->actionLabel.empty() && st->onAction) {
+                float actW = std::clamp(static_cast<float>(st->actionLabel.size()) * 8.2f + 28.0f, 118.0f, 210.0f);
+                st->actionRect = D2D1::RectF(st->okRect.left - 10.0f - actW, btnY, st->okRect.left - 10.0f, btnY + btnH);
+                st->d2d.DrawButton(st->actionRect, st->actionLabel, false, st->hoverBtn == 0);
+            } else {
+                st->actionRect = D2D1::RectF(0, 0, 0, 0);
+            }
+
+            st->d2d.EndDraw();
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!st) break;
+        if (!st->trackingMouse) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            st->trackingMouse = true;
+        }
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        int hBtn = -1;
+        if (!st->actionLabel.empty() && st->onAction && PtInRectF(st->actionRect, x, y)) hBtn = 0;
+        else if (PtInRectF(st->okRect, x, y)) hBtn = 1;
+        if (hBtn != st->hoverBtn) {
+            st->hoverBtn = hBtn;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (st) {
+            st->trackingMouse = false;
+            st->hoverBtn = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        if (!st) break;
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (PtInRectF(st->okRect, x, y)) {
+            st->closed = true;
+            DestroyWindow(hwnd);
+        } else if (!st->actionLabel.empty() && st->onAction && PtInRectF(st->actionRect, x, y)) {
+            st->runAction = true;
+            st->closed = true;
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (st) st->closed = true;
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (st) {
+            st->fmtWrapBody.Reset();
+            st->fmtWrapDetail.Reset();
+            st->d2d.Detach();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+void DarkMessageDialog::Show(HWND parent,
+                             const std::wstring& title,
+                             const std::wstring& message,
+                             const std::wstring& detail,
+                             DialogSeverity severity,
+                             const std::wstring& actionLabel,
+                             std::function<void()> onAction) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = MessageDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"WinCustomizer_DarkMessageDialog";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    MessageDlgState st;
+    st.message = message;
+    st.detail = detail;
+    st.severity = severity;
+    st.actionLabel = actionLabel;
+    st.onAction = std::move(onAction);
+    EnsureMsgWrapFormats(st);
+
+    float wDip = 460.0f;
+    float pad = 18.0f;
+    float msgMaxW = wDip - pad * 2.0f - 36.0f - 14.0f;
+    float msgH = std::max(36.0f, MeasureWrappedHeight(st.fmtWrapBody.Get(), st.message, msgMaxW));
+
+    float clientH = pad + msgH + 14.0f + 32.0f + pad;
+    if (!st.detail.empty()) {
+        float detMaxW = wDip - pad * 2.0f - 24.0f;
+        float detH = std::clamp(MeasureWrappedHeight(st.fmtWrapDetail.Get(), st.detail, detMaxW), 20.0f, 160.0f);
+        clientH = pad + msgH + 10.0f + (detH + 20.0f) + 14.0f + 32.0f + pad;
+    }
+    clientH = std::clamp(clientH, 132.0f, 340.0f);
+
+    float scale = WinUtils::GetDpiScale(parent);
+    RECT adj{0, 0, WinUtils::Scale(static_cast<int>(wDip), scale),
+             WinUtils::Scale(static_cast<int>(clientH), scale)};
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    AdjustWindowRectExForDpi(&adj, style, FALSE, exStyle, static_cast<UINT>(scale * 96.0f));
+    int w = adj.right - adj.left;
+    int h = adj.bottom - adj.top;
+
+    int x = 0, y = 0;
+    if (parent && IsWindow(parent) && IsWindowVisible(parent)) {
+        RECT pr{};
+        GetWindowRect(parent, &pr);
+        x = pr.left + ((pr.right - pr.left) - w) / 2;
+        y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    } else {
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(mon, &mi);
+        x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
+        y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
+    }
+
+    // Clamp onto monitor work area
+    HMONITOR mon = MonitorFromPoint({x + w / 2, y + h / 2}, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) {
+        x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right - w));
+        y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom - h));
+    }
+
+    HWND hwnd = CreateWindowExW(exStyle,
+                                L"WinCustomizer_DarkMessageDialog", title.c_str(),
+                                style, x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), &st);
+    if (!hwnd) return;
+
+    MessageBeep(severity == DialogSeverity::Error ? MB_ICONHAND : MB_ICONWARNING);
+
+    bool parentWasEnabled = false;
+    if (parent && IsWindow(parent) && IsWindowEnabled(parent)) {
+        EnableWindow(parent, FALSE);
+        parentWasEnabled = true;
+    }
+    SetForegroundWindow(hwnd);
+
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
+            st.closed = true;
+            DestroyWindow(hwnd);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (parentWasEnabled && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+    }
+
+    if (st.runAction && st.onAction) {
+        st.onAction();
+    }
 }

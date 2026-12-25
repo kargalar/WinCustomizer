@@ -1,8 +1,11 @@
 ﻿#include "ui/start_menu.h"
+#include "ui/control_center.h"
 #include "ui/context_menu.h"
 #include "ui/file_explorer.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -24,8 +27,133 @@ bool PtIn(const D2D1_RECT_F& r, float x, float y) {
 
 std::wstring ToLowerStr(const std::wstring& s) {
     std::wstring out = s;
-    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    std::transform(out.begin(), out.end(), out.begin(), [](wchar_t c) {
+        if (c == L'\u0130') return L'i';
+        return static_cast<wchar_t>(std::towlower(c));
+    });
     return out;
+}
+
+bool HasWordPrefix(const std::wstring& text, const std::wstring& query) {
+    size_t pos = text.find(query);
+    while (pos != std::wstring::npos) {
+        if (pos == 0) return true;
+        wchar_t prev = text[pos - 1];
+        if (!std::iswalnum(prev)) return true;
+        pos = text.find(query, pos + 1);
+    }
+    return false;
+}
+
+void AddWindowsSettingsEntries(std::vector<StartAppEntry>& out) {
+    auto add = [&](const wchar_t* nameEn, const wchar_t* nameTr, const wchar_t* uri, const wchar_t* glyph, const wchar_t* keywords) {
+        StartAppEntry e;
+        e.name = Loc(nameEn, nameTr);
+        e.target = uri;
+        e.iconGlyph = glyph;
+        e.keywords = keywords;
+        e.isSetting = true;
+        out.push_back(std::move(e));
+    };
+
+    // System
+    add(L"Display",                        L"Ekran (Display)",                        L"ms-settings:display",                    L"\uE7F4", L"display screen monitor resolution scale refresh rate brightness ekran çözünürlük ölçek parlaklık monitör");
+    add(L"Night Light",                    L"Gece Işığı (Night Light)",               L"ms-settings:nightlight",                 L"\uE706", L"night light blue light warmth display ekran gece ışığı mavi ışık");
+    add(L"Graphics Settings",              L"Grafik Ayarları (Graphics)",             L"ms-settings:display-advancedgraphics",   L"\uE7F4", L"graphics gpu hardware acceleration display grafik ekran kartı");
+    add(L"Advanced Display Settings",      L"Gelişmiş Ekran Ayarları",                L"ms-settings:display-advanced",           L"\uE7F4", L"advanced display refresh rate hz hdr gelişmiş ekran yenileme");
+    add(L"Sound",                          L"Ses (Sound)",                            L"ms-settings:sound",                      L"\uE767", L"sound audio volume speaker microphone output input ses hoparlör mikrofon");
+    add(L"Volume Mixer",                   L"Ses Düzeyi Karıştırıcısı (Volume Mixer)",L"ms-settings:apps-volume",                L"\uE9E9", L"volume mixer app sound audio ses düzeyi karıştırıcı");
+    add(L"Notifications",                  L"Bildirimler (Notifications)",            L"ms-settings:notifications",              L"\uEA8F", L"notifications alerts banners bildirim uyarı");
+    add(L"Focus Assist",                   L"Odak Yardımı (Focus Assist)",            L"ms-settings:quiethours",                 L"\uE708", L"focus assist do not disturb quiet hours odak rahatsız etme");
+    add(L"Power & Battery",                L"Güç ve Pil (Power & Battery)",           L"ms-settings:powersleep",                 L"\uE7E8", L"power sleep battery screen timeout güç uyku pil batarya ekran kapanma");
+    add(L"Battery Saver",                  L"Pil Tasarrufu (Battery Saver)",          L"ms-settings:batterysaver",               L"\uEBA0", L"battery saver energy pil tasarrufu enerji");
+    add(L"Storage",                        L"Depolama (Storage)",                     L"ms-settings:storagesense",               L"\uEDA2", L"storage disk space cleanup depolama disk alan temizlik");
+    add(L"Multitasking",                   L"Çoklu Görev (Multitasking)",             L"ms-settings:multitasking",               L"\uE7C4", L"multitasking snap windows alt tab çoklu görev pencere");
+    add(L"Clipboard Settings",             L"Pano Ayarları (Clipboard)",              L"ms-settings:clipboard",                  L"\uE77F", L"clipboard history sync pano geçmiş");
+    add(L"Remote Desktop",                 L"Uzak Masaüstü (Remote Desktop)",         L"ms-settings:remotedesktop",              L"\uE8AF", L"remote desktop rdp uzak masaüstü");
+    add(L"About",                          L"Hakkında (About)",                       L"ms-settings:about",                      L"\uE946", L"about system specs pc name ram cpu windows version hakkında sistem özellikler sürüm");
+    add(L"Activation",                     L"Etkinleştirme (Activation)",             L"ms-settings:activation",                 L"\uE8D7", L"activation license product key etkinleştirme lisans ürün anahtarı");
+    add(L"Troubleshoot",                   L"Sorun Gider (Troubleshoot)",             L"ms-settings:troubleshoot",               L"\uE90F", L"troubleshoot fix problems sorun gider");
+    add(L"Recovery",                       L"Kurtarma (Recovery)",                    L"ms-settings:recovery",                   L"\uE777", L"recovery reset pc startup kurtarma sıfırla başlangıç");
+    add(L"Projecting to This PC",          L"Bu Bilgisayara Yansıt (Projecting)",     L"ms-settings:project",                    L"\uE958", L"projecting wireless display miracast yansıt ekran");
+
+    // Bluetooth & Devices
+    add(L"Bluetooth & Devices",            L"Bluetooth ve Cihazlar",                  L"ms-settings:bluetooth",                  L"\uE702", L"bluetooth devices pair kulaklık cihaz eşleştir");
+    add(L"Printers & Scanners",            L"Yazıcılar ve Tarayıcılar (Printers)",    L"ms-settings:printers",                   L"\uE749", L"printers scanners yazıcı tarayıcı");
+    add(L"Mouse",                          L"Fare (Mouse)",                           L"ms-settings:mousetouchpad",              L"\uE962", L"mouse pointer cursor speed fare imleç");
+    add(L"Touchpad",                       L"Dokunmatik Yüzey (Touchpad)",            L"ms-settings:devices-touchpad",           L"\uEFA5", L"touchpad trackpad gestures dokunmatik yüzey");
+    add(L"Typing",                         L"Yazma (Typing)",                         L"ms-settings:typing",                     L"\uE765", L"typing autocorrect keyboard spell yazma otomatik düzeltme klavye");
+    add(L"Pen & Windows Ink",              L"Kalem ve Windows Ink (Pen)",             L"ms-settings:pen",                        L"\uEDFB", L"pen stylus ink kalem");
+    add(L"AutoPlay",                       L"Otomatik Kullan (AutoPlay)",             L"ms-settings:autoplay",                   L"\uE722", L"autoplay usb otomatik kullan");
+    add(L"USB Settings",                   L"USB Ayarları",                           L"ms-settings:usb",                        L"\uE88E", L"usb devices");
+    add(L"Cameras",                        L"Kameralar (Cameras)",                    L"ms-settings:camera",                     L"\uE714", L"camera webcam kamera");
+
+    // Network & Internet
+    add(L"Network & Internet",             L"Ağ ve İnternet (Network & Internet)",    L"ms-settings:network",                    L"\uE774", L"network internet connection ağ bağlantı");
+    add(L"Wi-Fi Settings",                 L"Wi-Fi Ayarları",                         L"ms-settings:network-wifi",               L"\uE701", L"wifi wi-fi wireless network kablosuz ağ");
+    add(L"Ethernet Settings",              L"Ethernet Ayarları",                      L"ms-settings:network-ethernet",           L"\uE839", L"ethernet lan wired network kablolu ağ");
+    add(L"VPN Settings",                   L"VPN Ayarları",                           L"ms-settings:network-vpn",                L"\uE705", L"vpn virtual private network");
+    add(L"Proxy Settings",                 L"Proxy Ayarları",                         L"ms-settings:network-proxy",              L"\uE774", L"proxy ara sunucu");
+    add(L"Mobile Hotspot",                 L"Mobil Etkin Nokta (Mobile Hotspot)",     L"ms-settings:network-mobilehotspot",      L"\uE704", L"mobile hotspot tether paylaşım");
+    add(L"Airplane Mode",                  L"Uçak Modu (Airplane Mode)",              L"ms-settings:network-airplanemode",       L"\uE709", L"airplane mode flight uçak modu");
+    add(L"Advanced Network Settings",      L"Gelişmiş Ağ Ayarları",                   L"ms-settings:network-advancedsettings",   L"\uE968", L"advanced network adapter dns ip gelişmiş ağ bağdaştırıcı");
+    add(L"Data Usage",                     L"Veri Kullanımı (Data Usage)",            L"ms-settings:datausage",                  L"\uE9D9", L"data usage bandwidth veri kullanımı");
+
+    // Personalization
+    add(L"Personalization",                L"Kişiselleştirme (Personalization)",      L"ms-settings:personalization",            L"\uE771", L"personalization customize appearance kişiselleştirme görünüm");
+    add(L"Background",                     L"Arka Plan (Background)",                 L"ms-settings:personalization-background", L"\uEB9F", L"background wallpaper desktop arka plan duvar kağıdı masaüstü");
+    add(L"Colors",                         L"Renkler (Colors)",                       L"ms-settings:colors",                     L"\uE790", L"colors accent dark mode light mode transparency renkler koyu mod açık mod tema vurgu");
+    add(L"Themes",                         L"Temalar (Themes)",                       L"ms-settings:themes",                     L"\uE771", L"themes sound cursor tema");
+    add(L"Fonts",                          L"Yazı Tipleri (Fonts)",                   L"ms-settings:fonts",                      L"\uE8D2", L"fonts typography yazı tipi font");
+    add(L"Lock Screen",                    L"Kilit Ekranı (Lock Screen)",             L"ms-settings:lockscreen",                 L"\uE72E", L"lock screen kilit ekranı");
+    add(L"Start Menu Settings",            L"Başlat Menüsü Ayarları (Start)",         L"ms-settings:personalization-start",      L"\uE80F", L"start menu başlat menüsü");
+    add(L"Taskbar",                        L"Görev Çubuğu (Taskbar)",                 L"ms-settings:taskbar",                    L"\uE75B", L"taskbar görev çubuğu");
+
+    // Apps
+    add(L"Installed Apps",                 L"Yüklü Uygulamalar (Installed Apps)",     L"ms-settings:appsfeatures",               L"\uE71D", L"apps installed programs uninstall remove uygulamalar programlar kaldır ekle");
+    add(L"Default Apps",                   L"Varsayılan Uygulamalar (Default Apps)",  L"ms-settings:defaultapps",                L"\uE71D", L"default apps browser file association varsayılan uygulamalar tarayıcı");
+    add(L"Startup Apps",                   L"Başlangıç Uygulamaları (Startup Apps)",  L"ms-settings:startupapps",                L"\uE7B5", L"startup apps boot launch başlangıç uygulamaları");
+    add(L"Optional Features",              L"İsteğe Bağlı Özellikler",                L"ms-settings:optionalfeatures",           L"\uE713", L"optional features isteğe bağlı özellikler");
+
+    // Accounts
+    add(L"Your Info",                      L"Hesap Bilgileriniz (Your Info)",         L"ms-settings:yourinfo",                   L"\uE77B", L"account profile picture your info hesap profil bilgiler");
+    add(L"Email & Accounts",               L"E-posta ve Hesaplar (Accounts)",         L"ms-settings:emailandaccounts",           L"\uE715", L"email accounts e-posta hesaplar");
+    add(L"Sign-in Options",                L"Oturum Açma Seçenekleri (Sign-in)",      L"ms-settings:signinoptions",              L"\uE8D7", L"sign in password pin hello fingerprint face oturum açma şifre parola parmak izi");
+    add(L"Windows Backup",                 L"Windows Yedekleme (Backup)",             L"ms-settings:sync",                       L"\uE753", L"backup sync onedrive yedekleme eşitleme");
+    add(L"Other Users",                    L"Diğer Kullanıcılar (Other Users)",       L"ms-settings:otherusers",                 L"\uE716", L"other users family accounts diğer kullanıcılar aile");
+
+    // Time & Language
+    add(L"Date & Time",                    L"Tarih ve Saat (Date & Time)",            L"ms-settings:dateandtime",                L"\uE823", L"date time clock timezone tarih saat saat dilimi");
+    add(L"Language & Region",              L"Dil ve Bölge (Language & Region)",       L"ms-settings:regionlanguage",             L"\uF2B7", L"language region keyboard layout dil bölge klavye düzeni");
+    add(L"Speech",                         L"Konuşma (Speech)",                       L"ms-settings:speech",                     L"\uE720", L"speech voice konuşma ses");
+
+    // Gaming
+    add(L"Xbox Game Bar",                  L"Xbox Game Bar",                          L"ms-settings:gaming-gamebar",             L"\uE7FC", L"game bar xbox gaming oyun");
+    add(L"Captures",                       L"Yakalamalar (Captures)",                 L"ms-settings:gaming-gamedvr",             L"\uE714", L"captures recording game dvr yakalamalar kayıt");
+    add(L"Game Mode",                      L"Oyun Modu (Game Mode)",                  L"ms-settings:gaming-gamemode",            L"\uE7FC", L"game mode gaming fps oyun modu");
+
+    // Accessibility
+    add(L"Text Size",                      L"Metin Boyutu (Text Size)",               L"ms-settings:easeofaccess-display",       L"\uE8E9", L"text size font scaling accessibility metin boyutu yazı erişilebilirlik");
+    add(L"Color Filters",                  L"Renk Filtreleri (Color Filters)",        L"ms-settings:easeofaccess-colorfilter",   L"\uE790", L"color filters colorblind renk filtreleri");
+    add(L"Contrast Themes",                L"Karşıtlık Temaları (High Contrast)",     L"ms-settings:easeofaccess-highcontrast",  L"\uE793", L"high contrast theme yüksek karşıtlık");
+    add(L"Magnifier",                      L"Büyüteç (Magnifier)",                    L"ms-settings:easeofaccess-magnifier",     L"\uE8A3", L"magnifier zoom büyüteç");
+    add(L"Narrator",                       L"Ekran Okuyucusu (Narrator)",             L"ms-settings:easeofaccess-narrator",      L"\uE776", L"narrator screen reader ekran okuyucu");
+    add(L"Accessibility Keyboard",         L"Erişilebilirlik Klavye",                 L"ms-settings:easeofaccess-keyboard",      L"\uE765", L"accessibility keyboard sticky keys yapışkan tuşlar");
+
+    // Privacy & Security
+    add(L"Privacy & Security",             L"Gizlilik ve Güvenlik (Privacy)",         L"ms-settings:privacy",                    L"\uE72E", L"privacy security gizlilik güvenlik");
+    add(L"Windows Security",               L"Windows Güvenliği (Security)",           L"ms-settings:windowsdefender",            L"\uE83D", L"windows security defender antivirus firewall virüs güvenlik duvarı");
+    add(L"Find My Device",                 L"Cihazımı Bul (Find My Device)",          L"ms-settings:findmydevice",               L"\uE707", L"find my device cihazımı bul");
+    add(L"For Developers",                 L"Geliştiriciler İçin (For Developers)",   L"ms-settings:developers",                 L"\uE943", L"developer mode sideload geliştirici");
+    add(L"Location Privacy",               L"Konum Gizliliği (Location)",             L"ms-settings:privacy-location",           L"\uE707", L"location gps privacy konum");
+    add(L"Camera Privacy",                 L"Kamera Gizliliği (Camera Privacy)",      L"ms-settings:privacy-webcam",             L"\uE714", L"camera privacy webcam kamera gizlilik");
+    add(L"Microphone Privacy",             L"Mikrofon Gizliliği (Microphone)",        L"ms-settings:privacy-microphone",         L"\uE720", L"microphone privacy mic mikrofon gizlilik");
+
+    // Windows Update
+    add(L"Windows Update",                 L"Windows Update",                         L"ms-settings:windowsupdate",              L"\uE895", L"windows update check updates güncelleme güncelleştirmeler");
+    add(L"Update History",                 L"Güncelleştirme Geçmişi",                 L"ms-settings:windowsupdate-history",      L"\uE81C", L"update history güncelleştirme geçmişi");
+    add(L"Advanced Update Options",        L"Gelişmiş Güncelleştirme Seçenekleri",    L"ms-settings:windowsupdate-options",      L"\uE713", L"update advanced options güncelleştirme gelişmiş");
+    add(L"Windows Insider Program",        L"Windows Insider Programı",               L"ms-settings:windowsinsider",             L"\uE713", L"insider preview beta");
 }
 
 std::wstring TrimWhitespace(const std::wstring& s) {
@@ -75,6 +203,7 @@ std::wstring DefaultGlyphForTarget(const std::wstring& target) {
     if (low == L"builtin:explorer") return L"\uE8B7";
     if (low == L"builtin:control_center") return L"\uE9E9";
     if (low.rfind(L"ms-settings:", 0) == 0) return L"\uE713";
+    if (low.rfind(L"shell:appsfolder\\", 0) == 0) return L"\uE737";
     if (low == L"wt.exe" || low == L"powershell.exe" || low == L"cmd.exe") return L"\uE756";
     if (low == L"notepad.exe") return L"\uE70F";
     if (low == L"calc.exe") return L"\uE8EF";
@@ -85,6 +214,10 @@ std::wstring DefaultGlyphForTarget(const std::wstring& target) {
     std::wstring ext = WinUtils::GetFileExtensionLower(target);
     if (ext == L".exe" || ext == L".lnk") return L"\uE737";
     return L"\uE8A5";
+}
+
+bool IsAppsFolderTarget(const std::wstring& target) {
+    return ToLowerStr(target).rfind(L"shell:appsfolder\\", 0) == 0;
 }
 
 bool IsVirtualOrUriTarget(const std::wstring& target) {
@@ -152,6 +285,117 @@ HICON ExtractShellIconForTarget(const std::wstring& target) {
     return nullptr;
 }
 
+ComPtr<ID2D1Bitmap> ExtractAppsFolderBitmap(ID2D1HwndRenderTarget* rt, const std::wstring& target) {
+    if (!rt || target.empty()) return nullptr;
+
+    ComPtr<IShellItem> item;
+    if (FAILED(SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
+        return nullptr;
+    }
+
+    ComPtr<IShellItemImageFactory> imgFactory;
+    if (FAILED(item.As(&imgFactory)) || !imgFactory) {
+        return nullptr;
+    }
+
+    SIZE sz{64, 64};
+    HBITMAP hBmp = nullptr;
+    if (FAILED(imgFactory->GetImage(sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) || !hBmp) {
+        if (FAILED(imgFactory->GetImage(sz, SIIGBF_BIGGERSIZEOK, &hBmp)) || !hBmp) {
+            return nullptr;
+        }
+    }
+
+    BITMAP bm{};
+    if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        DeleteObject(hBmp);
+        return nullptr;
+    }
+
+    const int w = bm.bmWidth;
+    const int h = bm.bmHeight;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    std::vector<BYTE> pixels(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    HDC hdc = GetDC(nullptr);
+    int rows = GetDIBits(hdc, hBmp, 0, static_cast<UINT>(h), pixels.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    DeleteObject(hBmp);
+
+    if (rows != h) return nullptr;
+
+    bool hasAlpha = false;
+    for (size_t i = 3; i < pixels.size(); i += 4) {
+        if (pixels[i] != 0) {
+            hasAlpha = true;
+            break;
+        }
+    }
+    if (!hasAlpha) {
+        for (size_t i = 3; i < pixels.size(); i += 4) {
+            pixels[i] = 255;
+        }
+    }
+
+    ComPtr<ID2D1Bitmap> d2dBmp;
+    D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)),
+                                pixels.data(), static_cast<UINT32>(w * 4), props, &d2dBmp))) {
+        return nullptr;
+    }
+    return d2dBmp;
+}
+
+void ScanAppsFolder(std::vector<StartAppEntry>& out, std::set<std::wstring>& seenLower) {
+    ComPtr<IShellItem> appsFolder;
+    if (FAILED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&appsFolder))) || !appsFolder) {
+        return;
+    }
+
+    ComPtr<IEnumShellItems> enumItems;
+    if (FAILED(appsFolder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&enumItems))) || !enumItems) {
+        return;
+    }
+
+    ComPtr<IShellItem> item;
+    ULONG fetched = 0;
+    while (enumItems->Next(1, &item, &fetched) == S_OK && fetched == 1) {
+        PWSTR namePtr = nullptr;
+        PWSTR parsingPtr = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &namePtr)) && namePtr &&
+            SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &parsingPtr)) && parsingPtr) {
+            std::wstring title = namePtr;
+            std::wstring parsing = parsingPtr;
+            std::wstring low = ToLowerStr(title);
+            if (!title.empty() && !parsing.empty() &&
+                low.find(L"uninstall") == std::wstring::npos &&
+                low.find(L"kaldır") == std::wstring::npos &&
+                seenLower.insert(low).second) {
+                std::wstring target;
+                std::wstring parsingLow = ToLowerStr(parsing);
+                bool isFsPath = (parsing.size() >= 3 && parsing[1] == L':' && (parsing[2] == L'\\' || parsing[2] == L'/')) ||
+                                parsing.rfind(L"\\\\", 0) == 0;
+                if (parsingLow.rfind(L"shell:appsfolder\\", 0) == 0 || isFsPath) {
+                    target = parsing;
+                } else {
+                    target = L"shell:AppsFolder\\" + parsing;
+                }
+                out.push_back({std::move(title), std::move(target), L"\uE737"});
+            }
+        }
+        if (namePtr) CoTaskMemFree(namePtr);
+        if (parsingPtr) CoTaskMemFree(parsingPtr);
+        item.Reset();
+    }
+}
+
 void ScanDirForShortcuts(const std::wstring& dir, std::vector<StartAppEntry>& out, std::set<std::wstring>& seenLower) {
     std::wstring pattern = dir + L"\\*";
     WIN32_FIND_DATAW fd{};
@@ -207,7 +451,7 @@ void CustomStartMenu::EnsureWindow() {
     const auto& cfg = AppConfig::Instance();
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        L"WinCustomizer_StartMenu", L"Başlat",
+        L"WinCustomizer_StartMenu", Loc(L"Start", L"Başlat"),
         WS_POPUP,
         0, 0, cfg.startMenuWidth, cfg.startMenuHeight,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -227,7 +471,8 @@ void CustomStartMenu::EnsureWindow() {
                                        WinUtils::Scale(cfg.startMenuWidth - 76, scale), WinUtils::Scale(24, scale),
                                        m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(m_searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_searchFont), TRUE);
-        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Uygulama veya araç ara..."));
+        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps or settings...", L"Uygulama veya ayar ara...")));
         SetWindowSubclass(m_searchEdit, SearchEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
 }
@@ -241,14 +486,14 @@ void CustomStartMenu::LoadPins() {
     if (count < 0) {
         // Sensible default pins on first launch
         m_pins = {
-            {L"Özel Explorer",     L"builtin:explorer",        L"\uE8B7"},
-            {L"Terminal",          L"wt.exe",                  L"\uE756"},
-            {L"Not Defteri",       L"notepad.exe",             L"\uE70F"},
-            {L"Hesap Makinesi",    L"calc.exe",                L"\uE8EF"},
-            {L"Görev Yöneticisi",  L"taskmgr.exe",             L"\uE9D9"},
-            {L"Windows Ayarları",  L"ms-settings:",            L"\uE713"},
-            {L"Paint",             L"mspaint.exe",             L"\uE790"},
-            {L"Kontrol Merkezi",   L"builtin:control_center",  L"\uE9E9"}
+            {Loc(L"Custom Explorer", L"Özel Explorer"),     L"builtin:explorer",        L"\uE8B7"},
+            {L"Terminal",                                   L"wt.exe",                  L"\uE756"},
+            {Loc(L"Notepad", L"Not Defteri"),               L"notepad.exe",             L"\uE70F"},
+            {Loc(L"Calculator", L"Hesap Makinesi"),         L"calc.exe",                L"\uE8EF"},
+            {Loc(L"Task Manager", L"Görev Yöneticisi"),     L"taskmgr.exe",             L"\uE9D9"},
+            {Loc(L"Windows Settings", L"Windows Ayarları"), L"ms-settings:",            L"\uE713"},
+            {L"Paint",                                      L"mspaint.exe",             L"\uE790"},
+            {Loc(L"Control Center", L"Kontrol Merkezi"),    L"builtin:control_center",  L"\uE9E9"}
         };
         SavePins();
         return;
@@ -266,7 +511,9 @@ void CustomStartMenu::LoadPins() {
             if (glyph.empty() || glyph == L"?") {
                 glyph = DefaultGlyphForTarget(target);
             }
-            m_pins.push_back({name, target, glyph});
+            int col = static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Col", -1, path.c_str()));
+            int row = static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Row", -1, path.c_str()));
+            m_pins.push_back({name, target, glyph, L"", false, col, row});
         }
     }
 }
@@ -287,6 +534,10 @@ void CustomStartMenu::SavePins() const {
         WritePrivateProfileStringW(sec.c_str(), L"Name", m_pins[i].name.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"Target", m_pins[i].target.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"Icon", m_pins[i].iconGlyph.c_str(), path.c_str());
+        if (m_pins[i].gridCol >= 0 && m_pins[i].gridRow >= 0) {
+            WritePrivateProfileStringW(sec.c_str(), L"Col", std::to_wstring(m_pins[i].gridCol).c_str(), path.c_str());
+            WritePrivateProfileStringW(sec.c_str(), L"Row", std::to_wstring(m_pins[i].gridRow).c_str(), path.c_str());
+        }
     }
 }
 
@@ -300,21 +551,24 @@ void CustomStartMenu::IndexInstalledApps() {
             m_allApps.push_back({name, target, icon});
         }
     };
-    addCore(L"Özel Explorer",    L"builtin:explorer",       L"\uE8B7");
-    addCore(L"Kontrol Merkezi",  L"builtin:control_center", L"\uE9E9");
-    addCore(L"Windows Ayarları", L"ms-settings:",           L"\uE713");
-    addCore(L"Terminal",         L"wt.exe",                 L"\uE756");
-    addCore(L"PowerShell",       L"powershell.exe",         L"\uE756");
-    addCore(L"Komut İstemi",     L"cmd.exe",                L"\uE756");
-    addCore(L"Not Defteri",      L"notepad.exe",            L"\uE70F");
-    addCore(L"Hesap Makinesi",   L"calc.exe",               L"\uE8EF");
-    addCore(L"Görev Yöneticisi", L"taskmgr.exe",            L"\uE9D9");
-    addCore(L"Denetim Masası",   L"control.exe",            L"\uE713");
+    addCore(Loc(L"Custom Explorer", L"Özel Explorer"),    L"builtin:explorer",       L"\uE8B7");
+    addCore(Loc(L"Control Center", L"Kontrol Merkezi"),   L"builtin:control_center", L"\uE9E9");
+    addCore(Loc(L"Windows Settings", L"Windows Ayarları"),L"ms-settings:",           L"\uE713");
+    addCore(L"Terminal",                                  L"wt.exe",                 L"\uE756");
+    addCore(L"PowerShell",                                L"powershell.exe",         L"\uE756");
+    addCore(Loc(L"Command Prompt", L"Komut İstemi"),      L"cmd.exe",                L"\uE756");
+    addCore(Loc(L"Notepad", L"Not Defteri"),              L"notepad.exe",            L"\uE70F");
+    addCore(Loc(L"Calculator", L"Hesap Makinesi"),        L"calc.exe",               L"\uE8EF");
+    addCore(Loc(L"Task Manager", L"Görev Yöneticisi"),    L"taskmgr.exe",            L"\uE9D9");
+    addCore(Loc(L"Control Panel", L"Denetim Masası"),     L"control.exe",            L"\uE713");
 
     std::wstring commonProg = WinUtils::GetKnownFolder(FOLDERID_CommonPrograms);
     std::wstring userProg   = WinUtils::GetKnownFolder(FOLDERID_Programs);
     if (!commonProg.empty()) ScanDirForShortcuts(commonProg, m_allApps, seen);
     if (!userProg.empty())   ScanDirForShortcuts(userProg, m_allApps, seen);
+    ScanAppsFolder(m_allApps, seen);
+
+    AddWindowsSettingsEntries(m_allApps);
 
     std::sort(m_allApps.begin(), m_allApps.end(), [](const StartAppEntry& a, const StartAppEntry& b) {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
@@ -325,11 +579,52 @@ void CustomStartMenu::IndexInstalledApps() {
 void CustomStartMenu::UpdateFilteredList() {
     m_filteredIndices.clear();
     std::wstring q = ToLowerStr(TrimWhitespace(m_searchQuery));
-    for (size_t i = 0; i < m_allApps.size(); ++i) {
-        if (q.empty() || ToLowerStr(m_allApps[i].name).find(q) != std::wstring::npos) {
-            m_filteredIndices.push_back(i);
+
+    if (q.empty()) {
+        for (size_t i = 0; i < m_allApps.size(); ++i) {
+            if (!m_allApps[i].isSetting) {
+                m_filteredIndices.push_back(i);
+            }
         }
+    } else {
+        struct Scored {
+            size_t index;
+            int rank;
+        };
+        std::vector<Scored> matches;
+        for (size_t i = 0; i < m_allApps.size(); ++i) {
+            const auto& app = m_allApps[i];
+            std::wstring nameLow = ToLowerStr(app.name);
+            int rank = -1;
+            if (nameLow.rfind(q, 0) == 0) {
+                rank = 0;
+            } else if (HasWordPrefix(nameLow, q)) {
+                rank = 1;
+            } else if (nameLow.find(q) != std::wstring::npos) {
+                rank = 2;
+            } else if (!app.keywords.empty()) {
+                std::wstring kwLow = ToLowerStr(app.keywords);
+                if (HasWordPrefix(kwLow, q)) {
+                    rank = 3;
+                } else if (kwLow.find(q) != std::wstring::npos) {
+                    rank = 4;
+                }
+            }
+            if (rank < 0 && app.isSetting && ToLowerStr(app.target).find(q) != std::wstring::npos) {
+                rank = 5;
+            }
+            if (rank >= 0) {
+                matches.push_back({i, rank});
+            }
+        }
+        std::stable_sort(matches.begin(), matches.end(), [&](const Scored& a, const Scored& b) {
+            if (a.rank != b.rank) return a.rank < b.rank;
+            return a.index < b.index;
+        });
+        m_filteredIndices.reserve(matches.size());
+        for (const auto& m : matches) m_filteredIndices.push_back(m.index);
     }
+
     m_selectedListIdx = 0;
     m_scrollY = 0.0f;
 }
@@ -385,7 +680,18 @@ bool CustomStartMenu::IsPinned(const std::wstring& target) {
 void CustomStartMenu::PinApp(const StartAppEntry& app) {
     if (!m_pinsLoaded) LoadPins();
     if (IsPinned(app.target)) return;
-    m_pins.push_back(app);
+    StartAppEntry entry = app;
+    if (IsFreeLayout()) {
+        int pinCols = std::clamp(AppConfig::Instance().startMenuColumns, 2, 20);
+        EnsureFreePositions(pinCols);
+        auto [col, row] = FindFirstFreeCell(pinCols);
+        entry.gridCol = col;
+        entry.gridRow = row;
+    } else {
+        entry.gridCol = -1;
+        entry.gridRow = -1;
+    }
+    m_pins.push_back(std::move(entry));
     SavePins();
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
 }
@@ -444,6 +750,10 @@ void CustomStartMenu::LaunchApp(const StartAppEntry& app) {
         CustomFileExplorer::Instance().OpenPath(app.target, false);
         return;
     }
+    if (IsAppsFolderTarget(app.target)) {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", app.target.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
     if (!WinUtils::OpenWithDefaultApp(app.target) && app.target == L"wt.exe") {
         WinUtils::OpenWithDefaultApp(L"powershell.exe");
     }
@@ -464,11 +774,15 @@ ID2D1Bitmap* CustomStartMenu::GetAppIconBitmap(const StartAppEntry& app) {
 
     if (m_iconCache.size() > 256) m_iconCache.clear();
 
-    HICON hIcon = ExtractShellIconForTarget(app.target);
     ComPtr<ID2D1Bitmap> bmp;
-    if (hIcon) {
-        bmp = m_d2d.CreateBitmapFromIcon(hIcon);
-        DestroyIcon(hIcon);
+    if (IsAppsFolderTarget(app.target)) {
+        bmp = ExtractAppsFolderBitmap(rt, app.target);
+    } else {
+        HICON hIcon = ExtractShellIconForTarget(app.target);
+        if (hIcon) {
+            bmp = m_d2d.CreateBitmapFromIcon(hIcon);
+            DestroyIcon(hIcon);
+        }
     }
 
     m_iconCache[key] = bmp;
@@ -482,9 +796,53 @@ void CustomStartMenu::Toggle() {
 
 const wchar_t* CustomStartMenu::PositionName(int pos) {
     switch (pos) {
-    case 1: return L"Sol";
-    case 2: return L"Sağ";
-    default: return L"Orta";
+    case 1: return Loc(L"Left", L"Sol");
+    case 2: return Loc(L"Right", L"Sağ");
+    default: return Loc(L"Center", L"Orta");
+    }
+}
+
+const wchar_t* CustomStartMenu::LayoutModeName(bool freeLayout) {
+    return freeLayout ? Loc(L"Free", L"Serbest") : Loc(L"Ordered", L"Sıralı");
+}
+
+bool CustomStartMenu::IsFreeLayout() const {
+    return AppConfig::Instance().startMenuFreeLayout;
+}
+
+void CustomStartMenu::SetFreeLayout(bool freeLayout) {
+    auto& cfg = AppConfig::Instance();
+    if (!m_pinsLoaded) LoadPins();
+    if (cfg.startMenuFreeLayout == freeLayout) return;
+
+    int pinCols = std::clamp(cfg.startMenuColumns, 2, 20);
+    CancelPinDrag();
+
+    if (freeLayout) {
+        // Snapshot current sequential visual positions into explicit grid coordinates
+        for (int i = 0; i < static_cast<int>(m_pins.size()); ++i) {
+            m_pins[i].gridCol = i % pinCols;
+            m_pins[i].gridRow = i / pinCols;
+        }
+    } else {
+        // Compact pins back into sequential side-by-side order preserving visual order
+        EnsureFreePositions(pinCols);
+        std::stable_sort(m_pins.begin(), m_pins.end(), [](const StartAppEntry& a, const StartAppEntry& b) {
+            if (a.gridRow != b.gridRow) return a.gridRow < b.gridRow;
+            return a.gridCol < b.gridCol;
+        });
+        for (auto& p : m_pins) {
+            p.gridCol = -1;
+            p.gridRow = -1;
+        }
+    }
+
+    cfg.startMenuFreeLayout = freeLayout;
+    cfg.Save();
+    SavePins();
+    m_scrollY = 0.0f;
+    if (m_hwnd && IsWindowVisible(m_hwnd)) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
@@ -573,6 +931,7 @@ void CustomStartMenu::ApplyConfig() {
 
 void CustomStartMenu::Hide() {
     CancelPinDrag();
+    UiTooltip::Instance().Hide(m_hwnd);
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
         WinUtils::TrimWorkingSet();
@@ -584,10 +943,74 @@ void CustomStartMenu::CancelPinDrag() {
     m_dragPinCandidate = -1;
     m_dragPinIndex = -1;
     m_dragTargetPin = -1;
+    m_dragTargetCol = -1;
+    m_dragTargetRow = -1;
     m_isDraggingPin = false;
     if (wasActive && m_hwnd && GetCapture() == m_hwnd) {
         ReleaseCapture();
     }
+}
+
+std::pair<int, int> CustomStartMenu::FindFirstFreeCell(int pinCols, int excludeIdx) const {
+    std::set<std::pair<int, int>> used;
+    for (int i = 0; i < static_cast<int>(m_pins.size()); ++i) {
+        if (i == excludeIdx) continue;
+        if (m_pins[i].gridCol >= 0 && m_pins[i].gridRow >= 0 && m_pins[i].gridCol < pinCols) {
+            used.insert({m_pins[i].gridCol, m_pins[i].gridRow});
+        }
+    }
+    for (int r = 0; ; ++r) {
+        for (int c = 0; c < pinCols; ++c) {
+            if (!used.count({c, r})) return {c, r};
+        }
+    }
+}
+
+void CustomStartMenu::EnsureFreePositions(int pinCols) {
+    pinCols = std::max(1, pinCols);
+    std::set<std::pair<int, int>> used;
+    bool changed = false;
+
+    // First keep valid non-colliding assigned coordinates
+    std::vector<int> unassigned;
+    for (int i = 0; i < static_cast<int>(m_pins.size()); ++i) {
+        int c = m_pins[i].gridCol;
+        int r = m_pins[i].gridRow;
+        if (c >= 0 && r >= 0 && c < pinCols && used.insert({c, r}).second) {
+            continue;
+        }
+        unassigned.push_back(i);
+    }
+
+    // Place any unassigned or out-of-bounds/colliding pins into first free cells
+    for (int idx : unassigned) {
+        int r = 0, c = 0;
+        bool placed = false;
+        for (r = 0; !placed; ++r) {
+            for (c = 0; c < pinCols; ++c) {
+                if (used.insert({c, r}).second) {
+                    m_pins[idx].gridCol = c;
+                    m_pins[idx].gridRow = r;
+                    changed = true;
+                    placed = true;
+                    break;
+                }
+            }
+        }
+    }
+    (void)changed;
+}
+
+std::pair<int, int> CustomStartMenu::HitTestFreeDropCell(float x, float y, int pinCols, int maxRow) const {
+    float stepX = m_pinGridCardW + m_pinGridGap;
+    float stepY = m_pinGridCardH + m_pinGridGap;
+    if (stepX <= 0.0f || stepY <= 0.0f || pinCols <= 0) return {0, 0};
+
+    int col = static_cast<int>(std::floor((x - m_contentRect.left + m_pinGridGap * 0.5f) / stepX));
+    int row = static_cast<int>(std::floor((y - (m_contentRect.top - m_scrollY) + m_pinGridGap * 0.5f) / stepY));
+    col = std::clamp(col, 0, pinCols - 1);
+    row = std::clamp(row, 0, std::max(0, maxRow));
+    return {col, row};
 }
 
 int CustomStartMenu::HitTestPinDropSlot(float x, float y) const {
@@ -607,7 +1030,7 @@ int CustomStartMenu::HitTestPinDropSlot(float x, float y) const {
 }
 
 void CustomStartMenu::DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float iconSz, float maxIconDim,
-                                  float labelH, bool hov, bool remHov, bool isDragging) {
+                                  float labelH, bool hov, bool isDragging) {
     auto* rt = m_d2d.Target();
     if (!rt) return;
 
@@ -618,12 +1041,17 @@ void CustomStartMenu::DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float ico
         m_d2d.FillRoundRect(card, 10.0f, Theme::BgElevated);
         m_d2d.StrokeRoundRect(card, 10.0f, Theme::BorderAccent, 1.5f);
     } else if (hov) {
-        m_d2d.FillRoundRect(card, 10.0f, Theme::BgElevated);
+        D2D1_COLOR_F hoverBg = Theme::BgElevated;
+        hoverBg.a = 0.35f;
+        m_d2d.FillRoundRect(card, 10.0f, hoverBg);
     }
 
+    const bool iconsOnly = (labelH <= 0.0f);
     float labelBottom = card.bottom - 5.0f;
     float labelTop = labelBottom - labelH;
-    float iconCenterY = ((card.top + 6.0f) + (labelTop - 2.0f)) * 0.5f;
+    float iconCenterY = iconsOnly
+        ? ((card.top + card.bottom) * 0.5f)
+        : (((card.top + 6.0f) + (labelTop - 2.0f)) * 0.5f);
     float halfIcon = iconSz * 0.5f;
 
     // App/file icon (real Shell icon if available, otherwise clean glyph badge)
@@ -641,20 +1069,24 @@ void CustomStartMenu::DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float ico
     }
 
     // App label
-    m_d2d.DrawTextStr(pin.name, D2D1::RectF(card.left + 6.0f, labelTop, card.right - 6.0f, labelBottom),
-                      m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-    // Hover remove (unpin) X
-    if (hov && !isDragging) {
-        D2D1_RECT_F remR = D2D1::RectF(card.right - 22.0f, card.top + 4.0f, card.right - 4.0f, card.top + 22.0f);
-        if (remHov) m_d2d.FillRoundRect(remR, 5.0f, Theme::DangerSoft);
-        m_d2d.DrawTextStr(L"×", remR, m_d2d.FontSmall(),
-                          remHov ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (!iconsOnly) {
+        m_d2d.DrawTextStr(pin.name, D2D1::RectF(card.left + 6.0f, labelTop, card.right - 6.0f, labelBottom),
+                          m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 }
 
 void CustomStartMenu::RefreshTheme() {
+    m_appsIndexed = false;
+    if (m_hwnd) {
+        SetWindowTextW(m_hwnd, Loc(L"Start", L"Başlat"));
+    }
+    if (m_searchEdit) {
+        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps or settings...", L"Uygulama veya ayar ara...")));
+    }
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
+        IndexInstalledApps();
+        UpdateFilteredList();
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
@@ -662,16 +1094,16 @@ void CustomStartMenu::RefreshTheme() {
 void CustomStartMenu::ShowPowerMenu(POINT screenPt) {
     m_suppressDeactivate = true;
     std::vector<DarkMenuItem> items;
-    items.push_back({L"Kilitle", L"Win+L", L"\uE72E", false, false, false, true,
+    items.push_back({Loc(L"Lock", L"Kilitle"), L"Win+L", L"\uE72E", false, false, false, true,
                      [this]() { Hide(); WinUtils::LockPC(); }});
-    items.push_back({L"Uyku", L"", L"\uE708", false, false, false, true,
+    items.push_back({Loc(L"Sleep", L"Uyku"), L"", L"\uE708", false, false, false, true,
                      [this]() { Hide(); WinUtils::SleepPC(); }});
-    items.push_back({L"Oturumu Kapat", L"", L"\uF3B1", false, false, false, true,
+    items.push_back({Loc(L"Sign Out", L"Oturumu Kapat"), L"", L"\uF3B1", false, false, false, true,
                      [this]() { Hide(); WinUtils::SignOutPC(); }});
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Yeniden Başlat", L"", L"\uE777", false, true, false, true,
+    items.push_back({Loc(L"Restart", L"Yeniden Başlat"), L"", L"\uE777", false, true, false, true,
                      [this]() { Hide(); WinUtils::RestartPC(); }});
-    items.push_back({L"Bilgisayarı Kapat", L"", L"\uE7E8", false, false, true, true,
+    items.push_back({Loc(L"Shut Down", L"Bilgisayarı Kapat"), L"", L"\uE7E8", false, false, true, true,
                      [this]() { Hide(); WinUtils::ShutdownPC(); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
     m_suppressDeactivate = false;
@@ -681,7 +1113,12 @@ void CustomStartMenu::Paint() {
     if (!m_d2d.BeginDraw()) return;
     auto* rt = m_d2d.Target();
     D2D1_SIZE_F sz = rt->GetSize();
-    rt->Clear(Theme::BgBase);
+    D2D1_COLOR_F bgCol = Theme::BgBase;
+    if (AppConfig::Instance().startMenuUseCustomBg) {
+        COLORREF c = AppConfig::Instance().startMenuBgColor;
+        bgCol = D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, 1.0f);
+    }
+    rt->Clear(bgCol);
 
     // Outer subtle border
     m_d2d.StrokeRoundRect(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), 10.0f, Theme::BorderSubtle, 1.0f);
@@ -733,9 +1170,9 @@ void CustomStartMenu::Paint() {
                           active ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    if (cfg.startShowAllAppsBtn) drawTabPill(0, L"Sabitlenenler", !listMode);
-    if (cfg.startShowAllAppsBtn) drawTabPill(1, L"Tüm Uygulamalar", m_showAllApps && m_searchQuery.empty());
-    if (cfg.startShowAddBtn) m_d2d.DrawButton(m_headerBtns[2], L"+ Ekle", false, m_hoverHeaderBtn == 2);
+    if (cfg.startShowAllAppsBtn) drawTabPill(0, Loc(L"Pinned", L"Sabitlenenler"), !listMode);
+    if (cfg.startShowAllAppsBtn) drawTabPill(1, Loc(L"All Apps", L"Tüm Uygulamalar"), m_showAllApps && m_searchQuery.empty());
+    if (cfg.startShowAddBtn) m_d2d.DrawButton(m_headerBtns[2], Loc(L"+ Add", L"+ Ekle"), false, m_hoverHeaderBtn == 2);
 
     // 3. MAIN CONTENT AREA
     float footerTop = sz.height - kFooterH;
@@ -744,27 +1181,50 @@ void CustomStartMenu::Paint() {
     rt->PushAxisAlignedClip(m_contentRect, D2D1_ANTIALIAS_MODE_ALIASED);
 
     m_pinRects.clear();
-    m_pinRemoveRects.clear();
 
     if (!listMode) {
-        // PINNED GRID (dynamically sized to width, columns, card height, icon size, and gap)
+        // PINNED GRID (supports Ordered compact mode and Free cell-placement mode)
         int pinCols = std::clamp(cfg.startMenuColumns, 2, 20);
         float pinGap = std::clamp(static_cast<float>(cfg.startMenuPinGap), 4.0f, 24.0f);
-        float pinCardH = std::clamp(static_cast<float>(cfg.startMenuCardHeight), 60.0f, 140.0f);
+        const bool iconsOnly = cfg.startMenuIconsOnly;
+        float labelH = iconsOnly ? 0.0f : 20.0f;
+        float baseIconSz = std::clamp(static_cast<float>(cfg.startMenuIconSize), 20.0f, 64.0f);
+        float pinCardH = iconsOnly ? (baseIconSz + 20.0f) : (baseIconSz + labelH + 28.0f);
+        const bool freeLayout = cfg.startMenuFreeLayout;
+        int pinCount = static_cast<int>(m_pins.size());
 
-        int rows = (static_cast<int>(m_pins.size()) + pinCols - 1) / pinCols;
-        float totalH = rows > 0 ? (rows * pinCardH + (rows - 1) * pinGap) : 0.0f;
+        int maxPinRow = 0;
+        if (freeLayout) {
+            EnsureFreePositions(pinCols);
+            for (const auto& p : m_pins) {
+                if (p.gridRow > maxPinRow) maxPinRow = p.gridRow;
+            }
+        }
+
         float viewH = m_contentRect.bottom - m_contentRect.top;
+        int rows = freeLayout ? (pinCount > 0 ? (std::max(maxPinRow, m_isDraggingPin ? m_dragTargetRow : 0) + 1) : 0)
+                              : (pinCount + pinCols - 1) / pinCols;
+        float totalH = rows > 0 ? (rows * pinCardH + (rows - 1) * pinGap) : 0.0f;
         float maxScroll = std::max(0.0f, totalH - viewH);
         m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
+
+        int drawGridMaxRow = maxPinRow;
+        if (freeLayout && m_isDraggingPin) {
+            float stepY = pinCardH + pinGap;
+            int visibleBottomRow = (stepY > 0.0f)
+                ? std::max(0, static_cast<int>(std::floor((m_scrollY + viewH) / stepY)))
+                : 0;
+            drawGridMaxRow = std::max({maxPinRow + 1, visibleBottomRow, m_dragTargetRow});
+        }
 
         float scrollReserve = (maxScroll > 0.0f) ? 10.0f : 0.0f;
         float availW = (m_contentRect.right - m_contentRect.left) - scrollReserve;
         float pinCardW = std::max(48.0f, (availW - (pinCols - 1) * pinGap) / static_cast<float>(pinCols));
 
-        float labelH = 20.0f;
-        float maxIconDim = std::max(18.0f, std::min(pinCardW - 16.0f, pinCardH - labelH - 14.0f));
-        float iconSz = std::clamp(static_cast<float>(cfg.startMenuIconSize), 18.0f, maxIconDim);
+        float maxIconDim = iconsOnly
+            ? std::max(18.0f, std::min(pinCardW - 12.0f, pinCardH - 12.0f))
+            : std::max(18.0f, std::min(pinCardW - 16.0f, pinCardH - labelH - 14.0f));
+        float iconSz = std::clamp(baseIconSz, 18.0f, maxIconDim);
 
         float startX = m_contentRect.left;
         m_pinGridCols = pinCols;
@@ -772,27 +1232,45 @@ void CustomStartMenu::Paint() {
         m_pinGridCardH = pinCardH;
         m_pinGridGap = pinGap;
 
-        auto slotRect = [&](int slot) {
-            int col = slot % pinCols;
-            int row = slot / pinCols;
+        auto cellRect = [&](int col, int row) {
             float cx = startX + col * (pinCardW + pinGap);
             float cy = m_contentRect.top + row * (pinCardH + pinGap) - m_scrollY;
             return D2D1::RectF(cx, cy, cx + pinCardW, cy + pinCardH);
         };
+        auto slotRect = [&](int slot) {
+            return cellRect(slot % pinCols, slot / pinCols);
+        };
 
-        int pinCount = static_cast<int>(m_pins.size());
         m_pinRects.resize(pinCount);
-        m_pinRemoveRects.resize(pinCount);
         for (int i = 0; i < pinCount; ++i) {
-            D2D1_RECT_F card = slotRect(i);
+            D2D1_RECT_F card = freeLayout ? cellRect(m_pins[i].gridCol, m_pins[i].gridRow) : slotRect(i);
             m_pinRects[i] = card;
-            m_pinRemoveRects[i] = D2D1::RectF(card.right - 22.0f, card.top + 4.0f, card.right - 4.0f, card.top + 22.0f);
         }
 
-        const bool dragging = m_isDraggingPin && m_dragPinIndex >= 0 && m_dragPinIndex < pinCount &&
-                              m_dragTargetPin >= 0 && m_dragTargetPin < pinCount;
+        const bool draggingOrdered = !freeLayout && m_isDraggingPin && m_dragPinIndex >= 0 && m_dragPinIndex < pinCount &&
+                                     m_dragTargetPin >= 0 && m_dragTargetPin < pinCount;
+        const bool draggingFree = freeLayout && m_isDraggingPin && m_dragPinIndex >= 0 && m_dragPinIndex < pinCount &&
+                                  m_dragTargetCol >= 0 && m_dragTargetRow >= 0;
 
-        if (dragging) {
+        if (draggingFree) {
+            // Draw faint grid cell outlines so the user can see all valid drop spots
+            D2D1_COLOR_F slotBorder = Theme::BorderSubtle;
+            slotBorder.a *= 0.45f;
+            int visFirstRow = std::max(0, static_cast<int>(m_scrollY / (pinCardH + pinGap)));
+            int visLastRow = std::min(drawGridMaxRow, static_cast<int>((m_scrollY + viewH) / (pinCardH + pinGap)) + 1);
+            for (int r = visFirstRow; r <= visLastRow; ++r) {
+                for (int c = 0; c < pinCols; ++c) {
+                    if (c == m_dragTargetCol && r == m_dragTargetRow) continue;
+                    D2D1_RECT_F sr = cellRect(c, r);
+                    m_d2d.StrokeRoundRect(sr, 10.0f, slotBorder, 1.0f);
+                }
+            }
+            D2D1_RECT_F targetR = cellRect(m_dragTargetCol, m_dragTargetRow);
+            if (targetR.bottom >= m_contentRect.top && targetR.top <= m_contentRect.bottom) {
+                m_d2d.FillRoundRect(targetR, 10.0f, Theme::AccentSoft);
+                m_d2d.StrokeRoundRect(targetR, 10.0f, Theme::BorderAccent, 1.5f);
+            }
+        } else if (draggingOrdered) {
             D2D1_RECT_F targetR = slotRect(m_dragTargetPin);
             if (targetR.bottom >= m_contentRect.top && targetR.top <= m_contentRect.bottom) {
                 m_d2d.FillRoundRect(targetR, 10.0f, Theme::AccentSoft);
@@ -800,37 +1278,49 @@ void CustomStartMenu::Paint() {
             }
         }
 
+        const bool draggingAny = draggingOrdered || draggingFree;
         for (int i = 0; i < pinCount; ++i) {
-            if (dragging && i == m_dragPinIndex) continue;
+            if (draggingAny && i == m_dragPinIndex) continue;
 
-            int visualSlot = i;
-            if (dragging) {
-                if (m_dragPinIndex < m_dragTargetPin) {
-                    if (i > m_dragPinIndex && i <= m_dragTargetPin) visualSlot = i - 1;
-                } else if (m_dragPinIndex > m_dragTargetPin) {
-                    if (i >= m_dragTargetPin && i < m_dragPinIndex) visualSlot = i + 1;
+            D2D1_RECT_F card;
+            if (freeLayout) {
+                int drawCol = m_pins[i].gridCol;
+                int drawRow = m_pins[i].gridRow;
+                if (draggingFree && drawCol == m_dragTargetCol && drawRow == m_dragTargetRow) {
+                    // Preview swap with dragged pin's origin cell
+                    drawCol = m_pins[m_dragPinIndex].gridCol;
+                    drawRow = m_pins[m_dragPinIndex].gridRow;
                 }
+                card = cellRect(drawCol, drawRow);
+            } else {
+                int visualSlot = i;
+                if (draggingOrdered) {
+                    if (m_dragPinIndex < m_dragTargetPin) {
+                        if (i > m_dragPinIndex && i <= m_dragTargetPin) visualSlot = i - 1;
+                    } else if (m_dragPinIndex > m_dragTargetPin) {
+                        if (i >= m_dragTargetPin && i < m_dragPinIndex) visualSlot = i + 1;
+                    }
+                }
+                card = slotRect(visualSlot);
             }
-
-            D2D1_RECT_F card = slotRect(visualSlot);
             if (card.bottom < m_contentRect.top || card.top > m_contentRect.bottom) continue;
 
-            bool hov = !dragging && (i == m_hoverPin);
-            DrawPinCard(i, card, iconSz, maxIconDim, labelH, hov, hov && (i == m_hoverPinRemove), false);
+            bool hov = !draggingAny && (i == m_hoverPin);
+            DrawPinCard(i, card, iconSz, maxIconDim, labelH, hov, false);
         }
 
-        if (dragging) {
+        if (draggingAny) {
             float dx = m_dragCurX + m_dragOffsetX;
             float dy = m_dragCurY + m_dragOffsetY;
             D2D1_RECT_F dragCard = D2D1::RectF(dx, dy, dx + pinCardW, dy + pinCardH);
-            DrawPinCard(m_dragPinIndex, dragCard, iconSz, maxIconDim, labelH, false, false, true);
+            DrawPinCard(m_dragPinIndex, dragCard, iconSz, maxIconDim, labelH, false, true);
         }
 
-        if (maxScroll > 0.0f) {
-            float thumbH = std::max(26.0f, (viewH / totalH) * viewH);
-            float thumbY = m_contentRect.top + (m_scrollY / maxScroll) * (viewH - thumbH);
-            m_d2d.FillRoundRect(D2D1::RectF(m_contentRect.right - 5.0f, thumbY, m_contentRect.right, thumbY + thumbH), 2.5f, Theme::BorderSubtle);
-        }
+        ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+            m_contentRect.right, m_contentRect.top, m_contentRect.bottom,
+            totalH, m_scrollY, 26.0f, 12.0f, 1.0f, 5.0f);
+        m_scroll.SetPane(0, sb);
+        m_scroll.DrawPane(m_d2d, 0);
     } else {
         // SEARCH RESULTS / ALL APPS LIST
         std::wstring trimmedQuery = TrimWhitespace(m_searchQuery);
@@ -843,7 +1333,8 @@ void CustomStartMenu::Paint() {
         m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
 
         if (totalRows == 0) {
-            m_d2d.DrawTextStr(L"Eşleşen uygulama bulunamadı.", m_contentRect, m_d2d.FontBody(), Theme::TextMuted,
+            m_scroll.ClearPane(0);
+            m_d2d.DrawTextStr(Loc(L"No matching apps found.", L"Eşleşen uygulama bulunamadı."), m_contentRect, m_d2d.FontBody(), Theme::TextMuted,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
             int first = std::max(0, static_cast<int>(m_scrollY / kListRowH));
@@ -857,7 +1348,11 @@ void CustomStartMenu::Paint() {
                 bool sel = (r == m_selectedListIdx);
                 bool hov = (r == m_hoverListRow);
                 if (sel) m_d2d.FillRoundRect(rowR, 7.0f, Theme::BgSelected);
-                else if (hov) m_d2d.FillRoundRect(rowR, 7.0f, Theme::BgHover);
+                else if (hov) {
+                    D2D1_COLOR_F hoverBg = Theme::BgElevated;
+                    hoverBg.a = 0.4f;
+                    m_d2d.FillRoundRect(rowR, 7.0f, hoverBg);
+                }
 
                 if (r < static_cast<int>(m_filteredIndices.size())) {
                     const auto& app = m_allApps[m_filteredIndices[r]];
@@ -874,8 +1369,14 @@ void CustomStartMenu::Paint() {
                     }
 
                     // Name
-                    m_d2d.DrawTextStr(app.name, D2D1::RectF(rowR.left + 44.0f, rowR.top, rowR.right - 96.0f, rowR.bottom),
+                    float nameRight = app.isSetting ? (rowR.right - 148.0f) : (rowR.right - 96.0f);
+                    m_d2d.DrawTextStr(app.name, D2D1::RectF(rowR.left + 44.0f, rowR.top, nameRight, rowR.bottom),
                                       m_d2d.FontBody(), Theme::TextPrimary);
+
+                    if (app.isSetting) {
+                        m_d2d.DrawTextStr(Loc(L"Settings", L"Ayarlar"), D2D1::RectF(rowR.right - 146.0f, rowR.top, rowR.right - 94.0f, rowR.bottom),
+                                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    }
 
                     // Pin / Unpin button
                     bool pinned = IsPinned(app.target);
@@ -883,7 +1384,7 @@ void CustomStartMenu::Paint() {
                     bool pinHov = (r == m_hoverListPinBtn);
                     m_d2d.FillRoundRect(pinBtn, 6.0f, pinned ? Theme::AccentSoft : (pinHov ? Theme::BgElevated : Theme::BgSurface));
                     m_d2d.StrokeRoundRect(pinBtn, 6.0f, pinned ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-                    m_d2d.DrawTextStr(pinned ? L"★ Sabitli" : L"Sabitle", pinBtn, m_d2d.FontSmall(),
+                    m_d2d.DrawTextStr(pinned ? Loc(L"★ Pinned", L"★ Sabitli") : Loc(L"Pin", L"Sabitle"), pinBtn, m_d2d.FontSmall(),
                                       pinned ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
                 } else {
                     // Direct Google Search fallback row
@@ -891,7 +1392,7 @@ void CustomStartMenu::Paint() {
                     m_d2d.FillRoundRect(icR, 6.0f, Theme::AccentSoft);
                     m_d2d.DrawTextStr(L"\uE774", icR, m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-                    std::wstring label = L"Google'da ara: \"" + trimmedQuery + L"\"";
+                    std::wstring label = std::wstring(Loc(L"Search Google: \"", L"Google'da ara: \"")) + trimmedQuery + L"\"";
                     m_d2d.DrawTextStr(label, D2D1::RectF(rowR.left + 44.0f, rowR.top, rowR.right - 76.0f, rowR.bottom),
                                       m_d2d.FontBody(), Theme::TextPrimary);
 
@@ -901,17 +1402,28 @@ void CustomStartMenu::Paint() {
                 }
             }
 
-            if (maxScroll > 0.0f) {
-                float thumbH = std::max(26.0f, (viewH / totalH) * viewH);
-                float thumbY = m_contentRect.top + (m_scrollY / maxScroll) * (viewH - thumbH);
-                m_d2d.FillRoundRect(D2D1::RectF(m_contentRect.right - 5.0f, thumbY, m_contentRect.right, thumbY + thumbH), 2.5f, Theme::BorderSubtle);
-            }
+            ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+                m_contentRect.right, m_contentRect.top, m_contentRect.bottom,
+                totalH, m_scrollY, 26.0f, 12.0f, 1.0f, 5.0f);
+            m_scroll.SetPane(0, sb);
+            m_scroll.DrawPane(m_d2d, 0);
         }
     }
     rt->PopAxisAlignedClip();
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     // 4. BOTTOM USER & POWER BAR (Dynamically laid out based on user visibility preferences)
-    m_d2d.FillRoundRect(D2D1::RectF(1.0f, footerTop, sz.width - 1.0f, sz.height - 1.0f), 0.0f, Theme::BgSurface);
+    D2D1_COLOR_F footerBg = Theme::BgSurface;
+    if (cfg.startMenuUseCustomBg) {
+        float lum = 0.2126f * bgCol.r + 0.7152f * bgCol.g + 0.0722f * bgCol.b;
+        float delta = (lum > 0.5f) ? -0.05f : 0.04f;
+        footerBg = D2D1::ColorF(
+            std::clamp(bgCol.r + delta, 0.0f, 1.0f),
+            std::clamp(bgCol.g + delta, 0.0f, 1.0f),
+            std::clamp(bgCol.b + delta, 0.0f, 1.0f),
+            1.0f);
+    }
+    m_d2d.FillRoundRect(D2D1::RectF(1.0f, footerTop, sz.width - 1.0f, sz.height - 1.0f), 0.0f, footerBg);
     m_d2d.DrawLine(0.0f, footerTop, sz.width, footerTop, Theme::BorderSubtle, 1.0f);
 
     for (int i = 0; i < 4; ++i) m_footerBtns[i] = D2D1::RectF(0, 0, 0, 0);
@@ -1025,10 +1537,6 @@ void CustomStartMenu::HandleClick(float x, float y) {
     bool listMode = !m_searchQuery.empty() || m_showAllApps;
     if (!listMode) {
         for (int i = 0; i < static_cast<int>(m_pinRects.size()); ++i) {
-            if (PtIn(m_pinRemoveRects[i], x, y)) {
-                UnpinApp(m_pins[i].target);
-                return;
-            }
             if (PtIn(m_pinRects[i], x, y)) {
                 LaunchApp(m_pins[i]);
                 return;
@@ -1053,45 +1561,63 @@ void CustomStartMenu::HandleClick(float x, float y) {
 }
 
 void CustomStartMenu::HandleRightClick(float x, float y, POINT screenPt) {
-    if (!PtIn(m_contentRect, x, y)) return;
     bool listMode = !m_searchQuery.empty() || m_showAllApps;
 
-    if (!listMode) {
-        for (int i = 0; i < static_cast<int>(m_pinRects.size()); ++i) {
-            if (PtIn(m_pinRects[i], x, y)) {
-                StartAppEntry app = m_pins[i];
+    if (PtIn(m_contentRect, x, y)) {
+        if (!listMode) {
+            for (int i = 0; i < static_cast<int>(m_pinRects.size()); ++i) {
+                if (PtIn(m_pinRects[i], x, y)) {
+                    StartAppEntry app = m_pins[i];
+                    m_suppressDeactivate = true;
+                    std::vector<DarkMenuItem> items;
+                    items.push_back({Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
+                                     [this, app]() { LaunchApp(app); }});
+                    items.push_back({Loc(L"Open File Location", L"Dosya Konumuna Git"), L"", L"\uE838", false, false, false, CanOpenLocation(app.target),
+                                     [this, app]() { Hide(); OpenFileLocation(app.target); }});
+                    items.push_back({Loc(L"Unpin", L"Kaldır"), L"", L"\uE77A", false, false, true, true,
+                                     [this, app]() { UnpinApp(app.target); }});
+                    DarkContextMenu::Instance().Show(screenPt, std::move(items));
+                    m_suppressDeactivate = false;
+                    return;
+                }
+            }
+        } else {
+            int row = static_cast<int>((y - m_contentRect.top + m_scrollY) / kListRowH);
+            if (row >= 0 && row < static_cast<int>(m_filteredIndices.size())) {
+                StartAppEntry app = m_allApps[m_filteredIndices[row]];
+                bool pinned = IsPinned(app.target);
                 m_suppressDeactivate = true;
                 std::vector<DarkMenuItem> items;
-                items.push_back({L"Aç", L"Enter", L"\uE8E5", false, true, false, true,
+                items.push_back({Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
                                  [this, app]() { LaunchApp(app); }});
-                items.push_back({L"Sabitlemeyi Kaldır", L"", L"\uE77A", false, false, true, true,
-                                 [this, app]() { UnpinApp(app.target); }});
+                items.push_back({Loc(L"Open File Location", L"Dosya Konumuna Git"), L"", L"\uE838", false, false, false, CanOpenLocation(app.target),
+                                 [this, app]() { Hide(); OpenFileLocation(app.target); }});
+                items.push_back({pinned ? Loc(L"Unpin from Start", L"Sabitlemeyi Kaldır")
+                                        : Loc(L"Pin to Start", L"Başlat Menüsüne Sabitle"), L"",
+                                 pinned ? L"\uE77A" : L"\uE718", false, false, pinned, true,
+                                 [this, app, pinned]() {
+                                     if (pinned) UnpinApp(app.target);
+                                     else PinApp(app);
+                                 }});
                 DarkContextMenu::Instance().Show(screenPt, std::move(items));
                 m_suppressDeactivate = false;
                 return;
             }
         }
-    } else {
-        int row = static_cast<int>((y - m_contentRect.top + m_scrollY) / kListRowH);
-        if (row >= 0 && row < static_cast<int>(m_filteredIndices.size())) {
-            StartAppEntry app = m_allApps[m_filteredIndices[row]];
-            bool pinned = IsPinned(app.target);
-            m_suppressDeactivate = true;
-            std::vector<DarkMenuItem> items;
-            items.push_back({L"Aç", L"Enter", L"\uE8E5", false, true, false, true,
-                             [this, app]() { LaunchApp(app); }});
-            items.push_back({L"Dosya Konumunu Aç", L"", L"\uE838", false, false, false, CanOpenLocation(app.target),
-                             [this, app]() { Hide(); OpenFileLocation(app.target); }});
-            items.push_back({pinned ? L"Sabitlemeyi Kaldır" : L"Başlat Menüsüne Sabitle", L"",
-                             pinned ? L"\uE77A" : L"\uE718", false, false, false, true,
-                             [this, app, pinned]() {
-                                 if (pinned) UnpinApp(app.target);
-                                 else PinApp(app);
-                             }});
-            DarkContextMenu::Instance().Show(screenPt, std::move(items));
-            m_suppressDeactivate = false;
-        }
     }
+
+    m_suppressDeactivate = true;
+    std::vector<DarkMenuItem> items;
+    bool freeLayout = IsFreeLayout();
+    items.push_back({Loc(L"Ordered Layout", L"Sıralı Düzen"), L"", freeLayout ? L"" : L"\uE73E", false, false, false, true,
+                     [this]() { SetFreeLayout(false); }});
+    items.push_back({Loc(L"Free Layout", L"Serbest Düzen"), L"", freeLayout ? L"\uE73E" : L"", false, false, false, true,
+                     [this]() { SetFreeLayout(true); }});
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     [this]() { Hide(); ControlCenter::Instance().ShowTab(ControlCenterTab::Start); }});
+    DarkContextMenu::Instance().Show(screenPt, std::move(items));
+    m_suppressDeactivate = false;
 }
 
 LRESULT CALLBACK CustomStartMenu::SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -1195,18 +1721,52 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         SetBkColor(hdc, Theme::ColorRefInputFocus);
         return reinterpret_cast<LRESULT>(self->m_searchBgBrush);
     }
+    case WM_TIMER:
+        if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                self->m_scrollY = std::clamp(self->m_scrollY + dy, 0.0f, self->m_scroll.panes[0].maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
+        break;
+    case WM_MBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.autoScrollActive || PtIn(self->m_contentRect, x, y)) {
+            self->m_scroll.StartAutoScroll(hwnd, 0, x, y);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (self->m_scroll.OnMButtonUp(hwnd)) return 0;
+        return 0;
     case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
+        if (self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
+                self->m_scrollY = newScroll;
+            })) {
+            return 0;
+        }
+
         bool listMode = !self->m_searchQuery.empty() || self->m_showAllApps;
         if (!listMode && PtIn(self->m_contentRect, x, y)) {
             for (int i = 0; i < static_cast<int>(self->m_pinRects.size()); ++i) {
-                if (PtIn(self->m_pinRects[i], x, y) && !PtIn(self->m_pinRemoveRects[i], x, y)) {
+                if (PtIn(self->m_pinRects[i], x, y)) {
                     self->m_dragPinCandidate = i;
                     self->m_dragPinIndex = i;
                     self->m_dragTargetPin = i;
+                    self->m_dragTargetCol = self->m_pins[i].gridCol;
+                    self->m_dragTargetRow = self->m_pins[i].gridRow;
                     self->m_isDraggingPin = false;
                     self->m_dragStartX = x;
                     self->m_dragStartY = y;
@@ -1231,6 +1791,13 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
+        bool sbHoverChanged = false;
+        if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int, float newScroll) {
+                self->m_scrollY = newScroll;
+            }, sbHoverChanged)) {
+            return 0;
+        }
+
         if (self->m_dragPinCandidate >= 0) {
             self->m_dragCurX = x;
             self->m_dragCurY = y;
@@ -1239,27 +1806,42 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 if (dist >= 6.0f) {
                     self->m_isDraggingPin = true;
                     self->m_hoverPin = -1;
-                    self->m_hoverPinRemove = -1;
                 }
             }
             if (self->m_isDraggingPin) {
-                self->m_dragTargetPin = self->HitTestPinDropSlot(x, y);
+                UiTooltip::Instance().Hide(hwnd);
+                if (self->IsFreeLayout()) {
+                    int maxFreeRow = 0;
+                    for (const auto& p : self->m_pins) {
+                        if (p.gridRow > maxFreeRow) maxFreeRow = p.gridRow;
+                    }
+                    float viewH = self->m_contentRect.bottom - self->m_contentRect.top;
+                    float stepY = self->m_pinGridCardH + self->m_pinGridGap;
+                    int visibleBottomRow = (stepY > 0.0f)
+                        ? std::max(0, static_cast<int>(std::floor((self->m_scrollY + viewH) / stepY)))
+                        : 0;
+                    int allowMaxRow = std::max({maxFreeRow + 1, visibleBottomRow, self->m_dragTargetRow});
+                    auto [tc, tr] = self->HitTestFreeDropCell(x, y, self->m_pinGridCols, allowMaxRow);
+                    self->m_dragTargetCol = tc;
+                    self->m_dragTargetRow = tr;
+                } else {
+                    self->m_dragTargetPin = self->HitTestPinDropSlot(x, y);
+                }
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
         }
 
-        int hHdr = -1, hFoot = -1, hPin = -1, hPinRem = -1, hRow = -1, hRowPin = -1;
+        int hHdr = -1, hFoot = -1, hPin = -1, hRow = -1, hRowPin = -1;
         for (int i = 0; i < 3; ++i) if (PtIn(self->m_headerBtns[i], x, y)) { hHdr = i; break; }
         for (int i = 0; i < 4; ++i) if (PtIn(self->m_footerBtns[i], x, y)) { hFoot = i; break; }
 
         bool listMode = !self->m_searchQuery.empty() || self->m_showAllApps;
-        if (PtIn(self->m_contentRect, x, y)) {
+        if (PtIn(self->m_contentRect, x, y) && !self->m_scroll.HitAnyScrollbar(x, y, 1)) {
             if (!listMode) {
                 for (int i = 0; i < static_cast<int>(self->m_pinRects.size()); ++i) {
                     if (PtIn(self->m_pinRects[i], x, y)) {
                         hPin = i;
-                        if (PtIn(self->m_pinRemoveRects[i], x, y)) hPinRem = i;
                         break;
                     }
                 }
@@ -1277,27 +1859,44 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             }
         }
 
-        if (hHdr != self->m_hoverHeaderBtn || hFoot != self->m_hoverFooterBtn ||
-            hPin != self->m_hoverPin || hPinRem != self->m_hoverPinRemove ||
+        if (sbHoverChanged || hHdr != self->m_hoverHeaderBtn || hFoot != self->m_hoverFooterBtn ||
+            hPin != self->m_hoverPin ||
             hRow != self->m_hoverListRow || hRowPin != self->m_hoverListPinBtn) {
             self->m_hoverHeaderBtn = hHdr;
             self->m_hoverFooterBtn = hFoot;
             self->m_hoverPin = hPin;
-            self->m_hoverPinRemove = hPinRem;
             self->m_hoverListRow = hRow;
             self->m_hoverListPinBtn = hRowPin;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hFoot == 0) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"File Explorer", L"Dosya Yöneticisi"), self->m_footerBtns[0]);
+        } else if (hFoot == 1) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Lock", L"Kilitle"), self->m_footerBtns[1]);
+        } else if (hFoot == 2) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Sleep", L"Uyku"), self->m_footerBtns[2]);
+        } else if (hFoot == 3) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Power Options", L"Güç Seçenekleri"), self->m_footerBtns[3]);
+        } else if (AppConfig::Instance().startMenuIconsOnly &&
+                   hPin >= 0 && hPin < static_cast<int>(self->m_pins.size()) &&
+                   hPin < static_cast<int>(self->m_pinRects.size())) {
+            UiTooltip::Instance().Update(hwnd, self->m_pins[hPin].name, self->m_pinRects[hPin]);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.OnMouseLeave();
         if (!self->m_isDraggingPin) {
-            self->m_hoverHeaderBtn = self->m_hoverFooterBtn = self->m_hoverPin = self->m_hoverPinRemove = self->m_hoverListRow = self->m_hoverListPinBtn = -1;
+            self->m_hoverHeaderBtn = self->m_hoverFooterBtn = self->m_hoverPin = self->m_hoverListRow = self->m_hoverListPinBtn = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_LBUTTONUP: {
+        if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
@@ -1305,17 +1904,42 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             bool wasDragging = self->m_isDraggingPin;
             int fromIdx = self->m_dragPinIndex;
             int toIdx = self->m_dragTargetPin;
+            int toCol = self->m_dragTargetCol;
+            int toRow = self->m_dragTargetRow;
             self->CancelPinDrag();
             if (wasDragging) {
                 int count = static_cast<int>(self->m_pins.size());
-                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx && fromIdx < count && toIdx < count) {
-                    StartAppEntry moved = std::move(self->m_pins[fromIdx]);
-                    self->m_pins.erase(self->m_pins.begin() + fromIdx);
-                    self->m_pins.insert(self->m_pins.begin() + toIdx, std::move(moved));
-                    self->SavePins();
+                if (self->IsFreeLayout()) {
+                    if (fromIdx >= 0 && fromIdx < count && toCol >= 0 && toRow >= 0) {
+                        int origCol = self->m_pins[fromIdx].gridCol;
+                        int origRow = self->m_pins[fromIdx].gridRow;
+                        if (toCol != origCol || toRow != origRow) {
+                            int occupyIdx = -1;
+                            for (int i = 0; i < count; ++i) {
+                                if (i != fromIdx && self->m_pins[i].gridCol == toCol && self->m_pins[i].gridRow == toRow) {
+                                    occupyIdx = i;
+                                    break;
+                                }
+                            }
+                            self->m_pins[fromIdx].gridCol = toCol;
+                            self->m_pins[fromIdx].gridRow = toRow;
+                            if (occupyIdx >= 0) {
+                                self->m_pins[occupyIdx].gridCol = origCol;
+                                self->m_pins[occupyIdx].gridRow = origRow;
+                            }
+                            self->SavePins();
+                        }
+                    }
+                    self->m_hoverPin = (fromIdx >= 0 && fromIdx < count) ? fromIdx : -1;
+                } else {
+                    if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx && fromIdx < count && toIdx < count) {
+                        StartAppEntry moved = std::move(self->m_pins[fromIdx]);
+                        self->m_pins.erase(self->m_pins.begin() + fromIdx);
+                        self->m_pins.insert(self->m_pins.begin() + toIdx, std::move(moved));
+                        self->SavePins();
+                    }
+                    self->m_hoverPin = (toIdx >= 0 && toIdx < count) ? toIdx : -1;
                 }
-                self->m_hoverPin = (toIdx >= 0 && toIdx < count) ? toIdx : -1;
-                self->m_hoverPinRemove = -1;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
@@ -1324,12 +1948,14 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return 0;
     }
     case WM_RBUTTONDOWN:
+        if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
         if (self->m_isDraggingPin || self->m_dragPinCandidate >= 0) {
             self->CancelPinDrag();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     case WM_CAPTURECHANGED:
+        self->m_scroll.OnCaptureChanged(hwnd);
         if (self->m_isDraggingPin || self->m_dragPinCandidate >= 0) {
             self->CancelPinDrag();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1345,6 +1971,7 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        self->m_scroll.StopAutoScroll(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         self->m_scrollY -= (delta / 120.0f) * (kListRowH * 2.5f);
         InvalidateRect(hwnd, nullptr, FALSE);

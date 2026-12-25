@@ -1,5 +1,7 @@
 # CMake build directories and generated files
 /build/
+/release/
+/dist/
 /cmake-build-*/
 CMakeFiles/
 CMakeCache.txt

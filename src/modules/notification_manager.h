@@ -71,6 +71,9 @@ private:
                                       LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime);
 
     static std::wstring FriendlyAppNameFromId(const std::wstring& appId);
+    static bool IsWindowsDefenderNotification(const std::wstring& appId,
+                                              const std::wstring& appName,
+                                              const std::wstring& title);
     static void ParseToastXml(const std::wstring& xml, std::wstring& outTitle,
                               std::wstring& outBody, std::wstring& outImage);
 

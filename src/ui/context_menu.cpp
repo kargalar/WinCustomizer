@@ -1,4 +1,6 @@
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
+#include "ui/file_explorer.h"
 #include "modules/file_locksmith.h"
 #include "ui/folder_icon_picker.h"
 #include "ui/input_dialog.h"
@@ -6,10 +8,12 @@
 #include "core/config.h"
 #include "core/context_menu_config.h"
 #include "core/explorer_store.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include "hooks/hook_manager.h"
 #include <algorithm>
+#include <cwctype>
 #include <map>
 #include <shlobj.h>
 
@@ -232,7 +236,10 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                                    std::function<void(const std::wstring&)> onOpenInCustomExplorer,
                                    std::function<void()> onRefresh,
                                    std::function<void()> onOpenControlCenter,
-                                   std::vector<DarkMenuItem> extraTopItems) {
+                                   std::vector<DarkMenuItem> extraTopItems,
+                                   uint32_t activeLocation,
+                                   FileMenuExtras extras,
+                                   bool isShiftHeld) {
     const auto& cfg = AppConfig::Instance();
     const auto& ctxCfg = ContextMenuConfig::Instance();
 
@@ -241,31 +248,21 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
     bool singleIsDir = singleSelection && WinUtils::IsDirectory(selectedPaths[0]);
     std::wstring effectiveDir = !currentDir.empty() ? currentDir : WinUtils::GetDesktopPath();
 
-    struct RootSlot {
-        bool isGroup = false;
-        std::wstring groupName;
-        DarkMenuItem item;
-    };
-
-    std::vector<RootSlot> rootSlots;
-    std::map<std::wstring, std::vector<DarkMenuItem>> groupMap;
+    const auto& groups = ctxCfg.Groups();
+    std::vector<std::vector<DarkMenuItem>> groupBuckets(groups.size());
+    std::vector<DarkMenuItem> ungroupedBucket;
 
     auto pushToTarget = [&](const std::wstring& grp, DarkMenuItem item) {
-        if (grp.empty()) {
-            RootSlot s;
-            s.isGroup = false;
-            s.item = std::move(item);
-            rootSlots.push_back(std::move(s));
-        } else {
-            if (!ctxCfg.IsGroupEnabled(grp)) return;
-            if (groupMap.find(grp) == groupMap.end()) {
-                RootSlot s;
-                s.isGroup = true;
-                s.groupName = grp;
-                rootSlots.push_back(std::move(s));
+        if (!grp.empty()) {
+            int gi = ctxCfg.FindGroupIndex(grp);
+            if (gi >= 0 && static_cast<size_t>(gi) < groups.size()) {
+                const auto& g = groups[static_cast<size_t>(gi)];
+                if (!g.enabled || (g.location & activeLocation) == 0) return;
+                groupBuckets[static_cast<size_t>(gi)].push_back(std::move(item));
+                return;
             }
-            groupMap[grp].push_back(std::move(item));
         }
+        ungroupedBucket.push_back(std::move(item));
     };
 
     auto buildBuiltIn = [&](const CtxMenuEntry& entry, DarkMenuItem& out) -> bool {
@@ -278,13 +275,21 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             }
             mi.isAccent = entry.isAccent;
             mi.isDanger = entry.isDanger;
+            if (entry.hasCustomColor) {
+                mi.hasCustomColor = true;
+                mi.customColor = D2D1::ColorF(
+                    GetRValue(entry.customColor) / 255.0f,
+                    GetGValue(entry.customColor) / 255.0f,
+                    GetBValue(entry.customColor) / 255.0f,
+                    1.0f);
+            }
         };
 
         if (id == L"open") {
             if (!hasSelection) return false;
-            out = {L"Aç", L"Enter", L"\uE8E5", false, true, false, true,
+            out = {Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
                    [selectedPaths]() {
-                       for (const auto& p : selectedPaths) WinUtils::OpenWithDefaultApp(p);
+                       for (const auto& p : selectedPaths) WinUtils::OpenWithDefaultApp(p, true);
                    }};
             applyOverrides(out);
             return true;
@@ -293,13 +298,13 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             if (hasSelection) {
                 if (singleIsDir) {
                     std::wstring targetDir = selectedPaths[0];
-                    out = {L"Özel Explorer'da Aç", L"Enter", L"\uE8B7", false, true, false, true,
+                    out = {Loc(L"Open in Custom Explorer", L"Özel Explorer'da Aç"), L"Enter", L"\uE8B7", false, true, false, true,
                            [onOpenInCustomExplorer, targetDir]() {
                                if (onOpenInCustomExplorer) onOpenInCustomExplorer(targetDir);
                            }};
                 } else if (singleSelection) {
                     std::wstring parent = WinUtils::GetParentDir(selectedPaths[0]);
-                    out = {L"Klasörünü Özel Explorer'da Aç", L"", L"\uE8B7", false, false, false, true,
+                    out = {Loc(L"Open Folder in Custom Explorer", L"Klasörünü Özel Explorer'da Aç"), L"", L"\uE8B7", false, false, false, true,
                            [onOpenInCustomExplorer, parent]() {
                                if (onOpenInCustomExplorer) onOpenInCustomExplorer(parent);
                            }};
@@ -307,7 +312,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                     return false;
                 }
             } else {
-                out = {L"Özel Explorer'ı Aç", L"Win+E", L"\uE8B7", false, true, false, true,
+                out = {Loc(L"Open Custom Explorer", L"Özel Explorer'ı Aç"), L"Win+E", L"\uE8B7", false, true, false, true,
                        [onOpenInCustomExplorer, effectiveDir]() {
                            if (onOpenInCustomExplorer) onOpenInCustomExplorer(effectiveDir);
                        }};
@@ -320,7 +325,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             if (hasSelection) {
                 targetDir = singleIsDir ? selectedPaths[0] : WinUtils::GetParentDir(selectedPaths[0]);
             }
-            out = {L"Terminalde Aç", L"", L"\uE756", false, false, false, true,
+            out = {Loc(L"Open in Terminal", L"Terminalde Aç"), L"", L"\uE756", false, false, false, true,
                    [targetDir]() { WinUtils::OpenTerminalAt(targetDir); }};
             applyOverrides(out);
             return true;
@@ -328,7 +333,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         if (id == L"folder_icon") {
             if (!singleIsDir) return false;
             std::wstring targetDir = selectedPaths[0];
-            out = {L"Klasör İkonunu Değiştir...", L"", L"\uE790", false, false, false, true,
+            out = {Loc(L"Change Folder Icon...", L"Klasör İkonunu Değiştir..."), L"", L"\uE790", false, false, false, true,
                    [this, screenPt, targetDir, onRefresh]() {
                        ShowFolderIconPicker(screenPt, targetDir, onRefresh);
                    }};
@@ -338,11 +343,11 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         if (id == L"file_locksmith") {
             if (!cfg.fileLocksmithEnabled) return false;
             if (hasSelection) {
-                out = {L"Kim Kullanıyor? (Kilit Bul)", L"", L"\uE72E", false, false, false, true,
+                out = {Loc(L"What's Using This? (File Locksmith)", L"Kim Kullanıyor? (Kilit Bul)"), L"", L"\uE72E", false, false, false, true,
                        [selectedPaths]() { FileLocksmith::Instance().InspectPaths(selectedPaths); }};
             } else {
                 if (effectiveDir.empty()) return false;
-                out = {L"Bu Klasörü Kim Kullanıyor?", L"", L"\uE72E", false, false, false, true,
+                out = {Loc(L"What's Using This Folder?", L"Bu Klasörü Kim Kullanıyor?"), L"", L"\uE72E", false, false, false, true,
                        [effectiveDir]() { FileLocksmith::Instance().InspectPaths({effectiveDir}); }};
             }
             applyOverrides(out);
@@ -359,7 +364,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             }
             if (displayName.empty()) displayName = target;
             std::wstring glyph = singleIsDir ? L"\uE8B7" : L"\uE8A5";
-            out = {pinnedToStart ? L"Başlat Menüsünden Kaldır" : L"Başlat Menüsüne Ekle", L"",
+            out = {pinnedToStart ? Loc(L"Unpin from Start", L"Başlat Menüsünden Kaldır") : Loc(L"Pin to Start", L"Başlat Menüsüne Ekle"), L"",
                    pinnedToStart ? L"\uE77A" : L"\uE718", false, false, false, true,
                    [target, displayName, glyph, pinnedToStart]() {
                        if (pinnedToStart) CustomStartMenu::Instance().UnpinApp(target);
@@ -368,12 +373,94 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             applyOverrides(out);
             return true;
         }
+        if (id == L"new_window") {
+            if (!singleIsDir) return false;
+            std::wstring targetDir = selectedPaths[0];
+            out = {Loc(L"Open in New Window", L"Yeni Pencerede Aç"), L"", L"\uE8A7", false, false, false, true,
+                   [targetDir]() { CustomFileExplorer::Instance().OpenPath(targetDir); }};
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"pin_quick_access") {
+            std::wstring targetDir;
+            bool isCurrentDir = false;
+            if (hasSelection) {
+                if (!singleIsDir) return false;
+                targetDir = selectedPaths[0];
+            } else {
+                if (effectiveDir.empty()) return false;
+                targetDir = effectiveDir;
+                isCurrentDir = true;
+            }
+            auto normalizeQa = [](std::wstring p) {
+                while (p.size() > 3 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+                std::transform(p.begin(), p.end(), p.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+                return p;
+            };
+            std::wstring normTarget = normalizeQa(targetDir);
+            auto qa = ExplorerStore::LoadQuickAccess();
+            bool pinned = std::any_of(qa.begin(), qa.end(), [&](const QuickAccessItem& q) {
+                return normalizeQa(q.path) == normTarget;
+            });
+            std::wstring lbl = isCurrentDir
+                                   ? (pinned ? Loc(L"Unpin This Folder from Quick Access", L"Bu Klasörü Hızlı Erişimden Kaldır")
+                                             : Loc(L"Pin This Folder to Quick Access", L"Bu Klasörü Hızlı Erişime Sabitle"))
+                                   : (pinned ? Loc(L"Unpin from Quick Access", L"Hızlı Erişimden Kaldır")
+                                             : Loc(L"Pin to Quick Access", L"Hızlı Erişime Sabitle"));
+            out = {lbl, L"", pinned ? L"\uE77A" : L"\uE718", false, false, false, true,
+                   [targetDir, pinned, normalizeQa]() {
+                       auto items = ExplorerStore::LoadQuickAccess();
+                       std::wstring norm = normalizeQa(targetDir);
+                       if (pinned) {
+                           items.erase(std::remove_if(items.begin(), items.end(), [&](const QuickAccessItem& q) {
+                               return normalizeQa(q.path) == norm;
+                           }), items.end());
+                       } else {
+                           bool exists = std::any_of(items.begin(), items.end(), [&](const QuickAccessItem& q) {
+                               return normalizeQa(q.path) == norm;
+                           });
+                           if (!exists && WinUtils::IsDirectory(targetDir)) {
+                               std::wstring clean = targetDir;
+                               while (clean.size() > 3 && (clean.back() == L'\\' || clean.back() == L'/')) clean.pop_back();
+                               std::wstring name = WinUtils::GetFileName(clean);
+                               if (name.empty()) name = clean;
+                               items.push_back({name, clean, L"\uE8B7"});
+                           }
+                       }
+                       ExplorerStore::SaveQuickAccess(items);
+                       CustomFileExplorer::Instance().ReloadQuickAccess();
+                   }};
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"toggle_view_mode") {
+            if (!extras.onToggleViewMode) return false;
+            out = {extras.isGridView ? Loc(L"Switch to List View", L"Liste Görünümüne Geç")
+                                     : Loc(L"Switch to Grid View", L"Izgara (Grid) Görünümüne Geç"), L"",
+                   extras.isGridView ? L"\uE8FD" : L"\uF0E2", false, false, false, true,
+                   extras.onToggleViewMode};
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"configure_columns") {
+            if (!extras.onConfigureColumns || extras.isGridView) return false;
+            out = {Loc(L"Configure Columns...", L"Sütunları Ayarla..."), L"", L"\uE71D", false, false, false, true,
+                   extras.onConfigureColumns};
+            applyOverrides(out);
+            return true;
+        }
         if (id == L"new_folder") {
             std::wstring targetDir = singleIsDir ? selectedPaths[0] : effectiveDir;
-            out = {L"Yeni Klasör", L"Ctrl+Shift+N", L"\uE8F4", false, false, false, true,
-                   [targetDir, onRefresh]() {
+            out = {Loc(L"New Folder", L"Yeni Klasör"), L"Ctrl+Shift+N", L"\uE8F4", false, false, false, true,
+                   [targetDir, onRefresh, onNewFolder = extras.onNewFolder]() {
+                       if (onNewFolder) {
+                           onNewFolder(targetDir);
+                           return;
+                       }
                        std::wstring name;
-                       if (DarkInputDialog::Show(nullptr, L"Yeni Klasör", L"Klasör adı:", L"Yeni Klasör", name)) {
+                       if (DarkInputDialog::Show(nullptr, Loc(L"New Folder", L"Yeni Klasör"),
+                                                 Loc(L"Folder name:", L"Klasör adı:"),
+                                                 Loc(L"New Folder", L"Yeni Klasör"), name)) {
                            if (!name.empty()) {
                                WinUtils::CreateNewFolder(targetDir, name);
                                if (onRefresh) onRefresh();
@@ -385,10 +472,12 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"new_text") {
             std::wstring targetDir = singleIsDir ? selectedPaths[0] : effectiveDir;
-            out = {L"Yeni Metin Belgesi", L"", L"\uE8A5", false, false, false, true,
+            out = {Loc(L"New Text Document", L"Yeni Metin Belgesi"), L"", L"\uE8A5", false, false, false, true,
                    [targetDir, onRefresh]() {
                        std::wstring name;
-                       if (DarkInputDialog::Show(nullptr, L"Yeni Dosya", L"Dosya adı:", L"Yeni Belge.txt", name)) {
+                       if (DarkInputDialog::Show(nullptr, Loc(L"New File", L"Yeni Dosya"),
+                                                 Loc(L"File name:", L"Dosya adı:"),
+                                                 Loc(L"New Document.txt", L"Yeni Belge.txt"), name)) {
                            if (!name.empty()) {
                                WinUtils::CreateNewTextFile(targetDir, name);
                                if (onRefresh) onRefresh();
@@ -400,22 +489,22 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"cut") {
             if (!hasSelection) return false;
-            out = {L"Kes", L"Ctrl+X", L"\uE8C6", false, false, false, true,
+            out = {Loc(L"Cut", L"Kes"), L"Ctrl+X", L"\uE8C6", false, false, false, true,
                    [selectedPaths]() { WinUtils::CopyFilesToClipboard(selectedPaths, true); }};
             applyOverrides(out);
             return true;
         }
         if (id == L"copy") {
             if (!hasSelection) return false;
-            out = {L"Kopyala", L"Ctrl+C", L"\uE8C8", false, false, false, true,
+            out = {Loc(L"Copy", L"Kopyala"), L"Ctrl+C", L"\uE8C8", false, false, false, true,
                    [selectedPaths]() { WinUtils::CopyFilesToClipboard(selectedPaths, false); }};
             applyOverrides(out);
             return true;
         }
         if (id == L"paste") {
+            if (!WinUtils::ClipboardHasFiles()) return false;
             std::wstring targetDir = singleIsDir ? selectedPaths[0] : effectiveDir;
-            bool canPaste = WinUtils::ClipboardHasFiles();
-            out = {L"Yapıştır", L"Ctrl+V", L"\uE77F", false, false, false, canPaste,
+            out = {Loc(L"Paste", L"Yapıştır"), L"Ctrl+V", L"\uE77F", false, false, false, true,
                    [targetDir, onRefresh]() {
                        WinUtils::PasteFilesFromClipboard(targetDir);
                        if (onRefresh) onRefresh();
@@ -425,7 +514,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"copy_path") {
             if (hasSelection) {
-                out = {L"Yolu Kopyala", L"", L"\uE71B", false, false, false, true,
+                out = {Loc(L"Copy Path", L"Yolu Kopyala"), L"", L"\uE71B", false, false, false, true,
                        [selectedPaths]() {
                            std::wstring joined;
                            for (size_t i = 0; i < selectedPaths.size(); ++i) {
@@ -435,7 +524,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                            WinUtils::CopyTextToClipboard(joined);
                        }};
             } else {
-                out = {L"Klasör Yolunu Kopyala", L"", L"\uE71B", false, false, false, true,
+                out = {Loc(L"Copy Folder Path", L"Klasör Yolunu Kopyala"), L"", L"\uE71B", false, false, false, true,
                        [effectiveDir]() { WinUtils::CopyTextToClipboard(effectiveDir); }};
             }
             applyOverrides(out);
@@ -444,11 +533,12 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         if (id == L"rename") {
             if (!singleSelection) return false;
             std::wstring target = selectedPaths[0];
-            out = {L"Yeniden Adlandır", L"F2", L"\uE8AC", false, false, false, true,
+            out = {Loc(L"Rename", L"Yeniden Adlandır"), L"F2", L"\uE8AC", false, false, false, true,
                    [target, onRefresh]() {
                        std::wstring newName;
                        std::wstring curName = WinUtils::GetFileName(target);
-                       if (DarkInputDialog::Show(nullptr, L"Yeniden Adlandır", L"Yeni ad:", curName, newName)) {
+                       if (DarkInputDialog::Show(nullptr, Loc(L"Rename", L"Yeniden Adlandır"),
+                                                 Loc(L"New name:", L"Yeni ad:"), curName, newName)) {
                            if (!newName.empty() && newName != curName) {
                                WinUtils::RenameFileOrFolder(target, newName);
                                if (onRefresh) onRefresh();
@@ -460,7 +550,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"delete") {
             if (!hasSelection) return false;
-            out = {L"Sil", L"Del", L"\uE74D", false, false, true, true,
+            out = {Loc(L"Delete", L"Sil"), L"Del", L"\uE74D", false, false, true, true,
                    [selectedPaths, onRefresh]() {
                        WinUtils::DeleteFiles(selectedPaths, false);
                        if (onRefresh) onRefresh();
@@ -469,7 +559,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             return true;
         }
         if (id == L"refresh") {
-            out = {L"Yenile", L"F5", L"\uE72C", false, false, false, true,
+            out = {Loc(L"Refresh", L"Yenile"), L"F5", L"\uE72C", false, false, false, true,
                    [effectiveDir, onRefresh]() {
                        SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW, effectiveDir.c_str(), nullptr);
                        if (onRefresh) onRefresh();
@@ -480,14 +570,15 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         if (id == L"properties") {
             if (!singleSelection) return false;
             std::wstring target = selectedPaths[0];
-            out = {L"Özellikler", L"Alt+Enter", L"\uE946", false, false, false, true,
+            out = {Loc(L"Properties", L"Özellikler"), L"Alt+Enter", L"\uE946", false, false, false, true,
                    [target]() { WinUtils::ShowFileProperties(target); }};
             applyOverrides(out);
             return true;
         }
         if (id == L"toggle_hidden") {
             bool hiddenVisible = WinUtils::IsShowHiddenFilesEnabled() || cfg.showHiddenFiles;
-            out = {hiddenVisible ? L"Gizli Dosyaları Gizle" : L"Gizli Dosyaları Göster",
+            out = {hiddenVisible ? Loc(L"Hide Hidden Files", L"Gizli Dosyaları Gizle")
+                                 : Loc(L"Show Hidden Files", L"Gizli Dosyaları Göster"),
                    L"", hiddenVisible ? L"\uED1A" : L"\uE890", false, false, false, true,
                    [hiddenVisible, onRefresh]() {
                        bool next = !hiddenVisible;
@@ -502,7 +593,8 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"toggle_extensions") {
             bool extVisible = WinUtils::IsShowFileExtensionsEnabled();
-            out = {extVisible ? L"Dosya Uzantılarını Gizle" : L"Dosya Uzantılarını Göster",
+            out = {extVisible ? Loc(L"Hide File Extensions", L"Dosya Uzantılarını Gizle")
+                              : Loc(L"Show File Extensions", L"Dosya Uzantılarını Göster"),
                    L"", L"\uE8A5", false, false, false, true,
                    [extVisible, onRefresh]() {
                        WinUtils::SetShowFileExtensions(!extVisible);
@@ -513,20 +605,21 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"toggle_desktop_icons") {
             bool deskIcons = WinUtils::IsDesktopIconsVisible();
-            out = {deskIcons ? L"Masaüstü Simgelerini Gizle" : L"Masaüstü Simgelerini Göster",
+            out = {deskIcons ? Loc(L"Hide Desktop Icons", L"Masaüstü Simgelerini Gizle")
+                             : Loc(L"Show Desktop Icons", L"Masaüstü Simgelerini Göster"),
                    L"", L"\uE7F4", false, false, false, true,
                    []() { WinUtils::ToggleDesktopIcons(); }};
             applyOverrides(out);
             return true;
         }
         if (id == L"restart_explorer") {
-            out = {L"Explorer'ı Yeniden Başlat", L"", L"\uE777", false, false, false, true,
+            out = {Loc(L"Restart Explorer", L"Explorer'ı Yeniden Başlat"), L"", L"\uE777", false, false, false, true,
                    []() { WinUtils::RestartExplorer(); }};
             applyOverrides(out);
             return true;
         }
         if (id == L"control_center") {
-            out = {L"Kontrol Merkezi", L"", L"\uE713", false, false, false, true,
+            out = {Loc(L"Control Center", L"Kontrol Merkezi"), L"", L"\uE713", false, false, false, true,
                    [onOpenControlCenter]() {
                        if (onOpenControlCenter) onOpenControlCenter();
                    }};
@@ -535,10 +628,16 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"native_menu") {
             if (!showNativeFallback) return false;
-            out = {L"Windows Menüsünü Göster", L"Shift+Sağ", L"\uE712", false, false, false, true,
+            out = {Loc(L"Show Windows Menu", L"Windows Menüsünü Göster"), Loc(L"Shift+Right", L"Shift+Sağ"), L"\uE712", false, false, false, true,
                    [screenPt]() {
                        HookManager::Instance().TriggerNativeRightClick(screenPt);
                    }};
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"customize") {
+            out = {Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                   []() { ControlCenter::Instance().ShowTab(ControlCenterTab::ContextMenu); }};
             applyOverrides(out);
             return true;
         }
@@ -546,12 +645,8 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
     };
 
     for (const auto& entry : ctxCfg.Entries()) {
-        if (!ContextMenuConfig::MatchesContext(entry, selectedPaths)) continue;
-
-        if (entry.kind == CtxItemKind::Separator) {
-            pushToTarget(entry.group, DarkMenuItem::Separator());
-            continue;
-        }
+        if (entry.kind == CtxItemKind::Separator) continue;
+        if (!ContextMenuConfig::MatchesContext(entry, selectedPaths, activeLocation, isShiftHeld)) continue;
 
         if (entry.kind == CtxItemKind::BuiltIn) {
             DarkMenuItem mi;
@@ -563,10 +658,18 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
 
         if (entry.kind == CtxItemKind::Custom) {
             DarkMenuItem mi;
-            mi.label = entry.label.empty() ? L"Özel Öğe" : entry.label;
+            mi.label = entry.label.empty() ? Loc(L"Custom Item", L"Özel Öğe") : entry.label;
             mi.iconGlyph = entry.iconGlyph.empty() ? L"\uE756" : entry.iconGlyph;
             mi.isAccent = entry.isAccent;
             mi.isDanger = entry.isDanger;
+            if (entry.hasCustomColor) {
+                mi.hasCustomColor = true;
+                mi.customColor = D2D1::ColorF(
+                    GetRValue(entry.customColor) / 255.0f,
+                    GetGValue(entry.customColor) / 255.0f,
+                    GetBValue(entry.customColor) / 255.0f,
+                    1.0f);
+            }
             mi.enabled = true;
             CtxMenuEntry entryCopy = entry;
             mi.action = [entryCopy, effectiveDir, selectedPaths]() {
@@ -575,6 +678,26 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             pushToTarget(entry.group, std::move(mi));
         }
     }
+
+    auto makeDivider = [&](const CtxGroupEntry* g) -> DarkMenuItem {
+        bool hasCustom = false;
+        uint32_t clrRef = 0;
+        if (g) {
+            clrRef = ctxCfg.ResolveGroupDividerColor(*g, hasCustom);
+        } else if (ctxCfg.HasDividerColor()) {
+            hasCustom = true;
+            clrRef = ctxCfg.DividerColor();
+        }
+        if (hasCustom) {
+            D2D1_COLOR_F c = D2D1::ColorF(
+                GetRValue(clrRef) / 255.0f,
+                GetGValue(clrRef) / 255.0f,
+                GetBValue(clrRef) / 255.0f,
+                1.0f);
+            return DarkMenuItem::SeparatorWithColor(c);
+        }
+        return DarkMenuItem::Separator();
+    };
 
     auto cleanSeparators = [](std::vector<DarkMenuItem>& list) {
         std::vector<DarkMenuItem> cleaned;
@@ -595,25 +718,40 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
     };
 
     std::vector<DarkMenuItem> items;
-    for (auto& slot : rootSlots) {
-        if (slot.isGroup) {
-            auto it = groupMap.find(slot.groupName);
-            if (it == groupMap.end()) continue;
-            cleanSeparators(it->second);
-            if (it->second.empty()) continue;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+        const auto& g = groups[gi];
+        auto& bucket = groupBuckets[gi];
+        if (!g.enabled || (g.location & activeLocation) == 0 || bucket.empty()) continue;
+
+        if (g.dividerBefore && !items.empty() && !items.back().isSeparator) {
+            items.push_back(makeDivider(&g));
+        }
+
+        if (g.isSubMenu) {
             DarkMenuItem grpItem;
-            grpItem.label = slot.groupName;
-            grpItem.iconGlyph = ctxCfg.GetGroupIcon(slot.groupName);
-            grpItem.subItems = std::move(it->second);
+            grpItem.label = g.name;
+            grpItem.iconGlyph = g.iconGlyph.empty() ? L"\uE8F1" : g.iconGlyph;
+            grpItem.subItems = std::move(bucket);
             items.push_back(std::move(grpItem));
         } else {
-            items.push_back(std::move(slot.item));
+            for (auto& mi : bucket) {
+                items.push_back(std::move(mi));
+            }
+        }
+    }
+
+    if (!ungroupedBucket.empty()) {
+        if (!items.empty() && !items.back().isSeparator) {
+            items.push_back(makeDivider(nullptr));
+        }
+        for (auto& mi : ungroupedBucket) {
+            items.push_back(std::move(mi));
         }
     }
 
     if (!extraTopItems.empty()) {
         if (!items.empty() && !items.back().isSeparator) {
-            items.push_back(DarkMenuItem::Separator());
+            items.push_back(makeDivider(nullptr));
         }
         for (auto& ex : extraTopItems) {
             items.push_back(std::move(ex));
@@ -640,21 +778,43 @@ void DarkContextMenu::Paint() {
 
         if (it.isSeparator) {
             float cy = (r.top + r.bottom) * 0.5f;
-            m_d2d.DrawLine(r.left + 8.0f, cy, r.right - 8.0f, cy, Theme::BorderSubtle, 1.0f);
+            D2D1_COLOR_F lineClr = it.hasCustomColor ? it.customColor : Theme::BorderSubtle;
+            m_d2d.DrawLine(r.left + 8.0f, cy, r.right - 8.0f, cy, lineClr, 1.0f);
             continue;
         }
 
         bool hovered = ((static_cast<int>(i) == m_hoverIndex) || (static_cast<int>(i) == m_openSubIndex)) && it.enabled;
         if (hovered) {
-            D2D1_COLOR_F hoverBg = it.isDanger ? Theme::DangerSoft : (it.isAccent ? Theme::AccentSoft : Theme::BgHover);
+            D2D1_COLOR_F hoverBg = Theme::BgHover;
+            if (it.hasCustomColor) {
+                hoverBg = D2D1::ColorF(it.customColor.r, it.customColor.g, it.customColor.b, 0.18f);
+            } else if (it.isDanger) {
+                hoverBg = Theme::DangerSoft;
+            } else if (it.isAccent) {
+                hoverBg = Theme::AccentSoft;
+            }
             m_d2d.FillRoundRect(r, 6.0f, hoverBg);
         }
 
         D2D1_COLOR_F fg = Theme::TextPrimary;
         D2D1_COLOR_F iconFg = Theme::TextSecondary;
-        if (!it.enabled) {
+        if (it.isToggle) {
+            if (!it.enabled) {
+                fg = Theme::TextMuted;
+                iconFg = Theme::TextMuted;
+            } else if (it.isChecked) {
+                fg = Theme::TextPrimary;
+                iconFg = Theme::Success;
+            } else {
+                fg = hovered ? Theme::TextSecondary : Theme::TextMuted;
+                iconFg = hovered ? Theme::TextSecondary : Theme::TextMuted;
+            }
+        } else if (!it.enabled) {
             fg = Theme::TextMuted;
             iconFg = Theme::TextMuted;
+        } else if (it.hasCustomColor) {
+            fg = it.customColor;
+            iconFg = it.customColor;
         } else if (it.isDanger) {
             fg = Theme::Danger;
             iconFg = Theme::Danger;
@@ -671,13 +831,49 @@ void DarkContextMenu::Paint() {
         }
 
         // Label
-        float rightEdge = it.HasSubMenu() ? (r.right - 26.0f) : (it.shortcut.empty() ? (r.right - 10.0f) : (r.right - 74.0f));
+        float rightEdge = it.isToggle
+            ? (r.right - 48.0f)
+            : (it.HasSubMenu() ? (r.right - 26.0f) : (it.shortcut.empty() ? (r.right - 10.0f) : (r.right - 74.0f)));
         D2D1_RECT_F lblR = D2D1::RectF(r.left + 34.0f, r.top, rightEdge, r.bottom);
         m_d2d.DrawTextStr(it.label, lblR, m_d2d.FontBody(), fg,
                           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Submenu chevron or shortcut hint
-        if (it.HasSubMenu()) {
+        // Toggle switch, submenu chevron, or shortcut hint
+        if (it.isToggle) {
+            const float togW = 30.0f;
+            const float togH = 16.0f;
+            const float togY = (r.top + r.bottom - togH) * 0.5f;
+            D2D1_RECT_F togR = D2D1::RectF(r.right - 10.0f - togW, togY, r.right - 10.0f, togY + togH);
+            const float radius = togH * 0.5f;
+
+            D2D1_COLOR_F trackColor;
+            D2D1_COLOR_F borderColor;
+            D2D1_COLOR_F knobColor;
+            if (it.isChecked) {
+                if (it.enabled) {
+                    trackColor = hovered ? D2D1::ColorF(0.110f, 0.800f, 0.573f, 1.0f) : Theme::Success;
+                    borderColor = trackColor;
+                    knobColor = D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f);
+                } else {
+                    trackColor = D2D1::ColorF(Theme::Success.r, Theme::Success.g, Theme::Success.b, 0.35f);
+                    borderColor = D2D1::ColorF(Theme::Success.r, Theme::Success.g, Theme::Success.b, 0.45f);
+                    knobColor = D2D1::ColorF(0.80f, 0.80f, 0.80f, 0.75f);
+                }
+            } else {
+                trackColor = hovered ? Theme::BgElevated : Theme::BgBase;
+                borderColor = hovered ? D2D1::ColorF(0.38f, 0.38f, 0.38f, 1.0f) : Theme::BorderHover;
+                knobColor = hovered ? Theme::TextSecondary : Theme::TextMuted;
+            }
+
+            m_d2d.FillRoundRect(togR, radius, trackColor);
+            m_d2d.StrokeRoundRect(togR, radius, borderColor, 1.0f);
+
+            const float pad = 3.0f;
+            const float knobR = (togH - pad * 2.0f) * 0.5f;
+            const float cx = it.isChecked ? (togR.right - pad - knobR) : (togR.left + pad + knobR);
+            const float cy = (togR.top + togR.bottom) * 0.5f;
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), knobR, knobR), m_d2d.Brush(knobColor));
+        } else if (it.HasSubMenu()) {
             D2D1_RECT_F chR = D2D1::RectF(r.right - 24.0f, r.top, r.right - 6.0f, r.bottom);
             m_d2d.DrawTextStr(L"\uE76C", chR, m_d2d.FontIcon(), it.enabled ? Theme::TextSecondary : Theme::TextMuted,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

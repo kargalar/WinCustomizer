@@ -1,5 +1,6 @@
 #include "modules/notification_manager.h"
 #include "core/config.h"
+#include "core/i18n.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -235,7 +236,9 @@ std::wstring TrimWhitespace(const std::wstring& s) {
 }
 
 std::wstring ToLower(std::wstring s) {
-    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    if (!s.empty()) {
+        CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
     return s;
 }
 
@@ -310,6 +313,21 @@ void NotificationManager::Initialize(HWND hostHwnd) {
 void NotificationManager::ApplyConfig() {
     const auto& cfg = AppConfig::Instance();
     if (cfg.notificationsEnabled) {
+        if (cfg.notificationsHideDefender) {
+            bool removed = false;
+            {
+                std::lock_guard<std::mutex> lk(m_mutex);
+                auto it = std::remove_if(m_history.begin(), m_history.end(),
+                                         [](const NotificationItem& n) {
+                                             return IsWindowsDefenderNotification(n.appId, n.appName, n.title);
+                                         });
+                if (it != m_history.end()) {
+                    m_history.erase(it, m_history.end());
+                    removed = true;
+                }
+            }
+            if (removed && m_onHistoryChanged) m_onHistoryChanged();
+        }
         StartWatcher();
         if (cfg.notificationsSuppressNative) {
             EnableNativeSuppression();
@@ -552,12 +570,16 @@ void NotificationManager::PollWpnDatabase(bool initialSeed) {
 
     std::vector<uint64_t> newlyAddedUids;
     int maxHistory = std::clamp(AppConfig::Instance().notificationsMaxHistory, 20, 300);
+    bool hideDefender = AppConfig::Instance().notificationsHideDefender;
 
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         for (auto& item : fetched) {
             if (m_seenWpnIds.count(item.wpnId)) continue;
             m_seenWpnIds.insert(item.wpnId);
+            if (hideDefender && IsWindowsDefenderNotification(item.appId, item.appName, item.title)) {
+                continue;
+            }
             item.uid = m_nextUid++;
             m_history.insert(m_history.begin(), std::move(item));
             if (!initialSeed) {
@@ -609,10 +631,14 @@ void NotificationManager::PushCustomNotification(const std::wstring& appName,
                                                  const std::wstring& appId) {
     if (!AppConfig::Instance().notificationsEnabled) return;
     if (title.empty() && body.empty()) return;
+    if (AppConfig::Instance().notificationsHideDefender &&
+        IsWindowsDefenderNotification(appId, appName, title)) {
+        return;
+    }
 
     NotificationItem item;
     item.appId = appId;
-    item.appName = appName.empty() ? L"Sistem" : appName;
+    item.appName = appName.empty() ? Loc(L"System", L"Sistem") : appName;
     item.title = title.empty() ? item.appName : title;
     item.body = body;
     GetSystemTimeAsFileTime(&item.arrivalTime);
@@ -790,6 +816,38 @@ std::wstring NotificationManager::FriendlyAppNameFromId(const std::wstring& appI
     if (s.empty()) return L"Windows";
     s[0] = static_cast<wchar_t>(towupper(s[0]));
     return s;
+}
+
+bool NotificationManager::IsWindowsDefenderNotification(const std::wstring& appId,
+                                                        const std::wstring& appName,
+                                                        const std::wstring& title) {
+    std::wstring lid = ToLower(appId);
+    if (!lid.empty()) {
+        if (lid.find(L"sechealthui") != std::wstring::npos ||
+            lid.find(L"securityhealth") != std::wstring::npos ||
+            lid.find(L"windows.defender") != std::wstring::npos ||
+            lid.find(L"microsoft.defender") != std::wstring::npos ||
+            lid.find(L"windowsdefender") != std::wstring::npos ||
+            lid.find(L"msascui") != std::wstring::npos ||
+            lid.find(L"msmpeng") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.securityandmaintenance") != std::wstring::npos) {
+            return true;
+        }
+    }
+
+    auto matchesName = [](const std::wstring& lowered) {
+        return lowered.find(L"windows defender") != std::wstring::npos ||
+               lowered.find(L"microsoft defender") != std::wstring::npos ||
+               lowered.find(L"windows security") != std::wstring::npos ||
+               lowered.find(L"windows güvenliği") != std::wstring::npos ||
+               lowered.find(L"windows güvenlik") != std::wstring::npos ||
+               lowered.find(L"sechealthui") != std::wstring::npos ||
+               lowered.find(L"securityhealth") != std::wstring::npos;
+    };
+
+    if (!appName.empty() && matchesName(ToLower(appName))) return true;
+    if (!title.empty() && matchesName(ToLower(title))) return true;
+    return false;
 }
 
 void NotificationManager::ParseToastXml(const std::wstring& xml,

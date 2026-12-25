@@ -29,7 +29,30 @@ void StartVolumeMonitor(HWND hostHwnd);
 void RebindVolumeMonitor();
 void StopVolumeMonitor();
 
+// Per-application Audio Sessions (Volume Mixer)
+struct AudioSessionInfo {
+    std::wstring id;       // Unique session instance identifier
+    std::wstring name;     // Friendly display name
+    std::wstring exePath;  // Full executable path (empty for system sounds)
+    DWORD pid = 0;
+    int volumePercent = 100;
+    bool muted = false;
+    bool isSystemSounds = false;
+};
+std::vector<AudioSessionInfo> GetAudioSessions();
+bool SetAudioSessionVolume(const std::wstring& sessionId, int percent);
+bool SetAudioSessionMute(const std::wstring& sessionId, bool muted);
+bool ToggleAudioSessionMute(const std::wstring& sessionId);
+
 // Monitor Brightness (Laptop LCD IOCTL + External DDC/CI Dxva2)
+struct MonitorBrightnessInfo {
+    std::wstring id;
+    std::wstring name;
+    int brightnessPercent = 75;
+    bool isInternalLcd = false;
+};
+std::vector<MonitorBrightnessInfo> GetMonitorBrightnessList();
+bool SetMonitorBrightnessPercent(const std::wstring& monitorId, int percent);
 int GetBrightnessPercent();
 bool SetBrightnessPercent(int percent);
 int AdjustBrightness(int deltaPercent);

@@ -8,6 +8,7 @@
 #include "ui/clipboard_history.h"
 #include "ui/input_dialog.h"
 #include "core/config.h"
+#include "core/context_menu_config.h"
 
 HookManager& HookManager::Instance() {
     static HookManager inst;
@@ -35,7 +36,7 @@ void HookManager::ApplyConfig() {
     TextCapture::Instance().ReloadShortcut();
     ClipboardHistory::Instance().ReloadShortcut();
 
-    bool needMouse = (cfg.contextMenuEnabled && (cfg.contextMenuDesktop || cfg.contextMenuExplorer)) ||
+    bool needMouse = (cfg.contextMenuEnabled && cfg.contextMenuDesktop) ||
                      (cfg.windowManagerEnabled && cfg.altSnapEnabled) ||
                      cfg.shortcutsEnabled ||
                      (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty()) ||
@@ -135,15 +136,19 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
             if (self.m_bypassNextRightClick) {
                 return CallNextHookEx(self.m_mouseHook, nCode, wParam, lParam);
             }
-            // Hold Shift + Right-Click to always get native Windows context menu
-            if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
+            bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+            // Ctrl+Shift+Right-Click always opens native Windows menu.
+            // Shift+Right-Click shows custom menu if Desktop has any +Shift items, else native Windows menu.
+            if (shiftDown && (ctrlDown || !ContextMenuConfig::Instance().HasDesktopShiftItems())) {
                 return CallNextHookEx(self.m_mouseHook, nCode, wParam, lParam);
             }
 
             const auto& cfg = AppConfig::Instance();
             if (cfg.contextMenuEnabled &&
-                ShellInspector::IsInterceptableTarget(info->pt, cfg.contextMenuDesktop, cfg.contextMenuExplorer)) {
+                ShellInspector::IsInterceptableTarget(info->pt, cfg.contextMenuDesktop, false)) {
                 self.m_swallowedRButtonDown = true;
+                self.m_swallowedRButtonShift = shiftDown;
                 return 1; // Swallow native right-button down
             }
         } else if (wParam == WM_RBUTTONUP) {
@@ -153,6 +158,8 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
             }
             if (self.m_swallowedRButtonDown) {
                 self.m_swallowedRButtonDown = false;
+                self.m_lastRightClickShift = self.m_swallowedRButtonShift;
+                self.m_swallowedRButtonShift = false;
                 if (self.m_msgHwnd) {
                     PostMessageW(self.m_msgHwnd, WM_APP_SHOW_CONTEXT_MENU,
                                  static_cast<WPARAM>(info->pt.x), static_cast<LPARAM>(info->pt.y));

@@ -1,10 +1,29 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
+#include "modules/shortcut_manager.h"
 #include <functional>
 #include <string>
 #include <utility>
 #include <vector>
 #include <windows.h>
+
+enum class ControlCenterTab : int {
+    Theme = 0,
+    Start,
+    WindowManager,
+    Explorer,
+    ContextMenu,
+    Taskbar,
+    Shortcuts,
+    Clipboard,
+    Ocr,
+    Locksmith,
+    Notifications,
+    MediaMonitor,
+    System,
+    Count
+};
 
 class ControlCenter {
 public:
@@ -17,7 +36,9 @@ public:
     void SetOnThemeChanged(std::function<void()> cb) { m_onThemeChanged = std::move(cb); }
 
     void Show();
+    void ShowTab(ControlCenterTab tab);
     void HideAndTrim();
+    void NavigateToConflict(const ShortcutConflict& conflict);
     bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
 
 private:
@@ -48,9 +69,13 @@ private:
     float m_contentHeight = 520.0f;
     float m_sidebarScrollY = 0.0f;
     float m_sidebarContentHeight = 520.0f;
+    ScrollUI::Controller m_scroll;
     int m_tbActionZone = 1; // 0=Left, 1=Right
     std::vector<std::wstring> m_trayGroupNamesCache;
     std::vector<std::pair<std::wstring, std::wstring>> m_trayAppKeysCache;
+    ShortcutConflict m_opConflictTarget{};
+    ShortcutConflict m_clipConflictTarget{};
+    ShortcutConflict m_ocrConflictTarget{};
 
     std::function<void()> m_onOpenExplorer;
     std::function<void()> m_onOpenStartMenu;

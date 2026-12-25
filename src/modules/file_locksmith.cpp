@@ -1,4 +1,5 @@
 #include "modules/file_locksmith.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include "ui/media_flyout.h"
@@ -121,7 +122,7 @@ void AddFinding(std::map<DWORD, LockingProcessInfo>& found, DWORD pid,
         } else if (!info.exePath.empty()) {
             info.name = WinUtils::GetFileName(info.exePath);
         } else {
-            info.name = L"İşlem #" + std::to_wstring(pid);
+            info.name = std::wstring(Loc(L"Process #", L"İşlem #")) + std::to_wstring(pid);
         }
         info.detail = detail;
         found.emplace(pid, std::move(info));
@@ -222,7 +223,7 @@ std::vector<LockingProcessInfo> FileLocksmith::ScanLockingProcesses(const std::v
                     if (RmGetList(session, &needed, &count, procs.data(), &reason) == ERROR_SUCCESS) {
                         for (UINT i = 0; i < count; ++i) {
                             std::wstring appName = procs[i].strAppName;
-                            AddFinding(found, procs[i].Process.dwProcessId, appName, L"", L"Dosya kilidi (Restart Manager)");
+                            AddFinding(found, procs[i].Process.dwProcessId, appName, L"", Loc(L"File lock (Restart Manager)", L"Dosya kilidi (Restart Manager)"));
                         }
                     }
                 }
@@ -245,7 +246,7 @@ std::vector<LockingProcessInfo> FileLocksmith::ScanLockingProcesses(const std::v
                     std::wstring exeNorm = NormalizeWinPath(exe);
                     for (const auto& nt : normTargets) {
                         if (PathMatchesTarget(exeNorm, nt.norm, nt.isDir)) {
-                            AddFinding(found, pe.th32ProcessID, pe.szExeFile, exe, L"Çalışan uygulama: " + WinUtils::GetFileName(exe));
+                            AddFinding(found, pe.th32ProcessID, pe.szExeFile, exe, std::wstring(Loc(L"Running app: ", L"Çalışan uygulama: ")) + WinUtils::GetFileName(exe));
                             break;
                         }
                     }
@@ -319,8 +320,8 @@ std::vector<LockingProcessInfo> FileLocksmith::ScanLockingProcesses(const std::v
                                         std::wstring disp = rawPath;
                                         if (disp.rfind(L"\\\\?\\", 0) == 0) disp = disp.substr(4);
                                         std::wstring detail = (normPath == nt.norm && nt.isDir)
-                                                                  ? L"Klasör açık (aktif dizin / handle)"
-                                                                  : (L"Açık: " + WinUtils::GetFileName(disp));
+                                                                  ? std::wstring(Loc(L"Folder open (active directory / handle)", L"Klasör açık (aktif dizin / handle)"))
+                                                                  : (std::wstring(Loc(L"Open: ", L"Açık: ")) + WinUtils::GetFileName(disp));
                                         AddFinding(found, pid, L"", L"", detail);
                                         matched = true;
                                         break;
@@ -367,7 +368,7 @@ void FileLocksmith::EnsureWindow() {
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int w = 640, h = 480;
     m_hwnd = CreateWindowExW(
-        0, L"WinCustomizer_FileLocksmith", L"Dosya Kilit Bulucu (File Locksmith)",
+        0, L"WinCustomizer_FileLocksmith", Loc(L"File Locksmith", L"Dosya Kilit Bulucu (File Locksmith)"),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
         (sw - w) / 2, (sh - h) / 2, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -412,8 +413,8 @@ void FileLocksmith::StartAsyncScan() {
 bool FileLocksmith::TerminateProcessByPid(DWORD pid, const std::wstring& name) {
     HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
     if (!hProc) {
-        MediaFlyout::Instance().ShowToast(L"Kapatılamadı (Yetki Gerekli)",
-                                          name + L" yönetici yetkisiyle çalışıyor olabilir.", L"\uE7BA");
+        MediaFlyout::Instance().ShowToast(Loc(L"Could Not Close (Admin Required)", L"Kapatılamadı (Yetki Gerekli)"),
+                                          name + Loc(L" may be running with administrator privileges.", L" yönetici yetkisiyle çalışıyor olabilir."), L"\uE7BA");
         return false;
     }
     BOOL ok = TerminateProcess(hProc, 1);
@@ -422,9 +423,9 @@ bool FileLocksmith::TerminateProcessByPid(DWORD pid, const std::wstring& name) {
     }
     CloseHandle(hProc);
     if (ok) {
-        MediaFlyout::Instance().ShowToast(L"Program Kapatıldı", name + L" sonlandırıldı.", L"\uE73E");
+        MediaFlyout::Instance().ShowToast(Loc(L"Program Closed", L"Program Kapatıldı"), name + Loc(L" was terminated.", L" sonlandırıldı."), L"\uE73E");
     } else {
-        MediaFlyout::Instance().ShowToast(L"Kapatılamadı", name + L" sonlandırılamadı.", L"\uE7BA");
+        MediaFlyout::Instance().ShowToast(Loc(L"Could Not Close", L"Kapatılamadı"), name + Loc(L" could not be terminated.", L" sonlandırılamadı."), L"\uE7BA");
     }
     return ok != FALSE;
 }
@@ -483,26 +484,26 @@ void FileLocksmith::Paint() {
     };
 
     // Header
-    m_d2d.DrawTextStr(L"Dosya Kilit Bulucu", D2D1::RectF(pad, y, sz.width - 240.0f, y + 26.0f),
+    m_d2d.DrawTextStr(Loc(L"File Locksmith", L"Dosya Kilit Bulucu"), D2D1::RectF(pad, y, sz.width - 240.0f, y + 26.0f),
                       m_d2d.FontTitle(), Theme::TextPrimary);
 
     std::wstring targetLabel = m_targetPaths.empty()
                                    ? L""
                                    : (m_targetPaths.size() == 1 ? m_targetPaths[0]
-                                                                : (m_targetPaths[0] + L" (+" + std::to_wstring(m_targetPaths.size() - 1) + L" öğe)"));
+                                                                : (m_targetPaths[0] + L" (+" + std::to_wstring(m_targetPaths.size() - 1) + Loc(L" items)", L" öğe)")));
     m_d2d.DrawTextStr(targetLabel, D2D1::RectF(pad, y + 28.0f, sz.width - 240.0f, y + 48.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
 
     D2D1_RECT_F rescanBtn = D2D1::RectF(sz.width - pad - 114.0f, y + 8.0f, sz.width - pad, y + 38.0f);
     bool rescanHov = addZone(1, 0, rescanBtn);
-    m_d2d.DrawButton(rescanBtn, L"↻ Yeniden Tara", false, rescanHov, m_scanning);
+    m_d2d.DrawButton(rescanBtn, Loc(L"↻ Rescan", L"↻ Yeniden Tara"), false, rescanHov, m_scanning);
 
     if (!m_scanning && !m_results.empty()) {
         D2D1_RECT_F killAllBtn = D2D1::RectF(rescanBtn.left - 118.0f, y + 8.0f, rescanBtn.left - 8.0f, y + 38.0f);
         bool kaHov = addZone(2, 0, killAllBtn);
         m_d2d.FillRoundRect(killAllBtn, 7.0f, kaHov ? Theme::Danger : Theme::DangerSoft);
         m_d2d.StrokeRoundRect(killAllBtn, 7.0f, Theme::Danger, 1.0f);
-        m_d2d.DrawTextStr(L"Tümünü Kapat", killAllBtn, m_d2d.FontSmall(),
+        m_d2d.DrawTextStr(Loc(L"Close All", L"Tümünü Kapat"), killAllBtn, m_d2d.FontSmall(),
                           kaHov ? Theme::TextPrimary : Theme::Danger, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
@@ -512,13 +513,13 @@ void FileLocksmith::Paint() {
     std::wstring statusTxt;
     D2D1_COLOR_F statusCol = Theme::TextSecondary;
     if (m_scanning) {
-        statusTxt = L"Açık dosya ve klasör tutamaçları taranıyor...";
+        statusTxt = Loc(L"Scanning open file and folder handles...", L"Açık dosya ve klasör tutamaçları taranıyor...");
         statusCol = Theme::AccentHover;
     } else if (m_results.empty()) {
-        statusTxt = L"✓ Bu dosya/klasörü kilitleyen açık program bulunamadı.";
+        statusTxt = Loc(L"✓ No open programs locking this file/folder were found.", L"✓ Bu dosya/klasörü kilitleyen açık program bulunamadı.");
         statusCol = Theme::Success;
     } else {
-        statusTxt = std::to_wstring(m_results.size()) + L" program bu dosya/klasörü kullanıyor:";
+        statusTxt = std::to_wstring(m_results.size()) + Loc(L" program(s) using this file/folder:", L" program bu dosya/klasörü kullanıyor:");
         statusCol = Theme::Warning;
     }
     m_d2d.DrawTextStr(statusTxt, D2D1::RectF(pad, y, pad + w, y + 22.0f), m_d2d.FontBody(), statusCol);
@@ -537,10 +538,11 @@ void FileLocksmith::Paint() {
 
     rt->PushAxisAlignedClip(m_listRect, D2D1_ANTIALIAS_MODE_ALIASED);
     if (m_scanning) {
-        m_d2d.DrawTextStr(L"Taranıyor, lütfen bekleyin...", m_listRect, m_d2d.FontBody(), Theme::TextMuted,
+        m_d2d.DrawTextStr(Loc(L"Scanning, please wait...", L"Taranıyor, lütfen bekleyin..."), m_listRect, m_d2d.FontBody(), Theme::TextMuted,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else if (m_results.empty()) {
-        m_d2d.DrawTextStr(L"Hiçbir kilitli işlem tespit edilmedi.\nDosya veya klasörü güvenle silebilir / taşıyabilirsiniz.",
+        m_d2d.DrawTextStr(Loc(L"No locking processes were detected.\nYou can safely delete or move the file or folder.",
+                              L"Hiçbir kilitli işlem tespit edilmedi.\nDosya veya klasörü güvenle silebilir / taşıyabilirsiniz."),
                           m_listRect, m_d2d.FontSmall(), Theme::TextMuted,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
@@ -572,7 +574,7 @@ void FileLocksmith::Paint() {
             bool kHov = addZone(10, i, killBtn);
             m_d2d.FillRoundRect(killBtn, 7.0f, kHov ? Theme::Danger : Theme::DangerSoft);
             m_d2d.StrokeRoundRect(killBtn, 7.0f, Theme::Danger, 1.0f);
-            m_d2d.DrawTextStr(L"Kapat", killBtn, m_d2d.FontSmall(),
+            m_d2d.DrawTextStr(Loc(L"Close", L"Kapat"), killBtn, m_d2d.FontSmall(),
                               kHov ? Theme::TextPrimary : Theme::Danger, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 

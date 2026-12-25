@@ -14,6 +14,7 @@ add_executable(WinCustomizer WIN32
     src/core/system_media.cpp
     src/core/win_utils.cpp
     src/core/d2d_renderer.cpp
+    src/core/ui_tooltip.cpp
     src/hooks/shell_inspector.cpp
     src/hooks/hook_manager.cpp
     src/modules/window_manager.cpp
@@ -26,12 +27,14 @@ add_executable(WinCustomizer WIN32
     src/ui/file_dialog.cpp
     src/ui/folder_icon_picker.cpp
     src/ui/context_menu.cpp
+    src/ui/color_picker_popup.cpp
     src/ui/context_menu_editor.cpp
     src/ui/file_explorer.cpp
     src/ui/start_menu.cpp
     src/ui/clipboard_history.cpp
     src/ui/zone_overlay.cpp
     src/ui/media_flyout.cpp
+    src/ui/volume_mixer.cpp
     src/ui/notification_toast.cpp
     src/ui/notification_center.cpp
     src/ui/monitor_preset_editor.cpp
@@ -40,6 +43,10 @@ add_executable(WinCustomizer WIN32
     src/ui/control_center.cpp
     src/ui/tray_icon.cpp
     resources/app.rc
+)
+
+set_source_files_properties(resources/app.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico"
 )
 
 target_include_directories(WinCustomizer PRIVATE

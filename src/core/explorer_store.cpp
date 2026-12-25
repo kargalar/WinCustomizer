@@ -1,5 +1,6 @@
 #include "core/explorer_store.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include <algorithm>
@@ -28,6 +29,55 @@ std::wstring HashSectionName(const std::wstring& normalizedPath) {
     wchar_t buf[32];
     swprintf_s(buf, L"F_%016llX", static_cast<unsigned long long>(h));
     return buf;
+}
+
+// Win32 WritePrivateProfileStringW defaults to ANSI when a file is created without a
+// UTF-16 LE BOM, which turns emojis and non-ACP glyphs into '?'. Ensure the file is
+// UTF-16 LE with BOM (converting an existing ANSI file in place if needed).
+void EnsureUtf16LeIni(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    std::string raw;
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart >= 2) {
+            BYTE bom[2] = {};
+            DWORD read = 0;
+            if (ReadFile(h, bom, 2, &read, nullptr) && read == 2 && bom[0] == 0xFF && bom[1] == 0xFE) {
+                CloseHandle(h);
+                return;
+            }
+            SetFilePointer(h, 0, nullptr, FILE_BEGIN);
+            raw.resize(static_cast<size_t>(sz.QuadPart));
+            ReadFile(h, raw.data(), static_cast<DWORD>(raw.size()), &read, nullptr);
+            raw.resize(read);
+        }
+        CloseHandle(h);
+    }
+
+    // Flush Win32 INI cache before rewriting the file encoding
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
+
+    std::wstring wide;
+    if (!raw.empty()) {
+        int needed = MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+        if (needed > 0) {
+            wide.resize(static_cast<size_t>(needed));
+            MultiByteToWideChar(CP_ACP, 0, raw.data(), static_cast<int>(raw.size()), wide.data(), needed);
+        }
+    }
+
+    HANDLE out = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+                             nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out != INVALID_HANDLE_VALUE) {
+        const WORD bom = 0xFEFF;
+        DWORD written = 0;
+        WriteFile(out, &bom, sizeof(bom), &written, nullptr);
+        if (!wide.empty()) {
+            WriteFile(out, wide.data(), static_cast<DWORD>(wide.size() * sizeof(wchar_t)), &written, nullptr);
+        }
+        CloseHandle(out);
+    }
 }
 
 } // namespace
@@ -94,11 +144,11 @@ std::vector<QuickAccessItem> LoadQuickAccess() {
             std::wstring p = WinUtils::GetKnownFolder(id);
             if (!p.empty()) items.push_back({label, p, icon});
         };
-        addDefault(L"Masaüstü",     FOLDERID_Desktop,   L"\uE8FC");
-        addDefault(L"İndirilenler", FOLDERID_Downloads, L"\uE896");
-        addDefault(L"Belgeler",     FOLDERID_Documents, L"\uE8A5");
-        addDefault(L"Resimler",     FOLDERID_Pictures,  L"\uEB9F");
-        addDefault(L"Kullanıcı",    FOLDERID_Profile,   L"\uE77B");
+        addDefault(Loc(L"Desktop", L"Masaüstü"),       FOLDERID_Desktop,   L"\uE8FC");
+        addDefault(Loc(L"Downloads", L"İndirilenler"), FOLDERID_Downloads, L"\uE896");
+        addDefault(Loc(L"Documents", L"Belgeler"),     FOLDERID_Documents, L"\uE8A5");
+        addDefault(Loc(L"Pictures", L"Resimler"),      FOLDERID_Pictures,  L"\uEB9F");
+        addDefault(Loc(L"User", L"Kullanıcı"),         FOLDERID_Profile,   L"\uE77B");
         SaveQuickAccess(items);
         return items;
     }
@@ -118,6 +168,7 @@ std::vector<QuickAccessItem> LoadQuickAccess() {
 
 void SaveQuickAccess(const std::vector<QuickAccessItem>& items) {
     std::wstring ini = AppConfig::GetConfigDir() + L"\\quick_access.ini";
+    EnsureUtf16LeIni(ini);
     WritePrivateProfileStringW(L"QuickAccess", L"Count", std::to_wstring(items.size()).c_str(), ini.c_str());
     for (size_t i = 0; i < items.size(); ++i) {
         std::wstring sec = L"Item" + std::to_wstring(i);
@@ -167,6 +218,7 @@ void SetFolderIcon(const std::wstring& folderPath, const std::wstring& glyph, CO
 void SetFolderIconStyle(const std::wstring& folderPath, FolderIconKind kind,
                         const std::wstring& glyph, const std::wstring& iconPath, COLORREF rgb) {
     std::wstring ini = AppConfig::GetConfigDir() + L"\\folder_icons.ini";
+    EnsureUtf16LeIni(ini);
     std::wstring sec = HashSectionName(NormalizePathKey(folderPath));
     WritePrivateProfileStringW(sec.c_str(), L"Custom", L"1", ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"Kind", std::to_wstring(static_cast<int>(kind)).c_str(), ini.c_str());

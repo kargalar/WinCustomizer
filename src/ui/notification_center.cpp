@@ -1,6 +1,10 @@
 #include "ui/notification_center.h"
+#include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 
 #include <algorithm>
 #include <windowsx.h>
@@ -59,7 +63,7 @@ void NotificationCenter::EnsureWindow() {
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kCenterClassName,
-        L"Bildirim Merkezi",
+        Loc(L"Notification Center", L"Bildirim Merkezi"),
         WS_POPUP,
         0, 0, kPanelWidthDip, kPanelHeightDip,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -100,6 +104,8 @@ void NotificationCenter::Show() {
 
 void NotificationCenter::Hide() {
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
+        UiTooltip::Instance().Hide(m_hwnd);
+        m_scroll.StopAutoScroll(m_hwnd);
         ShowWindow(m_hwnd, SW_HIDE);
     }
 }
@@ -116,7 +122,10 @@ void NotificationCenter::Refresh() {
 }
 
 void NotificationCenter::RefreshTheme() {
-    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (m_hwnd) {
+        SetWindowTextW(m_hwnd, Loc(L"Notification Center", L"Bildirim Merkezi"));
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void NotificationCenter::Shutdown() {
@@ -149,7 +158,7 @@ void NotificationCenter::Paint() {
         m_d2d.DrawTextStr(dnd ? L"\uE7ED" : L"\uEA8F", m_dndBtn, m_d2d.FontIcon(), Theme::AccentText,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        std::wstring title = L"Bildirim Merkezi";
+        std::wstring title = Loc(L"Notification Center", L"Bildirim Merkezi");
         if (!m_items.empty()) {
             title += L" (" + std::to_wstring(m_items.size()) + L")";
         }
@@ -178,12 +187,13 @@ void NotificationCenter::Paint() {
     if (m_items.empty()) {
         m_contentHeight = 0.0f;
         m_scrollY = 0.0f;
+        m_scroll.ClearPane(0);
         float cy = bodyTop + viewH * 0.42f;
         m_d2d.DrawTextStr(L"\uEA8F", D2D1::RectF(0.0f, cy - 36.0f, sz.width, cy + 4.0f),
                           m_d2d.FontIconLarge(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Henüz bildirim yok", D2D1::RectF(20.0f, cy + 12.0f, sz.width - 20.0f, cy + 36.0f),
+        m_d2d.DrawTextStr(Loc(L"No notifications yet", L"Henüz bildirim yok"), D2D1::RectF(20.0f, cy + 12.0f, sz.width - 20.0f, cy + 36.0f),
                           m_d2d.FontHeading(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Gelen Windows bildirimleri burada toplanır",
+        m_d2d.DrawTextStr(Loc(L"Incoming Windows notifications appear here", L"Gelen Windows bildirimleri burada toplanır"),
                           D2D1::RectF(20.0f, cy + 38.0f, sz.width - 20.0f, cy + 60.0f),
                           m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
@@ -246,22 +256,22 @@ void NotificationCenter::Paint() {
         float maxScroll = std::max(0.0f, m_contentHeight - viewH);
         m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
 
-        // Scrollbar thumb
-        if (m_contentHeight > viewH) {
-            float thumbH = std::max(28.0f, viewH * (viewH / m_contentHeight));
-            float thumbY = bodyTop + (maxScroll > 0.0f ? (m_scrollY / maxScroll) * (viewH - thumbH) : 0.0f);
-            m_d2d.FillRoundRect(D2D1::RectF(sz.width - 5.0f, thumbY, sz.width - 2.0f, thumbY + thumbH),
-                                1.5f, Theme::TextMuted);
-        }
+        // Interactive scrollbar thumb
+        ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+            sz.width - 1.0f, bodyTop, bodyBottom, m_contentHeight, m_scrollY, 28.0f, 13.0f, 2.5f, 4.5f);
+        m_scroll.SetPane(0, sb);
+        m_scroll.DrawPane(m_d2d, 0);
     }
 
     rt->PopAxisAlignedClip();
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     // FOOTER
     {
         m_d2d.DrawLine(0.0f, bodyBottom, sz.width, bodyBottom, Theme::BorderSubtle, 1.0f);
         bool dnd = NotificationManager::Instance().IsDoNotDisturb();
-        std::wstring status = dnd ? L"Rahatsız Etme açık • Win+N" : L"Win+N ile aç/kapat";
+        std::wstring status = dnd ? Loc(L"Do Not Disturb on • Win+N", L"Rahatsız Etme açık • Win+N")
+                                  : Loc(L"Press Win+N to toggle", L"Win+N ile aç/kapat");
         m_d2d.DrawTextStr(status, D2D1::RectF(14.0f, bodyBottom, sz.width - 14.0f, sz.height),
                           m_d2d.FontSmall(), dnd ? Theme::Warning : Theme::TextMuted);
     }
@@ -321,11 +331,29 @@ LRESULT CALLBACK NotificationCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
-            self.Hide();
+            if (!self.m_scroll.StopAutoScroll(hwnd)) self.Hide();
             return 0;
         }
         break;
+    case WM_TIMER:
+        if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self.m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                self.m_scrollY = std::clamp(self.m_scrollY + dy, 0.0f, self.m_scroll.panes[0].maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && self.m_scroll.HandleSetCursor()) return TRUE;
+        break;
+    case WM_CAPTURECHANGED:
+        self.m_scroll.OnCaptureChanged(hwnd);
+        return 0;
     case WM_MOUSEWHEEL: {
+        UiTooltip::Instance().Hide(hwnd);
+        self.m_scroll.StopAutoScroll(hwnd);
         short delta = GET_WHEEL_DELTA_WPARAM(wParam);
         self.m_scrollY -= static_cast<float>(delta) * 0.45f;
         RECT rc{};
@@ -337,6 +365,34 @@ LRESULT CALLBACK NotificationCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
+        float scale = GetDpiScale(hwnd);
+        float x = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        float y = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        self.m_scroll.OnLButtonDown(hwnd, x, y, [&self](int, float newScroll) {
+            self.m_scrollY = newScroll;
+        });
+        return 0;
+    }
+    case WM_MBUTTONDOWN: {
+        float scale = GetDpiScale(hwnd);
+        float x = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+        float y = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        float bodyBottom = (rc.bottom / scale) - kFooterH;
+        if (self.m_scroll.autoScrollActive || (y >= kHeaderH && y <= bodyBottom)) {
+            self.m_scroll.StartAutoScroll(hwnd, 0, x, y);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (self.m_scroll.OnMButtonUp(hwnd)) return 0;
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (self.m_scroll.StopAutoScroll(hwnd)) return 0;
+        return 0;
     case WM_MOUSEMOVE: {
         float scale = GetDpiScale(hwnd);
         float x = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
@@ -346,18 +402,26 @@ LRESULT CALLBACK NotificationCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
             TrackMouseEvent(&tme);
             self.m_trackingMouse = true;
         }
+        bool sbHoverChanged = false;
+        if (self.m_scroll.OnMouseMove(hwnd, x, y, [&self](int, float newScroll) {
+                self.m_scrollY = newScroll;
+            }, sbHoverChanged)) {
+            return 0;
+        }
         int newIdx = -1;
         bool newClose = false;
-        for (size_t i = 0; i < self.m_hits.size(); ++i) {
-            if (PtIn(self.m_hits[i].cardRect, x, y)) {
-                newIdx = static_cast<int>(i);
-                newClose = PtIn(self.m_hits[i].closeRect, x, y);
-                break;
+        if (!self.m_scroll.HitAnyScrollbar(x, y, 1)) {
+            for (size_t i = 0; i < self.m_hits.size(); ++i) {
+                if (PtIn(self.m_hits[i].cardRect, x, y)) {
+                    newIdx = static_cast<int>(i);
+                    newClose = PtIn(self.m_hits[i].closeRect, x, y);
+                    break;
+                }
             }
         }
         bool hd = PtIn(self.m_dndBtn, x, y);
         bool hc = PtIn(self.m_clearBtn, x, y);
-        if (newIdx != self.m_hoverItemIdx || newClose != self.m_hoverItemClose ||
+        if (sbHoverChanged || newIdx != self.m_hoverItemIdx || newClose != self.m_hoverItemClose ||
             hd != self.m_hoverDnd || hc != self.m_hoverClear) {
             self.m_hoverItemIdx = newIdx;
             self.m_hoverItemClose = newClose;
@@ -365,10 +429,23 @@ LRESULT CALLBACK NotificationCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
             self.m_hoverClear = hc;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (hd) {
+            bool dnd = NotificationManager::Instance().IsDoNotDisturb();
+            UiTooltip::Instance().Update(hwnd, dnd ? Loc(L"Turn Off Do Not Disturb", L"Rahatsız Etme Modunu Kapat")
+                                                   : Loc(L"Turn On Do Not Disturb", L"Rahatsız Etme Modunu Aç"), self.m_dndBtn);
+        } else if (hc) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Clear All Notifications", L"Tüm Bildirimleri Temizle"), self.m_clearBtn);
+        } else if (newClose && newIdx >= 0 && newIdx < static_cast<int>(self.m_hits.size())) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Dismiss Notification", L"Bildirimi Kapat"), self.m_hits[newIdx].closeRect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
         self.m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self.m_scroll.OnMouseLeave();
         self.m_hoverItemIdx = -1;
         self.m_hoverItemClose = false;
         self.m_hoverDnd = false;
@@ -376,10 +453,31 @@ LRESULT CALLBACK NotificationCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
+        if (self.m_scroll.OnLButtonUp(hwnd)) return 0;
         float scale = GetDpiScale(hwnd);
         float x = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
         float y = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
         self.HandleClick(x, y);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT sp{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        ClientToScreen(hwnd, &sp);
+        std::vector<DarkMenuItem> items;
+        if (!self.m_items.empty()) {
+            items.push_back({Loc(L"Clear All Notifications", L"Tüm Bildirimleri Temizle"), L"", L"\uEA99", false, false, false, true,
+                             [&self]() {
+                                 NotificationManager::Instance().ClearAll();
+                                 self.Refresh();
+                             }});
+            items.push_back(DarkMenuItem::Separator());
+        }
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         [&self]() {
+                             self.Hide();
+                             ControlCenter::Instance().ShowTab(ControlCenterTab::Notifications);
+                         }});
+        DarkContextMenu::Instance().Show(sp, std::move(items));
         return 0;
     }
     }

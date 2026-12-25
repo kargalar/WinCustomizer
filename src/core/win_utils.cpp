@@ -1,5 +1,9 @@
 #include "core/win_utils.h"
+#include "core/config.h"
+#include "core/i18n.h"
+#include "modules/file_locksmith.h"
 #include "ui/file_dialog.h"
+#include "ui/input_dialog.h"
 #include "core/theme.h"
 #include <algorithm>
 #include <commdlg.h>
@@ -255,14 +259,34 @@ bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner) {
     op.wFunc = isCut ? FO_MOVE : FO_COPY;
     op.pFrom = fromBuf.c_str();
     op.pTo = toBuf.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION;
+    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOERRORUI;
     int res = SHFileOperationW(&op);
+    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
+        ShowFileErrorDialog(owner,
+                            isCut ? Loc(L"Move Error", L"Taşıma Hatası") : Loc(L"Paste Error", L"Yapıştırma Hatası"),
+                            isCut ? Loc(L"Could not move the selected items.", L"Seçili öğeler taşınamadı.") : Loc(L"Could not paste the selected items.", L"Seçili öğeler yapıştırılamadı."),
+                            static_cast<DWORD>(res), files, true);
+    }
     return res == 0 && !op.fAnyOperationsAborted;
 }
 
-bool OpenWithDefaultApp(const std::wstring& path) {
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32;
+bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog, HWND owner) {
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.hwnd = owner;
+    sei.lpVerb = L"open";
+    sei.lpFile = path.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    sei.fMask = showErrorDialog ? SEE_MASK_FLAG_NO_UI : 0;
+    if (ShellExecuteExW(&sei)) return true;
+
+    DWORD err = GetLastError();
+    if (showErrorDialog && err != ERROR_CANCELLED) {
+        ShowFileErrorDialog(owner, Loc(L"Could Not Open File", L"Dosya Açılamadı"),
+                            Loc(L"This file could not be opened with the default application.", L"Bu dosya varsayılan uygulama ile açılamadı."),
+                            err, {path});
+    }
+    return false;
 }
 
 bool ShowFileProperties(const std::wstring& path, HWND owner) {
@@ -277,12 +301,74 @@ bool ShowFileProperties(const std::wstring& path, HWND owner) {
 }
 
 bool OpenTerminalAt(const std::wstring& dirPath) {
-    // Try Windows Terminal first, fallback to PowerShell
-    std::wstring args = L"-d \"" + dirPath + L"\"";
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", L"wt.exe", args.c_str(), dirPath.c_str(), SW_SHOWNORMAL);
-    if (reinterpret_cast<INT_PTR>(res) > 32) return true;
-    res = ShellExecuteW(nullptr, L"open", L"powershell.exe", L"-NoExit", dirPath.c_str(), SW_SHOWNORMAL);
-    return reinterpret_cast<INT_PTR>(res) > 32;
+    std::wstring dir = dirPath;
+    while (!dir.empty() && (dir.front() == L' ' || dir.front() == L'"')) dir.erase(dir.begin());
+    while (!dir.empty() && (dir.back() == L' ' || dir.back() == L'"')) dir.pop_back();
+
+    if (!dir.empty() && !IsDirectory(dir)) {
+        std::wstring parent = GetParentDir(dir);
+        if (!parent.empty() && IsDirectory(parent)) dir = parent;
+        else dir.clear();
+    }
+    if (dir.empty()) {
+        dir = GetUserProfilePath();
+    }
+    while (dir.size() > 3 && (dir.back() == L'\\' || dir.back() == L'/')) {
+        dir.pop_back();
+    }
+    if (dir.size() == 2 && dir[1] == L':') {
+        dir += L'\\';
+    }
+
+    // Build CommandLineToArgvW-safe quoted directory (trailing '\' must be doubled before '"')
+    std::wstring wtDir = dir;
+    if (!wtDir.empty() && wtDir.back() == L'\\') {
+        wtDir.push_back(L'\\');
+    }
+    std::wstring wtArgs = L"-d \"" + wtDir + L"\"";
+
+    // Prefer full App Execution Alias path for Windows Terminal if present
+    std::wstring wtExe = L"wt.exe";
+    std::wstring localAppData = GetKnownFolder(FOLDERID_LocalAppData);
+    if (!localAppData.empty()) {
+        std::wstring candidate = localAppData + L"\\Microsoft\\WindowsApps\\wt.exe";
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            wtExe = candidate;
+        }
+    }
+
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"open";
+    sei.lpFile = wtExe.c_str();
+    sei.lpParameters = wtArgs.c_str();
+    sei.lpDirectory = dir.empty() ? nullptr : dir.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei)) return true;
+
+    // Fallback 1: wt.exe from PATH
+    if (wtExe != L"wt.exe") {
+        sei.lpFile = L"wt.exe";
+        if (ShellExecuteExW(&sei)) return true;
+    }
+
+    // Fallback 2: PowerShell
+    std::wstring psDir;
+    psDir.reserve(dir.size());
+    for (wchar_t c : dir) {
+        if (c == L'\'') psDir += L"''";
+        else psDir.push_back(c);
+    }
+    std::wstring psArgs = L"-NoExit -Command \"Set-Location -LiteralPath '" + psDir + L"'\"";
+    sei.lpFile = L"powershell.exe";
+    sei.lpParameters = psArgs.c_str();
+    if (ShellExecuteExW(&sei)) return true;
+
+    // Fallback 3: cmd.exe
+    sei.lpFile = L"cmd.exe";
+    sei.lpParameters = L"/K";
+    return ShellExecuteExW(&sei) != FALSE;
 }
 
 bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner) {
@@ -298,8 +384,14 @@ bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND ow
     op.hwnd = owner;
     op.wFunc = FO_DELETE;
     op.pFrom = fromBuf.c_str();
-    op.fFlags = permanent ? FOF_NOCONFIRMATION : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION);
+    op.fFlags = (permanent ? FOF_NOCONFIRMATION : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION)) | FOF_NOERRORUI;
     int res = SHFileOperationW(&op);
+    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
+        std::wstring summary = (paths.size() == 1)
+                                   ? Loc(L"Could not delete the selected item.", L"Seçili öğe silinemedi.")
+                                   : Loc(L"Some or all of the selected items could not be deleted.", L"Seçili öğelerin bazıları veya tamamı silinemedi.");
+        ShowFileErrorDialog(owner, Loc(L"Delete Error", L"Silme Hatası"), summary, static_cast<DWORD>(res), paths, true);
+    }
     return res == 0 && !op.fAnyOperationsAborted;
 }
 
@@ -346,8 +438,14 @@ bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstrin
     op.wFunc = isCopy ? FO_COPY : FO_MOVE;
     op.pFrom = fromBuf.c_str();
     op.pTo = toBuf.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION;
+    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOERRORUI;
     int res = SHFileOperationW(&op);
+    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
+        ShowFileErrorDialog(owner,
+                            isCopy ? Loc(L"Copy Error", L"Kopyalama Hatası") : Loc(L"Move Error", L"Taşıma Hatası"),
+                            isCopy ? Loc(L"Could not copy the item.", L"Öğe kopyalanamadı.") : Loc(L"Could not move the item.", L"Öğe taşınamadı."),
+                            static_cast<DWORD>(res), sources, true);
+    }
     return res == 0 && !op.fAnyOperationsAborted;
 }
 
@@ -424,7 +522,7 @@ bool StartShellDragDrop(const std::vector<std::wstring>& paths) {
     return dropped;
 }
 
-bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName, std::wstring* outNewPath) {
+bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName, std::wstring* outNewPath, HWND owner) {
     if (oldPath.empty() || newName.empty()) return false;
     std::wstring parent = GetParentDir(oldPath);
     std::wstring newPath = parent;
@@ -435,10 +533,14 @@ bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName
         SHChangeNotify(SHCNE_RENAMEITEM, SHCNF_PATHW, oldPath.c_str(), newPath.c_str());
         return true;
     }
+    DWORD err = GetLastError();
+    ShowFileErrorDialog(owner, Loc(L"Rename Error", L"Yeniden Adlandırma Hatası"),
+                        Loc(L"Could not rename the item.", L"Öğe yeniden adlandırılamadı."),
+                        err, {oldPath});
     return false;
 }
 
-bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath) {
+bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath, HWND owner) {
     std::wstring base = parentDir;
     if (!base.empty() && base.back() != L'\\') base += L'\\';
     std::wstring candidate = base + name;
@@ -451,10 +553,14 @@ bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, st
         SHChangeNotify(SHCNE_MKDIR, SHCNF_PATHW, candidate.c_str(), nullptr);
         return true;
     }
+    DWORD err = GetLastError();
+    ShowFileErrorDialog(owner, Loc(L"Create Folder Error", L"Klasör Oluşturma Hatası"),
+                        Loc(L"Could not create the new folder.", L"Yeni klasör oluşturulamadı."),
+                        err, {parentDir});
     return false;
 }
 
-bool CreateNewTextFile(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath) {
+bool CreateNewTextFile(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath, HWND owner) {
     std::wstring base = parentDir;
     if (!base.empty() && base.back() != L'\\') base += L'\\';
     std::wstring stem = name;
@@ -476,7 +582,117 @@ bool CreateNewTextFile(const std::wstring& parentDir, const std::wstring& name, 
         SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, candidate.c_str(), nullptr);
         return true;
     }
+    DWORD err = GetLastError();
+    ShowFileErrorDialog(owner, Loc(L"Create File Error", L"Dosya Oluşturma Hatası"),
+                        Loc(L"Could not create the new file.", L"Yeni dosya oluşturulamadı."),
+                        err, {parentDir});
     return false;
+}
+
+std::wstring FormatWin32Error(DWORD errCode) {
+    switch (errCode) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return Loc(L"The specified file or folder was not found.", L"Belirtilen dosya veya klasör bulunamadı.");
+    case ERROR_ACCESS_DENIED:
+        return Loc(L"Access denied. You do not have permission or the item is protected by the system.", L"Erişim engellendi. Bu işlem için yetkiniz yok veya öğe sistem tarafından korunuyor.");
+    case ERROR_WRITE_PROTECT:
+        return Loc(L"The disk is write-protected.", L"Disk yazmaya karşı korumalı.");
+    case ERROR_NOT_READY:
+        return Loc(L"The drive or device is not ready.", L"Sürücü veya aygıt hazır değil.");
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        return Loc(L"The file or folder is currently in use by another program.", L"Dosya veya klasör şu anda başka bir program tarafından kullanılıyor.");
+    case ERROR_HANDLE_DISK_FULL:
+    case ERROR_DISK_FULL:
+        return Loc(L"There is not enough free space on the disk.", L"Diskte yeterli boş alan yok.");
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return Loc(L"A file or folder with the same name already exists.", L"Aynı adda bir dosya veya klasör zaten mevcut.");
+    case ERROR_INVALID_NAME:
+        return Loc(L"The file or folder name contains invalid characters.", L"Dosya veya klasör adı geçersiz karakterler içeriyor.");
+    case ERROR_DIR_NOT_EMPTY:
+        return Loc(L"The operation could not be completed because the folder is not empty.", L"Klasör boş olmadığı için işlem tamamlanamadı.");
+    case ERROR_FILENAME_EXCED_RANGE:
+        return Loc(L"The file or folder path exceeds the maximum allowed length.", L"Dosya veya klasör yolu izin verilen maksimum uzunluğu aşıyor.");
+    case ERROR_NO_ASSOCIATION:
+        return Loc(L"No application is associated to open this file type.", L"Bu dosya türünü açmak için ilişkilendirilmiş bir uygulama bulunamadı.");
+    default:
+        break;
+    }
+
+    LPWSTR buf = nullptr;
+    DWORD len = FormatMessageW(
+        FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr, errCode, 0, reinterpret_cast<LPWSTR>(&buf), 0, nullptr);
+    std::wstring msg;
+    if (len > 0 && buf) {
+        msg.assign(buf, len);
+        LocalFree(buf);
+        while (!msg.empty() && (msg.back() == L'\r' || msg.back() == L'\n' || msg.back() == L' ')) {
+            msg.pop_back();
+        }
+    }
+    if (msg.empty()) {
+        msg = Loc(L"An unexpected system error occurred.", L"Beklenmeyen bir sistem hatası oluştu.");
+    }
+    return msg;
+}
+
+std::wstring FormatShellFileOpError(int opCode) {
+    switch (opCode) {
+    case 0x71: return Loc(L"The source and destination files are the same.", L"Kaynak ve hedef dosya aynı.");
+    case 0x73: return Loc(L"Could not complete the rename operation.", L"Yeniden adlandırma işlemi tamamlanamadı.");
+    case 0x74: return Loc(L"The source is a root directory and cannot be moved or renamed.", L"Kaynak bir kök dizin olduğu için taşınamadı veya yeniden adlandırılamadı.");
+    case 0x75: return Loc(L"The operation was canceled by the user.", L"İşlem kullanıcı tarafından iptal edildi.");
+    case 0x76: return Loc(L"The destination cannot be a subfolder of the source folder.", L"Hedef, kaynak klasörün bir alt klasörü olamaz.");
+    case 0x78: return Loc(L"Access denied. The item is in use by another program or you lack permission.", L"Erişim engellendi. Öğe başka bir program tarafından kullanılıyor veya yetkiniz yok.");
+    case 0x79: return Loc(L"The file path exceeds the maximum allowed length.", L"Dosya yolu izin verilen maksimum uzunluğu aşıyor.");
+    case 0x7C: return Loc(L"The source or destination path is invalid.", L"Kaynak veya hedef yol geçersiz.");
+    case 0x7E: return Loc(L"The source file or folder was not found.", L"Kaynak dosya veya klasör bulunamadı.");
+    case 0x80: return Loc(L"The destination already exists or cannot be accessed.", L"Hedef zaten mevcut veya erişilemiyor.");
+    case 0x82: return Loc(L"Could not create the destination folder.", L"Hedef klasör oluşturulamadı.");
+    case 0x83: return Loc(L"An access error occurred while moving or copying.", L"Taşıma veya kopyalama sırasında erişim hatası oluştu.");
+    case 0x85: return Loc(L"The source or destination file exceeds the disk size.", L"Kaynak veya hedef dosya disk boyutunu aşıyor.");
+    case 0x10000: return Loc(L"An unexpected error occurred on the destination.", L"Hedef üzerinde beklenmeyen bir hata oluştu.");
+    default:
+        return FormatWin32Error(static_cast<DWORD>(opCode));
+    }
+}
+
+void ShowFileErrorDialog(HWND owner, const std::wstring& title, const std::wstring& summary,
+                         DWORD errCode, const std::vector<std::wstring>& relatedPaths,
+                         bool isShellOpCode) {
+    std::wstring reason = isShellOpCode ? FormatShellFileOpError(static_cast<int>(errCode))
+                                        : FormatWin32Error(errCode);
+
+    std::wstring detail = reason;
+    if (errCode != 0) {
+        detail += std::wstring(Loc(L"\n(Error code: ", L"\n(Hata kodu: ")) + std::to_wstring(errCode) + L")";
+    }
+    if (!relatedPaths.empty()) {
+        detail += std::wstring(Loc(L"\n\nLocation: ", L"\n\nKonum: ")) + relatedPaths[0];
+        if (relatedPaths.size() > 1) {
+            detail += L" (+" + std::to_wstring(relatedPaths.size() - 1) + Loc(L" more items)", L" öğe daha)");
+        }
+    }
+
+    bool mightBeLocked = (errCode == ERROR_SHARING_VIOLATION ||
+                          errCode == ERROR_LOCK_VIOLATION ||
+                          errCode == ERROR_ACCESS_DENIED ||
+                          (isShellOpCode && errCode == 0x78));
+
+    std::wstring actionLabel;
+    std::function<void()> onAction;
+    if (mightBeLocked && !relatedPaths.empty() && AppConfig::Instance().fileLocksmithEnabled) {
+        actionLabel = Loc(L"Who's Using It?", L"Kim Kullanıyor?");
+        onAction = [paths = relatedPaths]() {
+            FileLocksmith::Instance().InspectPaths(paths);
+        };
+    }
+
+    DarkMessageDialog::Show(owner, title, summary, detail,
+                            DialogSeverity::Error, actionLabel, std::move(onAction));
 }
 
 bool IsDirectory(const std::wstring& path) {
@@ -629,7 +845,7 @@ std::wstring GetCurrentUserName() {
     wchar_t buf[256] = {};
     DWORD len = 256;
     if (GetUserNameW(buf, &len) && buf[0]) return buf;
-    return L"Kullanıcı";
+    return Loc(L"User", L"Kullanıcı");
 }
 
 bool LockPC() {
@@ -842,18 +1058,18 @@ bool PickCustomColor(HWND owner, COLORREF current, COLORREF& outColor) {
 
 bool BrowseForAppFile(HWND owner, std::wstring& outPath) {
     std::vector<FileDialogFilter> filters = {
-        {L"Uygulamalar (.exe, .lnk)", {L".exe", L".lnk"}},
-        {L"Tüm Dosyalar (*.*)", {}}
+        {Loc(L"Applications (.exe, .lnk)", L"Uygulamalar (.exe, .lnk)"), {L".exe", L".lnk"}},
+        {Loc(L"All Files (*.*)", L"Tüm Dosyalar (*.*)"), {}}
     };
-    return CustomFileDialog::OpenFile(owner, L"Uygulama Seç — WinCustomizer", filters, outPath);
+    return CustomFileDialog::OpenFile(owner, Loc(L"Select Application — WinCustomizer", L"Uygulama Seç — WinCustomizer"), filters, outPath);
 }
 
 bool BrowseForIconFile(HWND owner, std::wstring& outPath) {
     std::vector<FileDialogFilter> filters = {
-        {L"İkon & Görseller", {L".exe", L".lnk", L".ico", L".png", L".jpg", L".jpeg", L".bmp", L".webp"}},
-        {L"Tüm Dosyalar (*.*)", {}}
+        {Loc(L"Icons & Images", L"İkon & Görseller"), {L".exe", L".lnk", L".ico", L".png", L".jpg", L".jpeg", L".bmp", L".webp"}},
+        {Loc(L"All Files (*.*)", L"Tüm Dosyalar (*.*)"), {}}
     };
-    return CustomFileDialog::OpenFile(owner, L"İkon veya Görsel Seç — WinCustomizer", filters, outPath);
+    return CustomFileDialog::OpenFile(owner, Loc(L"Select Icon or Image — WinCustomizer", L"İkon veya Görsel Seç — WinCustomizer"), filters, outPath);
 }
 
 bool BrowseForFolder(HWND owner, std::wstring& outPath, const std::wstring& title) {

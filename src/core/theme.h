@@ -19,13 +19,13 @@ inline constexpr D2D1_COLOR_F BgInputFocus = {0.063f, 0.063f, 0.063f, 1.0f}; // 
 inline constexpr D2D1_COLOR_F BorderSubtle = {0.157f, 0.157f, 0.157f, 1.0f}; // #282828
 inline constexpr D2D1_COLOR_F BorderHover  = {0.267f, 0.267f, 0.267f, 1.0f}; // #444444
 
-// Dynamic Accent Color (Default: Crisp Pure White on Neutral Black/Gray)
-inline D2D1_COLOR_F Accent       = {0.961f, 0.961f, 0.961f, 1.0f}; // #F5F5F5
-inline D2D1_COLOR_F AccentHover  = {1.000f, 1.000f, 1.000f, 1.0f}; // #FFFFFF
-inline D2D1_COLOR_F AccentSoft   = {1.000f, 1.000f, 1.000f, 0.11f};
-inline D2D1_COLOR_F BorderAccent = {0.850f, 0.850f, 0.850f, 0.55f};
-inline D2D1_COLOR_F AccentText   = {0.035f, 0.035f, 0.035f, 1.0f}; // #090909 on white buttons
-inline COLORREF AccentColorRef   = RGB(245, 245, 245);
+// Dynamic Accent Color (Default: Vivid Blue #3B82F6)
+inline D2D1_COLOR_F Accent       = {0.231f, 0.510f, 0.965f, 1.0f}; // #3B82F6
+inline D2D1_COLOR_F AccentHover  = {0.385f, 0.608f, 0.972f, 1.0f};
+inline D2D1_COLOR_F AccentSoft   = {0.231f, 0.510f, 0.965f, 0.18f};
+inline D2D1_COLOR_F BorderAccent = {0.231f, 0.510f, 0.965f, 0.65f};
+inline D2D1_COLOR_F AccentText   = {0.960f, 0.960f, 0.960f, 1.0f};
+inline COLORREF AccentColorRef   = RGB(59, 130, 246);
 
 inline void SetAccentColor(COLORREF rgb) {
     AccentColorRef = rgb;

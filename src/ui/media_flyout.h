@@ -3,6 +3,7 @@
 #include "core/system_media.h"
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <windows.h>
 
 enum class FlyoutMode { Volume, Brightness, Media, Toast };
@@ -25,6 +26,9 @@ private:
     void PresentOsd(FlyoutMode mode);
     void ResetOsdAutoHideTimer();
     void PaintOsd();
+    void UpdateVolumeFromX(float x);
+    void UpdateMonitorBrightnessFromX(int index, float x);
+    void HandleOsdMouseDown(float x, float y);
     void HandleOsdClick(float x, float y);
     static LRESULT CALLBACK OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -46,7 +50,9 @@ private:
 
     int m_volume = 50;
     bool m_muted = false;
-    int m_brightness = 75;
+    std::vector<SystemMedia::MonitorBrightnessInfo> m_monitors;
+    std::vector<D2D1_RECT_F> m_monSliderTracks;
+    std::vector<D2D1_RECT_F> m_monSliderHits;
     std::wstring m_toastTitle;
     std::wstring m_toastSub;
     std::wstring m_toastIcon;
@@ -54,7 +60,10 @@ private:
     bool m_osdHovered = false;
     bool m_osdTrackingMouse = false;
     bool m_muteHovered = false;
-    D2D1_RECT_F m_sliderRect{};
+    int m_dragMode = 0;        // 0=none, 1=volume, 2=monitor brightness
+    int m_dragMonitorIdx = -1;
+    D2D1_RECT_F m_sliderTrack{};
+    D2D1_RECT_F m_sliderHit{};
     D2D1_RECT_F m_muteBtn{};
 
     // Media window state

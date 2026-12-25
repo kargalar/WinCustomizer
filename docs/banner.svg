@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09090B"/>
+      <stop offset="100%" stop-color="#111116"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="0%" r="75%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#60A5FA"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="360" rx="18" fill="url(#bg)"/>
+  <rect width="1200" height="360" rx="18" fill="url(#glow)"/>
+  <rect x="1" y="1" width="1198" height="358" rx="17" fill="none" stroke="#27272A" stroke-width="1.5"/>
+
+  <!-- Left brand block -->
+  <g transform="translate(64, 66)">
+    <rect x="0" y="0" width="52" height="52" rx="14" fill="url(#accent)"/>
+    <g fill="none" stroke="#FFFFFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" transform="translate(13, 13)">
+      <rect x="0" y="0" width="11" height="11" rx="2.5"/>
+      <rect x="15" y="0" width="11" height="11" rx="2.5"/>
+      <rect x="0" y="15" width="11" height="11" rx="2.5"/>
+      <rect x="15" y="15" width="11" height="11" rx="2.5"/>
+    </g>
+
+    <text x="68" y="37" fill="#FAFAFA" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.5">WinCustomizer</text>
+    <text x="2" y="84" fill="#A1A1AA" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="18">Ultra-lightweight modular dark customization suite for Windows.</text>
+    <text x="2" y="110" fill="#71717A" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="15">Pure C++20 • Native Win32 &amp; Direct2D • Single Portable Binary • EN / TR</text>
+
+    <!-- Feature pills -->
+    <g transform="translate(0, 144)" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">
+      <rect x="0" y="0" width="122" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="61" y="21" text-anchor="middle" fill="#E4E4E7">Start Menu</text>
+
+      <rect x="132" y="0" width="142" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="203" y="21" text-anchor="middle" fill="#E4E4E7">File Explorer</text>
+
+      <rect x="284" y="0" width="124" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="346" y="21" text-anchor="middle" fill="#E4E4E7">Dark Taskbar</text>
+
+      <rect x="418" y="0" width="146" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="491" y="21" text-anchor="middle" fill="#E4E4E7">Window Zones</text>
+
+      <rect x="0" y="42" width="140" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="70" y="63" text-anchor="middle" fill="#E4E4E7">Context Menu</text>
+
+      <rect x="150" y="42" width="126" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="213" y="63" text-anchor="middle" fill="#E4E4E7">Clipboard</text>
+
+      <rect x="286" y="42" width="126" height="32" rx="8" fill="#18181B" stroke="#27272A"/>
+      <text x="349" y="63" text-anchor="middle" fill="#E4E4E7">Screen OCR</text>
+
+      <rect x="422" y="42" width="142" height="32" rx="8" fill="#18181B" stroke="#3B82F6" stroke-opacity="0.6"/>
+      <text x="493" y="63" text-anchor="middle" fill="#60A5FA">+ 5 More Modules</text>
+    </g>
+  </g>
+
+  <!-- Right stylized Control Center preview card -->
+  <g transform="translate(700, 44)">
+    <rect x="0" y="0" width="444" height="272" rx="14" fill="#121216" stroke="#27272A" stroke-width="1.5"/>
+    <!-- Top bar -->
+    <rect x="0" y="0" width="444" height="38" rx="14" fill="#16161B"/>
+    <rect x="0" y="24" width="444" height="14" fill="#16161B"/>
+    <line x1="0" y1="38" x2="444" y2="38" stroke="#27272A" stroke-width="1"/>
+    <circle cx="20" cy="19" r="5" fill="#3B82F6"/>
+    <text x="34" y="23" fill="#E4E4E7" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600">WinCustomizer — Control Center</text>
+    <rect x="352" y="10" width="76" height="18" rx="9" fill="#052E16" stroke="#22C55E" stroke-opacity="0.6"/>
+    <text x="390" y="22.5" text-anchor="middle" fill="#4ADE80" font-family="Consolas, monospace" font-size="10">1.8 MB</text>
+
+    <!-- Sidebar -->
+    <rect x="1" y="39" width="118" height="232" fill="#101014"/>
+    <line x1="119" y1="39" x2="119" y2="271" stroke="#27272A" stroke-width="1"/>
+    <g font-family="Segoe UI, sans-serif" font-size="11">
+      <rect x="10" y="52" width="98" height="24" rx="6" fill="#1E3A8A" fill-opacity="0.45"/>
+      <rect x="10" y="56" width="3" height="16" rx="1.5" fill="#3B82F6"/>
+      <text x="22" y="68" fill="#FAFAFA" font-weight="600">Start Menu</text>
+      <circle cx="98" cy="64" r="3" fill="#22C55E"/>
+
+      <text x="22" y="96" fill="#A1A1AA">Window Mgr</text>
+      <circle cx="98" cy="92" r="3" fill="#22C55E"/>
+
+      <text x="22" y="122" fill="#A1A1AA">File Explorer</text>
+      <circle cx="98" cy="118" r="3" fill="#22C55E"/>
+
+      <text x="22" y="148" fill="#A1A1AA">Context Menu</text>
+      <circle cx="98" cy="144" r="3" fill="#22C55E"/>
+
+      <text x="22" y="174" fill="#A1A1AA">Taskbar</text>
+      <circle cx="98" cy="170" r="3" fill="#22C55E"/>
+
+      <text x="22" y="200" fill="#A1A1AA">Shortcuts</text>
+      <circle cx="98" cy="196" r="3" fill="#22C55E"/>
+
+      <text x="22" y="226" fill="#A1A1AA">Clipboard</text>
+      <circle cx="98" cy="222" r="3" fill="#22C55E"/>
+
+      <text x="22" y="252" fill="#A1A1AA">Screen OCR</text>
+      <circle cx="98" cy="248" r="3" fill="#22C55E"/>
+    </g>
+
+    <!-- Content card -->
+    <rect x="134" y="52" width="294" height="96" rx="10" fill="#18181D" stroke="#3B82F6" stroke-opacity="0.4"/>
+    <text x="148" y="74" fill="#FAFAFA" font-family="Segoe UI, sans-serif" font-size="13" font-weight="600">Theme &amp; Accent</text>
+    <text x="148" y="92" fill="#71717A" font-family="Segoe UI, sans-serif" font-size="11">Live accent color across all modules</text>
+    <!-- Swatches -->
+    <g transform="translate(148, 108)">
+      <circle cx="10" cy="10" r="10" fill="#3B82F6" stroke="#FAFAFA" stroke-width="2"/>
+      <circle cx="38" cy="10" r="10" fill="#6366F1"/>
+      <circle cx="66" cy="10" r="10" fill="#06B6D4"/>
+      <circle cx="94" cy="10" r="10" fill="#10B981"/>
+      <circle cx="122" cy="10" r="10" fill="#8B5CF6"/>
+      <circle cx="150" cy="10" r="10" fill="#F43F5E"/>
+      <circle cx="178" cy="10" r="10" fill="#F59E0B"/>
+      <circle cx="206" cy="10" r="10" fill="#EC4899"/>
+    </g>
+
+    <!-- Bottom mini cards -->
+    <rect x="134" y="162" width="141" height="94" rx="10" fill="#18181D" stroke="#27272A"/>
+    <text x="148" y="184" fill="#FAFAFA" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600">Window Zones</text>
+    <rect x="148" y="196" width="34" height="46" rx="4" fill="#036172" fill-opacity="0.45" stroke="#0493AC"/>
+    <rect x="186" y="196" width="38" height="46" rx="4" fill="#0493AC" fill-opacity="0.7" stroke="#38BDF8"/>
+    <rect x="228" y="196" width="34" height="46" rx="4" fill="#036172" fill-opacity="0.45" stroke="#0493AC"/>
+
+    <rect x="287" y="162" width="141" height="94" rx="10" fill="#18181D" stroke="#27272A"/>
+    <text x="301" y="184" fill="#FAFAFA" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600">Language</text>
+    <rect x="301" y="200" width="54" height="24" rx="6" fill="#3B82F6"/>
+    <text x="328" y="216" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="11" font-weight="600">English</text>
+    <rect x="361" y="200" width="54" height="24" rx="6" fill="#27272A"/>
+    <text x="388" y="216" text-anchor="middle" fill="#A1A1AA" font-family="Segoe UI, sans-serif" font-size="11">Türkçe</text>
+    <text x="301" y="244" fill="#71717A" font-family="Segoe UI, sans-serif" font-size="10">Instant switch</text>
+  </g>
+</svg>

@@ -1,8 +1,10 @@
 #include "modules/window_manager.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "ui/media_flyout.h"
 #include "ui/zone_overlay.h"
 #include <algorithm>
@@ -74,12 +76,12 @@ WindowManager& WindowManager::Instance() {
 
 const wchar_t* WindowManager::LayoutName(int layoutIdx) {
     switch (layoutIdx) {
-    case 0: return L"2 Sütun (50 / 50)";
-    case 1: return L"3 Sütun (33 / 33 / 33)";
-    case 2: return L"4 Bölge (2×2 Izgara)";
-    case 3: return L"Öncelikli Grid (25 / 50 / 25)";
-    case 4: return L"Özel Izgara";
-    default: return L"2 Sütun (50 / 50)";
+    case 0: return Loc(L"2 Columns (50 / 50)", L"2 Sütun (50 / 50)");
+    case 1: return Loc(L"3 Columns (33 / 33 / 33)", L"3 Sütun (33 / 33 / 33)");
+    case 2: return Loc(L"4 Zones (2×2 Grid)", L"4 Bölge (2×2 Izgara)");
+    case 3: return Loc(L"Priority Grid (25 / 50 / 25)", L"Öncelikli Grid (25 / 50 / 25)");
+    case 4: return Loc(L"Custom Grid", L"Özel Izgara");
+    default: return Loc(L"2 Columns (50 / 50)", L"2 Sütun (50 / 50)");
     }
 }
 
@@ -1225,10 +1227,12 @@ void WindowManager::ToggleTopmost(HWND hwnd) {
     SetWindowPos(hwnd, isTop ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (!isTop) {
         AttachTopmostBorder(hwnd);
-        MediaFlyout::Instance().ShowToast(L"Her Zaman Üstte", L"Pencere en üstte sabitlendi (Alt+F)", L"\uE718");
+        MediaFlyout::Instance().ShowToast(Loc(L"Always on Top", L"Her Zaman Üstte"),
+                                          Loc(L"Window pinned on top (Alt+F)", L"Pencere en üstte sabitlendi (Alt+F)"), L"\uE718");
     } else {
         DetachTopmostBorder(hwnd);
-        MediaFlyout::Instance().ShowToast(L"Sabitleme Kaldırıldı", L"Pencere normal katmana döndü", L"\uE77A");
+        MediaFlyout::Instance().ShowToast(Loc(L"Unpinned", L"Sabitleme Kaldırıldı"),
+                                          Loc(L"Window returned to normal layer", L"Pencere normal katmana döndü"), L"\uE77A");
     }
 }
 
@@ -1370,9 +1374,12 @@ void WindowManager::ShowZonePickerMenu(HWND hwnd, POINT screenPt) {
     std::vector<DarkMenuItem> items;
     for (int i = 0; i < static_cast<int>(zones.size()); ++i) {
         RECT zr = zones[i];
-        items.push_back({L"Bölge " + std::to_wstring(i + 1), L"", L"\uF0E2", false, i == 0, false, true,
+        items.push_back({std::wstring(Loc(L"Zone ", L"Bölge ")) + std::to_wstring(i + 1), L"", L"\uF0E2", false, i == 0, false, true,
                          [this, hwnd, zr]() { SetVisualBounds(hwnd, zr, true); }});
     }
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::WindowManager); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
@@ -1383,33 +1390,36 @@ void WindowManager::ShowWindowActionMenu(HWND hwnd, POINT screenPt) {
 
     std::vector<DarkMenuItem> items;
     if (AppConfig::Instance().zonesEnabled) {
-        items.push_back({L"Bölgeye Yerleştir...", L"", L"\uF0E2", false, true, false, true,
+        items.push_back({Loc(L"Place in Zone...", L"Bölgeye Yerleştir..."), L"", L"\uF0E2", false, true, false, true,
                          [this, hwnd, screenPt]() { ShowZonePickerMenu(hwnd, screenPt); }});
         items.push_back(DarkMenuItem::Separator());
     }
 
-    items.push_back({IsZoomed(hwnd) ? L"Geri Yükle" : L"Büyüt", L"Alt+2×Sol", L"\uE922", false, false, false, true,
+    items.push_back({IsZoomed(hwnd) ? Loc(L"Restore", L"Geri Yükle") : Loc(L"Maximize", L"Büyüt"), Loc(L"Alt+2×LMB", L"Alt+2×Sol"), L"\uE922", false, false, false, true,
                      [this, hwnd]() { ToggleMaximize(hwnd); }});
-    items.push_back({L"Küçült", L"", L"\uE921", false, false, false, true,
+    items.push_back({Loc(L"Minimize", L"Küçült"), L"", L"\uE921", false, false, false, true,
                      [hwnd]() { ShowWindowAsync(hwnd, SW_MINIMIZE); }});
-    items.push_back({L"Ortala", L"Alt+2×Sağ", L"\uE7EE", false, false, false, true,
+    items.push_back({Loc(L"Center", L"Ortala"), Loc(L"Alt+2×RMB", L"Alt+2×Sağ"), L"\uE7EE", false, false, false, true,
                      [this, hwnd]() { CenterWindow(hwnd); }});
     items.push_back(DarkMenuItem::Separator());
 
-    items.push_back({isTop ? L"✓ Her Zaman Üstte" : L"Her Zaman Üstte", L"Alt+F", L"\uE718", false, isTop, false, true,
+    items.push_back({isTop ? Loc(L"✓ Always on Top", L"✓ Her Zaman Üstte") : Loc(L"Always on Top", L"Her Zaman Üstte"), L"Alt+F", L"\uE718", false, isTop, false, true,
                      [this, hwnd]() { ToggleTopmost(hwnd); }});
-    items.push_back({bk.borderless ? L"✓ Çerçevesiz Mod" : L"Çerçevesiz Mod", L"", L"\uE740", false, false, false, true,
+    items.push_back({bk.borderless ? Loc(L"✓ Borderless Mode", L"✓ Çerçevesiz Mod") : Loc(L"Borderless Mode", L"Çerçevesiz Mod"), L"", L"\uE740", false, false, false, true,
                      [this, hwnd]() { ToggleBorderless(hwnd); }});
-    items.push_back({bk.rolled ? L"✓ Başlık Çubuğundan Aç" : L"Başlık Çubuğuna Sar", L"Alt+Shift+Teker", L"\uE70E", false, false, false, true,
+    items.push_back({bk.rolled ? Loc(L"✓ Unroll from Title Bar", L"✓ Başlık Çubuğundan Aç") : Loc(L"Roll to Title Bar", L"Başlık Çubuğuna Sar"), Loc(L"Alt+Shift+Wheel", L"Alt+Shift+Teker"), L"\uE70E", false, false, false, true,
                      [this, hwnd]() { ToggleRoll(hwnd, 0); }});
-    items.push_back({L"Saydamlık: %80 / %100", AppConfig::Instance().wmOpacityShortcut, L"\uE793", false, false, false, true,
+    items.push_back({Loc(L"Opacity: 80% / 100%", L"Saydamlık: %80 / %100"), AppConfig::Instance().wmOpacityShortcut, L"\uE793", false, false, false, true,
                      [this, hwnd]() { SetOpacity(hwnd, m_backups[hwnd].opacity < 240 ? 255 : 204); }});
-    items.push_back({L"Diğer Pencereleri Küçült", L"", L"\uE8A7", false, false, false, true,
+    items.push_back({Loc(L"Minimize Other Windows", L"Diğer Pencereleri Küçült"), L"", L"\uE8A7", false, false, false, true,
                      [this, hwnd]() { MinimizeOthers(hwnd); }});
 
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Pencereyi Kapat", L"", L"\uE8BB", false, false, true, true,
+    items.push_back({Loc(L"Close Window", L"Pencereyi Kapat"), L"", L"\uE8BB", false, false, true, true,
                      [hwnd]() { PostMessageW(hwnd, WM_CLOSE, 0, 0); }});
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::WindowManager); }});
 
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }

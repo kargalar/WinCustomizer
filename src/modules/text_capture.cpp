@@ -1,5 +1,6 @@
 #include "modules/text_capture.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include "ui/media_flyout.h"
@@ -331,7 +332,7 @@ const std::vector<OcrLanguageInfo>& TextCapture::GetAvailableLanguages() {
 std::wstring TextCapture::GetCurrentLanguageDisplayName() {
     const auto& cfg = AppConfig::Instance();
     if (cfg.textCaptureLanguage.empty()) {
-        return L"Otomatik (Sistem)";
+        return Loc(L"Auto (System)", L"Otomatik (Sistem)");
     }
     const auto& langs = GetAvailableLanguages();
     for (const auto& l : langs) {
@@ -509,7 +510,8 @@ void TextCapture::StartCapture() {
     if (m_active) return;
 
     if (!CaptureVirtualScreen()) {
-        MediaFlyout::Instance().ShowToast(L"Ekran Yakalanamadı", L"Görüntü alınırken bir hata oluştu.", L"\uE7BA");
+        MediaFlyout::Instance().ShowToast(Loc(L"Screen Capture Failed", L"Ekran Yakalanamadı"),
+                                          Loc(L"An error occurred while capturing the screen.", L"Görüntü alınırken bir hata oluştu."), L"\uE7BA");
         return;
     }
 
@@ -604,7 +606,8 @@ void TextCapture::PaintOverlay(HDC hdc) {
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(mon, &mi);
 
-        std::wstring hint = L"Metin yakalamak için alan seçin  •  ESC veya Sağ Tık: İptal";
+        std::wstring hint = Loc(L"Select an area to capture text  •  ESC or Right-Click: Cancel",
+                                L"Metin yakalamak için alan seçin  •  ESC veya Sağ Tık: İptal");
         HGDIOBJ oldFont = SelectObject(m_backDc, m_hintFont);
         SIZE ts{};
         GetTextExtentPoint32W(m_backDc, hint.c_str(), static_cast<int>(hint.size()), &ts);
@@ -719,7 +722,7 @@ void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int he
 
             if (!engine) {
                 payload->success = false;
-                payload->errorMsg = L"Windows OCR dil paketi bulunamadı.";
+                payload->errorMsg = Loc(L"Windows OCR language pack not found.", L"Windows OCR dil paketi bulunamadı.");
             } else {
                 const int maxDim = static_cast<int>(OcrEngine::MaxImageDimension());
                 int ocrW = width;
@@ -735,7 +738,7 @@ void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int he
 
                 if (ocrW > maxDim || ocrH > maxDim) {
                     payload->success = false;
-                    payload->errorMsg = L"Seçilen alan OCR için çok büyük.";
+                    payload->errorMsg = Loc(L"Selected area is too large for OCR.", L"Seçilen alan OCR için çok büyük.");
                 } else {
                     DataWriter writer;
                     writer.WriteBytes(winrt::array_view<const uint8_t>(ocrPixels.data(), ocrPixels.data() + ocrPixels.size()));
@@ -762,7 +765,7 @@ void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int he
             }
         } catch (...) {
             payload->success = false;
-            payload->errorMsg = L"OCR işlemi sırasında beklenmeyen bir hata oluştu.";
+            payload->errorMsg = Loc(L"An unexpected error occurred during OCR.", L"OCR işlemi sırasında beklenmeyen bir hata oluştu.");
         }
 
         if (host && IsWindow(host)) {
@@ -778,18 +781,18 @@ void TextCapture::HandleOcrDone(OcrResultPayload* payload) {
 
     if (!payload->success) {
         MediaFlyout::Instance().ShowToast(
-            L"Metin Yakalama Hatası",
-            payload->errorMsg.empty() ? L"OCR motoru çalıştırılamadı." : payload->errorMsg,
+            Loc(L"Text Capture Error", L"Metin Yakalama Hatası"),
+            payload->errorMsg.empty() ? Loc(L"Could not start the OCR engine.", L"OCR motoru çalıştırılamadı.") : payload->errorMsg,
             L"\uE7BA");
     } else if (payload->text.empty()) {
         MediaFlyout::Instance().ShowToast(
-            L"Metin Bulunamadı",
-            L"Seçilen alanda okunabilir yazı tespit edilemedi.",
+            Loc(L"No Text Found", L"Metin Bulunamadı"),
+            Loc(L"No readable text was detected in the selected area.", L"Seçilen alanda okunabilir yazı tespit edilemedi."),
             L"\uE7BA");
     } else {
         WinUtils::CopyTextToClipboard(payload->text, m_hostHwnd);
         MediaFlyout::Instance().ShowToast(
-            L"Metin Panoya Kopyalandı",
+            Loc(L"Text Copied to Clipboard", L"Metin Panoya Kopyalandı"),
             MakePreviewLine(payload->text),
             L"\uE8C8");
     }

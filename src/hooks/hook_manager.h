@@ -18,6 +18,11 @@ public:
 
     // Bypass our right-click hook once so "Show Windows Menu" works seamlessly
     void TriggerNativeRightClick(POINT screenPt);
+    bool ConsumeLastRightClickShift() {
+        bool v = m_lastRightClickShift;
+        m_lastRightClickShift = false;
+        return v;
+    }
 
 private:
     HookManager() = default;
@@ -28,6 +33,8 @@ private:
     HHOOK m_mouseHook = nullptr;
     HHOOK m_keyboardHook = nullptr;
     bool m_swallowedRButtonDown = false;
+    bool m_swallowedRButtonShift = false;
+    bool m_lastRightClickShift = false;
     bool m_bypassNextRightClick = false;
     bool m_winKeyDown = false;
     bool m_winComboUsed = false;

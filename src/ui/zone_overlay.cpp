@@ -118,46 +118,69 @@ void ZoneOverlay::RenderLayered() {
         // True 100% transparent background outside zone cards!
         m_dcRt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
 
-        auto toLocalRect = [&](const RECT& rc) {
-            return D2D1::RectF(
-                static_cast<float>(rc.left - m_workArea.left) + 3.0f,
-                static_cast<float>(rc.top - m_workArea.top) + 3.0f,
-                static_cast<float>(rc.right - m_workArea.left) - 3.0f,
-                static_cast<float>(rc.bottom - m_workArea.top) - 3.0f);
-        };
-
         const auto& zcfg = AppConfig::Instance();
         const float zr = GetRValue(zcfg.zoneColor) / 255.0f;
         const float zg = GetGValue(zcfg.zoneColor) / 255.0f;
         const float zb = GetBValue(zcfg.zoneColor) / 255.0f;
         const float zop = std::clamp(zcfg.zoneOpacity, 0, 100) / 100.0f;
-        const float zlum = 0.299f * zr + 0.587f * zg + 0.114f * zb;
+
+        const float zar = GetRValue(zcfg.zoneActiveColor) / 255.0f;
+        const float zag = GetGValue(zcfg.zoneActiveColor) / 255.0f;
+        const float zab = GetBValue(zcfg.zoneActiveColor) / 255.0f;
+        const float zaop = std::clamp(zcfg.zoneActiveOpacity, 0, 100) / 100.0f;
+
+        const float zbr = GetRValue(zcfg.zoneBorderColor) / 255.0f;
+        const float zbg = GetGValue(zcfg.zoneBorderColor) / 255.0f;
+        const float zbb = GetBValue(zcfg.zoneBorderColor) / 255.0f;
+        const float zbw = static_cast<float>(std::clamp(zcfg.zoneBorderThickness, 0, 10));
+
+        const float zabr = GetRValue(zcfg.zoneActiveBorderColor) / 255.0f;
+        const float zabg = GetGValue(zcfg.zoneActiveBorderColor) / 255.0f;
+        const float zabb = GetBValue(zcfg.zoneActiveBorderColor) / 255.0f;
+        const float zabw = static_cast<float>(std::clamp(zcfg.zoneActiveBorderThickness, 0, 10));
+
+        const float inset = std::max(3.0f, std::max(zbw, zabw) * 0.5f + 1.0f);
+        const float zlum = 0.299f * zar + 0.587f * zag + 0.114f * zab;
         const D2D1_COLOR_F zText = zlum > 0.55f ? D2D1_COLOR_F{0.035f, 0.035f, 0.035f, 1.0f} : D2D1_COLOR_F{0.96f, 0.96f, 0.96f, 1.0f};
+
+        auto toLocalRect = [&](const RECT& rc) {
+            return D2D1::RectF(
+                static_cast<float>(rc.left - m_workArea.left) + inset,
+                static_cast<float>(rc.top - m_workArea.top) + inset,
+                static_cast<float>(rc.right - m_workArea.left) - inset,
+                static_cast<float>(rc.bottom - m_workArea.top) - inset);
+        };
 
         // Inactive zone cards
         for (int i = 0; i < static_cast<int>(m_zones.size()); ++i) {
             if (m_activeZones.count(i) > 0) continue;
             D2D1_RECT_F r = toLocalRect(m_zones[i]);
 
-            D2D1_COLOR_F bg = {Theme::BgSurface.r * 0.7f + zr * 0.3f, Theme::BgSurface.g * 0.7f + zg * 0.3f, Theme::BgSurface.b * 0.7f + zb * 0.3f, zop * 0.88f};
-            D2D1_COLOR_F bd = {zr, zg, zb, std::min(1.0f, zop * 0.9f + 0.1f)};
-            m_brush->SetColor(bg);
-            m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
-            m_brush->SetColor(bd);
-            m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get(), 2.0f);
+            if (zop > 0.0f) {
+                D2D1_COLOR_F bg = {zr, zg, zb, zop};
+                m_brush->SetColor(bg);
+                m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
+            }
+            if (zbw > 0.0f) {
+                D2D1_COLOR_F bd = {zbr, zbg, zbb, 1.0f};
+                m_brush->SetColor(bd);
+                m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get(), zbw);
+            }
 
-            float cx = (r.left + r.right) * 0.5f;
-            float cy = (r.top + r.bottom) * 0.5f;
-            D2D1_RECT_F badge = D2D1::RectF(cx - 26.0f, cy - 26.0f, cx + 26.0f, cy + 26.0f);
-            m_brush->SetColor({Theme::BgElevated.r, Theme::BgElevated.g, Theme::BgElevated.b, 0.92f});
-            m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), m_brush.Get());
-            m_brush->SetColor(Theme::BorderSubtle);
-            m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), m_brush.Get(), 1.5f);
+            if (zcfg.zoneShowNumbers) {
+                float cx = (r.left + r.right) * 0.5f;
+                float cy = (r.top + r.bottom) * 0.5f;
+                D2D1_RECT_F badge = D2D1::RectF(cx - 26.0f, cy - 26.0f, cx + 26.0f, cy + 26.0f);
+                m_brush->SetColor({Theme::BgElevated.r, Theme::BgElevated.g, Theme::BgElevated.b, 0.92f});
+                m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), m_brush.Get());
+                m_brush->SetColor(Theme::BorderSubtle);
+                m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 13.0f, 13.0f), m_brush.Get(), 1.5f);
 
-            if (m_fontNum) {
-                std::wstring num = std::to_wstring(i + 1);
-                m_brush->SetColor(Theme::TextSecondary);
-                m_dcRt->DrawTextW(num.c_str(), static_cast<UINT32>(num.size()), m_fontNum.Get(), badge, m_brush.Get());
+                if (m_fontNum) {
+                    std::wstring num = std::to_wstring(i + 1);
+                    m_brush->SetColor(Theme::TextSecondary);
+                    m_dcRt->DrawTextW(num.c_str(), static_cast<UINT32>(num.size()), m_fontNum.Get(), badge, m_brush.Get());
+                }
             }
         }
 
@@ -177,28 +200,29 @@ void ZoneOverlay::RenderLayered() {
 
             if (merged.left < merged.right && merged.top < merged.bottom) {
                 D2D1_RECT_F r = toLocalRect(merged);
-                D2D1_COLOR_F fill = {
-                    Theme::BgElevated.r * 0.40f + zr * 0.60f,
-                    Theme::BgElevated.g * 0.40f + zg * 0.60f,
-                    Theme::BgElevated.b * 0.40f + zb * 0.60f,
-                    std::min(1.0f, zop + 0.10f)
-                };
-                m_brush->SetColor(fill);
-                m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
+                if (zaop > 0.0f) {
+                    D2D1_COLOR_F fill = {zar, zag, zab, zaop};
+                    m_brush->SetColor(fill);
+                    m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
+                }
 
-                m_brush->SetColor({zr, zg, zb, 1.0f});
-                m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get(), 3.5f);
+                if (zabw > 0.0f) {
+                    m_brush->SetColor({zabr, zabg, zabb, 1.0f});
+                    m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get(), zabw);
+                }
 
-                float cx = (r.left + r.right) * 0.5f;
-                float cy = (r.top + r.bottom) * 0.5f;
-                float pillW = std::max(56.0f, static_cast<float>(label.size()) * 16.0f + 28.0f);
-                D2D1_RECT_F badge = D2D1::RectF(cx - pillW * 0.5f, cy - 28.0f, cx + pillW * 0.5f, cy + 28.0f);
-                m_brush->SetColor({zr, zg, zb, 1.0f});
-                m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(badge, 14.0f, 14.0f), m_brush.Get());
+                if (zcfg.zoneShowNumbers) {
+                    float cx = (r.left + r.right) * 0.5f;
+                    float cy = (r.top + r.bottom) * 0.5f;
+                    float pillW = std::max(56.0f, static_cast<float>(label.size()) * 16.0f + 28.0f);
+                    D2D1_RECT_F badge = D2D1::RectF(cx - pillW * 0.5f, cy - 28.0f, cx + pillW * 0.5f, cy + 28.0f);
+                    m_brush->SetColor({zar, zag, zab, 1.0f});
+                    m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(badge, 14.0f, 14.0f), m_brush.Get());
 
-                if (m_fontNum) {
-                    m_brush->SetColor(zText);
-                    m_dcRt->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_fontNum.Get(), badge, m_brush.Get());
+                    if (m_fontNum) {
+                        m_brush->SetColor(zText);
+                        m_dcRt->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_fontNum.Get(), badge, m_brush.Get());
+                    }
                 }
             }
         }

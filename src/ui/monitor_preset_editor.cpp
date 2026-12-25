@@ -1,9 +1,12 @@
 #include "ui/monitor_preset_editor.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "ui/input_dialog.h"
 #include "ui/media_flyout.h"
 #include "modules/shortcut_manager.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -27,14 +30,14 @@ std::wstring BuildPresetSummary(const MonitorPreset& p) {
     for (const auto& m : p.monitors) {
         if (!m.enabled) continue;
         if (!names.empty()) names += L", ";
-        names += m.friendlyName.empty() ? L"Monitör" : m.friendlyName;
+        names += m.friendlyName.empty() ? std::wstring(Loc(L"Monitor", L"Monitör")) : m.friendlyName;
         UINT32 hz = RoundedHz(m.refreshRateNum, m.refreshRateDen);
         if (hz > 0) names += L" (" + std::to_wstring(hz) + L"Hz)";
         if (m.isPrimary) names += L" ★";
         ++activeCount;
     }
-    if (activeCount == 0) return L"Aktif monitör yok";
-    return L"Aktif (" + std::to_wstring(activeCount) + L"): " + names;
+    if (activeCount == 0) return Loc(L"No active monitors", L"Aktif monitör yok");
+    return std::wstring(Loc(L"Active (", L"Aktif (")) + std::to_wstring(activeCount) + L"): " + names;
 }
 } // namespace
 
@@ -59,7 +62,7 @@ void MonitorPresetEditor::EnsureWindow() {
     int sh = GetSystemMetrics(SM_CYSCREEN);
     int w = 720, h = 600;
     m_hwnd = CreateWindowExW(
-        0, L"WinCustomizer_MonitorPresetEditor", L"Monitör Düzeni & Preset Yöneticisi",
+        0, L"WinCustomizer_MonitorPresetEditor", Loc(L"Monitor Layout & Preset Manager", L"Monitör Düzeni & Preset Yöneticisi"),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
         (sw - w) / 2, (sh - h) / 2, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -99,7 +102,27 @@ void MonitorPresetEditor::Show() {
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void MonitorPresetEditor::FocusPreset(int index) {
+    Show();
+    if (!m_hwnd) return;
+    const auto& presets = MonitorPresetManager::Instance().Presets();
+    if (index < 0 || index >= static_cast<int>(presets.size())) return;
+    float viewH = std::max(0.0f, m_presetListRect.bottom - m_presetListRect.top);
+    if (viewH > 0.0f) {
+        float targetY = static_cast<float>(index) * kPresetRowH;
+        if (targetY < m_scrollY) m_scrollY = targetY;
+        else if (targetY + kPresetRowH > m_scrollY + viewH) m_scrollY = targetY + kPresetRowH - viewH;
+        float totalH = static_cast<float>(presets.size()) * kPresetRowH;
+        m_maxScrollY = std::max(0.0f, totalH - viewH);
+        m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
+    } else {
+        m_scrollY = static_cast<float>(index) * kPresetRowH;
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
 void MonitorPresetEditor::Hide() {
+    UiTooltip::Instance().Hide(m_hwnd);
     if (m_hwnd) ShowWindow(m_hwnd, SW_HIDE);
 }
 
@@ -111,21 +134,24 @@ void MonitorPresetEditor::SaveDraftAsPreset() {
     int activeCount = 0;
     for (const auto& m : m_draft) if (m.enabled) ++activeCount;
     if (activeCount == 0) {
-        MediaFlyout::Instance().ShowToast(L"Preset Kaydedilemedi", L"En az 1 monitör aktif olmalıdır.", L"\uE7BA");
+        MediaFlyout::Instance().ShowToast(Loc(L"Could Not Save Preset", L"Preset Kaydedilemedi"),
+                                          Loc(L"At least 1 monitor must be active.", L"En az 1 monitör aktif olmalıdır."), L"\uE7BA");
         return;
     }
 
     std::wstring name;
-    std::wstring defName = L"Düzen " + std::to_wstring(MonitorPresetManager::Instance().Presets().size() + 1);
-    if (!DarkInputDialog::Show(m_hwnd, L"Yeni Monitör Preseti",
-                               L"Preset adını girin (ör: Oyun - Tek Ekran, Çalışma - Çift Ekran):",
+    std::wstring defName = std::wstring(Loc(L"Layout ", L"Düzen ")) + std::to_wstring(MonitorPresetManager::Instance().Presets().size() + 1);
+    if (!DarkInputDialog::Show(m_hwnd, Loc(L"New Monitor Preset", L"Yeni Monitör Preseti"),
+                               Loc(L"Enter preset name (e.g., Gaming - Single Screen, Work - Dual Screen):",
+                                   L"Preset adını girin (ör: Oyun - Tek Ekran, Çalışma - Çift Ekran):"),
                                defName, name) || name.empty()) {
         return;
     }
 
     std::wstring hotkey;
-    DarkInputDialog::CaptureHotkey(m_hwnd, L"Preset Kısayolu (İsteğe Bağlı)",
-                                   L"Global kısayol tuşuna basın veya boş bırakıp Tamam'a basın:",
+    DarkInputDialog::CaptureHotkey(m_hwnd, Loc(L"Preset Hotkey (Optional)", L"Preset Kısayolu (İsteğe Bağlı)"),
+                                   Loc(L"Press a global hotkey or leave empty and click OK:",
+                                       L"Global kısayol tuşuna basın veya boş bırakıp Tamam'a basın:"),
                                    L"", hotkey, false, false, true);
 
     MonitorPreset preset;
@@ -159,16 +185,17 @@ void MonitorPresetEditor::Paint() {
     };
 
     // HEADER
-    m_d2d.DrawTextStr(L"Monitör Düzeni & Preset Yöneticisi",
+    m_d2d.DrawTextStr(Loc(L"Monitor Layout & Preset Manager", L"Monitör Düzeni & Preset Yöneticisi"),
                       D2D1::RectF(pad, y, sz.width - 130.0f, y + 26.0f),
                       m_d2d.FontTitle(), Theme::TextPrimary);
-    m_d2d.DrawTextStr(L"Hangi monitörlerin aktif/pasif olacağını seçin, preset kaydedip kısayol atayın.",
+    m_d2d.DrawTextStr(Loc(L"Choose which monitors are active/inactive, save presets and assign hotkeys.",
+                          L"Hangi monitörlerin aktif/pasif olacağını seçin, preset kaydedip kısayol atayın."),
                       D2D1::RectF(pad, y + 27.0f, sz.width - 130.0f, y + 45.0f),
                       m_d2d.FontSmall(), Theme::TextSecondary);
 
     D2D1_RECT_F refBtn = D2D1::RectF(sz.width - pad - 104.0f, y + 6.0f, sz.width - pad, y + 36.0f);
     bool refHov = addZone(1, 0, refBtn);
-    m_d2d.DrawButton(refBtn, L"↻ Yenile", false, refHov);
+    m_d2d.DrawButton(refBtn, Loc(L"↻ Refresh", L"↻ Yenile"), false, refHov);
 
     y += 54.0f;
 
@@ -180,13 +207,13 @@ void MonitorPresetEditor::Paint() {
     m_d2d.FillRoundRect(sec1, 10.0f, Theme::BgSurface);
     m_d2d.StrokeRoundRect(sec1, 10.0f, Theme::BorderSubtle, 1.0f);
 
-    m_d2d.DrawTextStr(L"Bağlı Monitörler (" + std::to_wstring(monCount) + L")",
+    m_d2d.DrawTextStr(std::wstring(Loc(L"Connected Monitors (", L"Bağlı Monitörler (")) + std::to_wstring(monCount) + L")",
                       D2D1::RectF(sec1.left + 14.0f, sec1.top + 8.0f, sec1.right - 14.0f, sec1.top + 28.0f),
                       m_d2d.FontHeading(), Theme::TextPrimary);
 
     float my = sec1.top + 34.0f;
     if (m_draft.empty()) {
-        m_d2d.DrawTextStr(L"Bağlı monitör algılanamadı.",
+        m_d2d.DrawTextStr(Loc(L"No connected monitors detected.", L"Bağlı monitör algılanamadı."),
                           D2D1::RectF(sec1.left + 14.0f, my, sec1.right - 14.0f, my + kMonRowH),
                           m_d2d.FontBody(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     } else {
@@ -218,9 +245,9 @@ void MonitorPresetEditor::Paint() {
                 if (hz > 0) sub += L" @ " + std::to_wstring(hz) + L" Hz";
                 sub += L"  •  (" + std::to_wstring(m.posX) + L", " + std::to_wstring(m.posY) + L")";
             } else {
-                sub = m.enabled ? L"Otomatik çözünürlük" : L"Pasif ekran";
+                sub = m.enabled ? Loc(L"Auto resolution", L"Otomatik çözünürlük") : Loc(L"Inactive display", L"Pasif ekran");
             }
-            if (m.enabled && m.isPrimary) sub += L"  •  Birincil";
+            if (m.enabled && m.isPrimary) sub += Loc(L"  •  Primary", L"  •  Birincil");
 
             m_d2d.DrawTextStr(title, D2D1::RectF(rowR.left + 44.0f, rowR.top + 3.0f, textRight, rowR.top + 22.0f),
                               m_d2d.FontBody(), m.enabled ? Theme::TextPrimary : Theme::TextMuted);
@@ -231,7 +258,7 @@ void MonitorPresetEditor::Paint() {
             if (showHzBtn) {
                 D2D1_RECT_F hzBtn = D2D1::RectF(rowR.right - 242.0f, rowR.top + 8.0f, rowR.right - 164.0f, rowR.bottom - 8.0f);
                 bool hzHov = canPickHz ? addZone(12, i, hzBtn) : false;
-                std::wstring hzLabel = (hz > 0) ? (std::to_wstring(hz) + L" Hz") : L"Hz Seç";
+                std::wstring hzLabel = (hz > 0) ? (std::to_wstring(hz) + L" Hz") : std::wstring(Loc(L"Select Hz", L"Hz Seç"));
                 if (canPickHz) hzLabel += L" ▾";
                 m_d2d.DrawButton(hzBtn, hzLabel, false, hzHov, !canPickHz);
             }
@@ -239,7 +266,7 @@ void MonitorPresetEditor::Paint() {
             // Primary selector pill
             D2D1_RECT_F priBtn = D2D1::RectF(rowR.right - 156.0f, rowR.top + 8.0f, rowR.right - 66.0f, rowR.bottom - 8.0f);
             bool priHov = m.enabled ? addZone(11, i, priBtn) : false;
-            m_d2d.DrawButton(priBtn, m.isPrimary ? L"★ Birincil" : L"Birincil Yap", m.isPrimary && m.enabled, priHov, !m.enabled);
+            m_d2d.DrawButton(priBtn, m.isPrimary ? Loc(L"★ Primary", L"★ Birincil") : Loc(L"Make Primary", L"Birincil Yap"), m.isPrimary && m.enabled, priHov, !m.enabled);
 
             // Active / Inactive toggle switch
             D2D1_RECT_F togR = D2D1::RectF(rowR.right - 54.0f, rowR.top + 10.0f, rowR.right - 12.0f, rowR.bottom - 10.0f);
@@ -259,9 +286,9 @@ void MonitorPresetEditor::Paint() {
     bool hApply = addZone(2, 0, applyDraftBtn);
     bool hSaveD = addZone(3, 0, saveDraftBtn);
     bool hSaveC = addZone(4, 0, saveCurBtn);
-    m_d2d.DrawButton(applyDraftBtn, L"Düzeni Şimdi Uygula", true, hApply, m_draft.empty());
-    m_d2d.DrawButton(saveDraftBtn, L"+ Bu Düzeni Preset Kaydet", false, hSaveD, m_draft.empty());
-    m_d2d.DrawButton(saveCurBtn, L"+ Mevcut Sistemi Kaydet", false, hSaveC, m_draft.empty());
+    m_d2d.DrawButton(applyDraftBtn, Loc(L"Apply Layout Now", L"Düzeni Şimdi Uygula"), true, hApply, m_draft.empty());
+    m_d2d.DrawButton(saveDraftBtn, Loc(L"+ Save Layout as Preset", L"+ Bu Düzeni Preset Kaydet"), false, hSaveD, m_draft.empty());
+    m_d2d.DrawButton(saveCurBtn, Loc(L"+ Save Current System", L"+ Mevcut Sistemi Kaydet"), false, hSaveC, m_draft.empty());
 
     y = sec1.bottom + 14.0f;
 
@@ -271,7 +298,7 @@ void MonitorPresetEditor::Paint() {
     m_d2d.FillRoundRect(sec2, 10.0f, Theme::BgSurface);
     m_d2d.StrokeRoundRect(sec2, 10.0f, Theme::BorderSubtle, 1.0f);
 
-    m_d2d.DrawTextStr(L"Kayıtlı Presetler (" + std::to_wstring(presets.size()) + L")",
+    m_d2d.DrawTextStr(std::wstring(Loc(L"Saved Presets (", L"Kayıtlı Presetler (")) + std::to_wstring(presets.size()) + L")",
                       D2D1::RectF(sec2.left + 14.0f, sec2.top + 8.0f, sec2.right - 14.0f, sec2.top + 28.0f),
                       m_d2d.FontHeading(), Theme::TextPrimary);
 
@@ -283,7 +310,9 @@ void MonitorPresetEditor::Paint() {
 
     rt->PushAxisAlignedClip(m_presetListRect, D2D1_ANTIALIAS_MODE_ALIASED);
     if (presets.empty()) {
-        m_d2d.DrawTextStr(L"Henüz kayıtlı monitör preseti yok.\nYukarıdan monitörleri aktif/pasif yapıp \"+ Bu Düzeni Preset Kaydet\" ile ekleyebilirsiniz.",
+        m_scroll.ClearPane(0);
+        m_d2d.DrawTextStr(Loc(L"No saved monitor presets yet.\nToggle monitors above and click \"+ Save Layout as Preset\" to add one.",
+                              L"Henüz kayıtlı monitör preseti yok.\nYukarıdan monitörleri aktif/pasif yapıp \"+ Bu Düzeni Preset Kaydet\" ile ekleyebilirsiniz."),
                           m_presetListRect, m_d2d.FontSmall(), Theme::TextMuted,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
@@ -306,8 +335,16 @@ void MonitorPresetEditor::Paint() {
             m_d2d.DrawTextStr(p.name, D2D1::RectF(rowR.left + 12.0f, rowR.top + 5.0f, rowR.right - 250.0f, rowR.top + 25.0f),
                               m_d2d.FontBody(), Theme::TextPrimary);
             if (hasConflict) {
-                std::wstring warnSub = L"⚠ Çakışıyor: " + ShortcutManager::FormatConflictSummary(pConflicts, 1);
-                m_d2d.DrawTextStr(warnSub, D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f),
+                D2D1_RECT_F warnR = D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f);
+                int zi = static_cast<int>(m_zones.size());
+                m_zones.push_back({23, i, warnR, pConflicts.front()});
+                bool warnHov = (zi == m_hoverZoneIdx);
+                if (warnHov) {
+                    m_d2d.FillRoundRect(D2D1::RectF(warnR.left - 4.0f, warnR.top, warnR.right, warnR.bottom), 4.0f, Theme::WarningSoft);
+                }
+                std::wstring warnSub = std::wstring(Loc(L"⚠ Conflicts with: ", L"⚠ Çakışıyor: ")) + ShortcutManager::FormatConflictSummary(pConflicts, 1) +
+                                       (warnHov ? Loc(L"  → Go", L"  → Git") : L"");
+                m_d2d.DrawTextStr(warnSub, warnR,
                                   m_d2d.FontSmall(), Theme::Warning);
             } else {
                 m_d2d.DrawTextStr(BuildPresetSummary(p), D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f),
@@ -317,7 +354,7 @@ void MonitorPresetEditor::Paint() {
             // Hotkey button
             D2D1_RECT_F hkBtn = D2D1::RectF(rowR.right - 242.0f, rowR.top + 10.0f, rowR.right - 122.0f, rowR.bottom - 10.0f);
             bool hkHov = addZone(21, i, hkBtn);
-            std::wstring hkLabel = p.hotkey.empty() ? L"Kısayol Ata" : (hasConflict ? (L"⚠ " + p.hotkey) : p.hotkey);
+            std::wstring hkLabel = p.hotkey.empty() ? std::wstring(Loc(L"Assign Hotkey", L"Kısayol Ata")) : (hasConflict ? (L"⚠ " + p.hotkey) : p.hotkey);
             m_d2d.DrawButton(hkBtn, hkLabel, false, hkHov);
             if (hasConflict) {
                 m_d2d.StrokeRoundRect(hkBtn, 6.0f, Theme::Warning, 1.2f);
@@ -326,7 +363,7 @@ void MonitorPresetEditor::Paint() {
             // Apply button
             D2D1_RECT_F apBtn = D2D1::RectF(rowR.right - 114.0f, rowR.top + 10.0f, rowR.right - 44.0f, rowR.bottom - 10.0f);
             bool apHov = addZone(20, i, apBtn);
-            m_d2d.DrawButton(apBtn, L"Uygula", true, apHov);
+            m_d2d.DrawButton(apBtn, Loc(L"Apply", L"Uygula"), true, apHov);
 
             // Delete button
             D2D1_RECT_F delBtn = D2D1::RectF(rowR.right - 36.0f, rowR.top + 10.0f, rowR.right - 8.0f, rowR.bottom - 10.0f);
@@ -335,13 +372,14 @@ void MonitorPresetEditor::Paint() {
             m_d2d.DrawTextStr(L"×", delBtn, m_d2d.FontHeading(), delHov ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
 
-        if (m_maxScrollY > 0.0f) {
-            float thumbH = std::max(24.0f, (viewH / totalH) * viewH);
-            float thumbY = m_presetListRect.top + (m_scrollY / m_maxScrollY) * (viewH - thumbH);
-            m_d2d.FillRoundRect(D2D1::RectF(m_presetListRect.right - 5.0f, thumbY, m_presetListRect.right, thumbY + thumbH), 2.5f, Theme::BorderSubtle);
-        }
+        ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+            m_presetListRect.right, m_presetListRect.top, m_presetListRect.bottom,
+            totalH, m_scrollY, 24.0f, 12.0f, 0.5f, 5.0f);
+        m_scroll.SetPane(0, sb);
+        m_scroll.DrawPane(m_d2d, 0);
     }
     rt->PopAxisAlignedClip();
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     m_d2d.EndDraw();
 }
@@ -356,7 +394,7 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
             return;
         case 2: // Apply draft
             if (!m_draft.empty()) {
-                MonitorPresetManager::Instance().ApplyEntries(m_draft, L"Özel Monitör Düzeni", true);
+                MonitorPresetManager::Instance().ApplyEntries(m_draft, Loc(L"Custom Monitor Layout", L"Özel Monitör Düzeni"), true);
                 RefreshMonitors();
                 InvalidateRect(m_hwnd, nullptr, FALSE);
             }
@@ -373,7 +411,7 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
                     int activeCount = 0;
                     for (const auto& m : m_draft) if (m.enabled) ++activeCount;
                     if (activeCount <= 1) {
-                        MediaFlyout::Instance().ShowToast(L"Uyarı", L"En az bir monitör aktif kalmalıdır.", L"\uE7BA");
+                        MediaFlyout::Instance().ShowToast(Loc(L"Warning", L"Uyarı"), Loc(L"At least one monitor must remain active.", L"En az bir monitör aktif kalmalıdır."), L"\uE7BA");
                         return;
                     }
                     m_draft[z.index].enabled = false;
@@ -434,8 +472,8 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
             if (z.index >= 0 && z.index < static_cast<int>(MonitorPresetManager::Instance().Presets().size())) {
                 const auto& p = MonitorPresetManager::Instance().Presets()[z.index];
                 std::wstring newHk;
-                if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Preset Kısayolu Ata",
-                                                   L"\"" + p.name + L"\" için kısayol tuşuna basın (Temizle ile kaldırın):",
+                if (DarkInputDialog::CaptureHotkey(m_hwnd, Loc(L"Assign Preset Hotkey", L"Preset Kısayolu Ata"),
+                                                   L"\"" + p.name + Loc(L"\" — press a hotkey (use Clear to remove):", L"\" için kısayol tuşuna basın (Temizle ile kaldırın):"),
                                                    p.hotkey, newHk, false, false,
                                                    true, {ShortcutSourceKind::MonitorPreset, z.index, -1})) {
                     MonitorPresetManager::Instance().SetPresetHotkey(static_cast<size_t>(z.index), newHk);
@@ -448,6 +486,9 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
                 MonitorPresetManager::Instance().RemovePreset(static_cast<size_t>(z.index));
                 InvalidateRect(m_hwnd, nullptr, FALSE);
             }
+            return;
+        case 23: // Navigate to conflicting shortcut
+            ControlCenter::Instance().NavigateToConflict(z.conflict);
             return;
         }
     }
@@ -478,6 +519,47 @@ LRESULT CALLBACK MonitorPresetEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam
         self->RefreshMonitors();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_TIMER:
+        if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                self->m_scrollY = std::clamp(self->m_scrollY + dy, 0.0f, self->m_maxScrollY);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        self->m_scroll.OnCaptureChanged(hwnd);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
+            self->m_scrollY = std::clamp(newScroll, 0.0f, self->m_maxScrollY);
+        });
+        return 0;
+    }
+    case WM_MBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.autoScrollActive || PtIn(self->m_presetListRect, x, y)) {
+            self->m_scroll.StartAutoScroll(hwnd, 0, x, y);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (self->m_scroll.OnMButtonUp(hwnd)) return 0;
+        return 0;
+    case WM_RBUTTONDOWN:
+        if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        return 0;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        break;
     case WM_MOUSEMOVE: {
         if (!self->m_trackingMouse) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -487,32 +569,59 @@ LRESULT CALLBACK MonitorPresetEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
-        int hov = -1;
-        for (int i = 0; i < static_cast<int>(self->m_zones.size()); ++i) {
-            if (PtIn(self->m_zones[i].rect, x, y)) { hov = i; break; }
+        bool sbHoverChanged = false;
+        if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int, float newScroll) {
+                self->m_scrollY = std::clamp(newScroll, 0.0f, self->m_maxScrollY);
+            }, sbHoverChanged)) {
+            return 0;
         }
-        if (hov != self->m_hoverZoneIdx) {
+        int hov = -1;
+        if (!self->m_scroll.HitAnyScrollbar(x, y, 1)) {
+            for (int i = 0; i < static_cast<int>(self->m_zones.size()); ++i) {
+                if (PtIn(self->m_zones[i].rect, x, y)) { hov = i; break; }
+            }
+        }
+        if (sbHoverChanged || hov != self->m_hoverZoneIdx) {
             self->m_hoverZoneIdx = hov;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hov >= 0 && hov < static_cast<int>(self->m_zones.size()) && self->m_zones[hov].kind == 22) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Delete Preset", L"Preseti Sil"), self->m_zones[hov].rect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.OnMouseLeave();
         self->m_hoverZoneIdx = -1;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
+        if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
         float scale = WinUtils::GetDpiScale(hwnd);
         self->HandleClick(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale);
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.StopAutoScroll(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         self->m_scrollY = std::clamp(self->m_scrollY - (delta / 120.0f) * kPresetRowH, 0.0f, self->m_maxScrollY);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
+        if (LOWORD(lParam) == HTCLIENT && self->m_hoverZoneIdx >= 0 &&
+            self->m_hoverZoneIdx < static_cast<int>(self->m_zones.size()) &&
+            self->m_zones[static_cast<size_t>(self->m_hoverZoneIdx)].kind == 23) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
     case WM_CLOSE:
         self->Hide();
         return 0;

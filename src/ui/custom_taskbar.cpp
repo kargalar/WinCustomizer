@@ -1,10 +1,12 @@
 ﻿#include <winsock2.h>
 #include <ws2tcpip.h>
 #include "ui/custom_taskbar.h"
+#include "ui/control_center.h"
 #include "ui/clipboard_history.h"
 #include "ui/context_menu.h"
 #include "ui/input_dialog.h"
 #include "ui/media_flyout.h"
+#include "ui/volume_mixer.h"
 #include "ui/notification_center.h"
 #include "ui/start_menu.h"
 #include "modules/monitor_switcher.h"
@@ -12,8 +14,10 @@
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/system_media.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
 #include <cmath>
@@ -127,6 +131,7 @@ bool IsTaskbarAppWindow(HWND hwnd) {
         _wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"WinCustomizer_Taskbar") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_TrayOverflow") == 0 || _wcsicmp(cls, L"WinCustomizer_TrayDragGhost") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_StartMenu") == 0 || _wcsicmp(cls, L"WinCustomizer_MediaFlyout") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_VolumeMixer") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_NotificationToast") == 0 || _wcsicmp(cls, L"WinCustomizer_NotificationCenter") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_ZoneOverlay") == 0 || _wcsicmp(cls, L"WinCustomizer_DarkContextMenu") == 0) {
         return false;
@@ -173,81 +178,81 @@ CustomTaskbar& CustomTaskbar::Instance() {
 
 const wchar_t* CustomTaskbar::WheelActionName(int idx) {
     switch (idx) {
-    case 0: return L"Ses Aç / Kıs";
-    case 1: return L"Parlaklık Artır / Azalt";
-    case 2: return L"Medya Parça Değiştir";
-    default: return L"Kapalı";
+    case 0: return Loc(L"Volume Up / Down", L"Ses Aç / Kıs");
+    case 1: return Loc(L"Brightness Up / Down", L"Parlaklık Artır / Azalt");
+    case 2: return Loc(L"Switch Media Track", L"Medya Parça Değiştir");
+    default: return Loc(L"Off", L"Kapalı");
     }
 }
 
 const wchar_t* CustomTaskbar::ClickActionName(int idx) {
     switch (idx) {
-    case 0: return L"Medya Flyout Göster";
-    case 1: return L"Kontrol Merkezini Aç";
-    case 2: return L"Monitör Düzeni Menüsü";
-    case 3: return L"Masaüstünü Göster";
-    default: return L"Kapalı";
+    case 0: return Loc(L"Show Media Flyout", L"Medya Flyout Göster");
+    case 1: return Loc(L"Open Control Center", L"Kontrol Merkezini Aç");
+    case 2: return Loc(L"Monitor Layout Menu", L"Monitör Düzeni Menüsü");
+    case 3: return Loc(L"Show Desktop", L"Masaüstünü Göster");
+    default: return Loc(L"Off", L"Kapalı");
     }
 }
 
 const wchar_t* CustomTaskbar::ZoneName(TaskbarZone z) {
     switch (z) {
-    case TaskbarZone::Left:   return L"Sol Bölge";
-    case TaskbarZone::Right:  return L"Sağ Bölge";
-    default:                  return L"Sağ Bölge";
+    case TaskbarZone::Left:   return Loc(L"Left Zone", L"Sol Bölge");
+    case TaskbarZone::Right:  return Loc(L"Right Zone", L"Sağ Bölge");
+    default:                  return Loc(L"Right Zone", L"Sağ Bölge");
     }
 }
 
 const wchar_t* CustomTaskbar::GestureName(TaskbarGesture g) {
     switch (g) {
-    case TaskbarGesture::LeftClick:   return L"Sol Tık";
-    case TaskbarGesture::RightClick:  return L"Sağ Tık";
-    case TaskbarGesture::MiddleClick: return L"Orta Tık";
-    case TaskbarGesture::DoubleClick: return L"Çift Tık";
-    case TaskbarGesture::WheelUp:     return L"Tekerlek Yukarı";
-    case TaskbarGesture::WheelDown:   return L"Tekerlek Aşağı";
+    case TaskbarGesture::LeftClick:   return Loc(L"Left Click", L"Sol Tık");
+    case TaskbarGesture::RightClick:  return Loc(L"Right Click", L"Sağ Tık");
+    case TaskbarGesture::MiddleClick: return Loc(L"Middle Click", L"Orta Tık");
+    case TaskbarGesture::DoubleClick: return Loc(L"Double Click", L"Çift Tık");
+    case TaskbarGesture::WheelUp:     return Loc(L"Wheel Up", L"Tekerlek Yukarı");
+    case TaskbarGesture::WheelDown:   return Loc(L"Wheel Down", L"Tekerlek Aşağı");
     default:                          return L"";
     }
 }
 
 const wchar_t* CustomTaskbar::ActionName(TaskbarActionType a) {
     switch (a) {
-    case TaskbarActionType::None:                 return L"Kapalı";
-    case TaskbarActionType::DefaultMenu:          return L"Varsayılan Menü";
-    case TaskbarActionType::VolumeUp:             return L"Ses Artır (+5%)";
-    case TaskbarActionType::VolumeDown:           return L"Ses Azalt (-5%)";
-    case TaskbarActionType::VolumeMute:           return L"Sesi Kapat / Aç";
-    case TaskbarActionType::MediaPlayPause:       return L"Medya Oynat / Duraklat";
-    case TaskbarActionType::MediaNext:            return L"Sonraki Parça";
-    case TaskbarActionType::MediaPrev:            return L"Önceki Parça";
-    case TaskbarActionType::ShowMediaFlyout:      return L"Medya Flyout Göster";
-    case TaskbarActionType::ShowVolumeFlyout:     return L"Ses Flyout Göster";
-    case TaskbarActionType::BrightnessUp:         return L"Parlaklık Artır (+10%)";
-    case TaskbarActionType::BrightnessDown:       return L"Parlaklık Azalt (-10%)";
-    case TaskbarActionType::ShowBrightnessFlyout: return L"Parlaklık Flyout Göster";
-    case TaskbarActionType::ShowMonitorMenu:      return L"Monitör Düzeni Menüsü";
-    case TaskbarActionType::MonitorInternal:      return L"Monitör: Yalnızca PC";
-    case TaskbarActionType::MonitorClone:         return L"Monitör: Yinele";
-    case TaskbarActionType::MonitorExtend:        return L"Monitör: Genişlet";
-    case TaskbarActionType::MonitorExternal:      return L"Monitör: 2. Ekran";
-    case TaskbarActionType::ShowDesktop:          return L"Masaüstünü Göster";
-    case TaskbarActionType::NextVirtualDesktop:   return L"Sonraki Masaüstü";
-    case TaskbarActionType::PrevVirtualDesktop:   return L"Önceki Masaüstü";
-    case TaskbarActionType::TaskView:             return L"Görev Görünümü (Win+Tab)";
-    case TaskbarActionType::MinimizeAll:          return L"Tüm Pencereleri Küçült";
-    case TaskbarActionType::OpenStartMenu:        return L"Özel Başlat Menüsü";
-    case TaskbarActionType::OpenExplorer:         return L"Özel Dosya Yöneticisi";
-    case TaskbarActionType::OpenControlCenter:    return L"Kontrol Merkezi";
-    case TaskbarActionType::ToggleNotifications:  return L"Bildirim Merkezi";
-    case TaskbarActionType::OpenClipboard:        return L"Pano Geçmişi";
-    case TaskbarActionType::StartOcrCapture:      return L"Ekran OCR Yakala";
-    case TaskbarActionType::OpenTaskManager:      return L"Görev Yöneticisi";
-    case TaskbarActionType::OpenTerminal:         return L"Terminal / CMD Aç";
-    case TaskbarActionType::OpenSettings:         return L"Windows Ayarları";
-    case TaskbarActionType::LockPC:               return L"Bilgisayarı Kilitle";
-    case TaskbarActionType::LaunchApp:            return L"Uygulama / URL Aç";
-    case TaskbarActionType::SendKeys:             return L"Tuş Kombinasyonu Gönder";
-    default:                                      return L"Kapalı";
+    case TaskbarActionType::None:                 return Loc(L"Off", L"Kapalı");
+    case TaskbarActionType::DefaultMenu:          return Loc(L"Default Menu", L"Varsayılan Menü");
+    case TaskbarActionType::VolumeUp:             return Loc(L"Volume Up (+5%)", L"Ses Artır (+5%)");
+    case TaskbarActionType::VolumeDown:           return Loc(L"Volume Down (-5%)", L"Ses Azalt (-5%)");
+    case TaskbarActionType::VolumeMute:           return Loc(L"Mute / Unmute", L"Sesi Kapat / Aç");
+    case TaskbarActionType::MediaPlayPause:       return Loc(L"Media Play / Pause", L"Medya Oynat / Duraklat");
+    case TaskbarActionType::MediaNext:            return Loc(L"Next Track", L"Sonraki Parça");
+    case TaskbarActionType::MediaPrev:            return Loc(L"Previous Track", L"Önceki Parça");
+    case TaskbarActionType::ShowMediaFlyout:      return Loc(L"Show Media Flyout", L"Medya Flyout Göster");
+    case TaskbarActionType::ShowVolumeFlyout:     return Loc(L"Show Volume Flyout", L"Ses Flyout Göster");
+    case TaskbarActionType::BrightnessUp:         return Loc(L"Brightness Up (+10%)", L"Parlaklık Artır (+10%)");
+    case TaskbarActionType::BrightnessDown:       return Loc(L"Brightness Down (-10%)", L"Parlaklık Azalt (-10%)");
+    case TaskbarActionType::ShowBrightnessFlyout: return Loc(L"Show Brightness Flyout", L"Parlaklık Flyout Göster");
+    case TaskbarActionType::ShowMonitorMenu:      return Loc(L"Monitor Layout Menu", L"Monitör Düzeni Menüsü");
+    case TaskbarActionType::MonitorInternal:      return Loc(L"Monitor: PC Screen Only", L"Monitör: Yalnızca PC");
+    case TaskbarActionType::MonitorClone:         return Loc(L"Monitor: Duplicate", L"Monitör: Yinele");
+    case TaskbarActionType::MonitorExtend:        return Loc(L"Monitor: Extend", L"Monitör: Genişlet");
+    case TaskbarActionType::MonitorExternal:      return Loc(L"Monitor: Second Screen", L"Monitör: 2. Ekran");
+    case TaskbarActionType::ShowDesktop:          return Loc(L"Show Desktop", L"Masaüstünü Göster");
+    case TaskbarActionType::NextVirtualDesktop:   return Loc(L"Next Desktop", L"Sonraki Masaüstü");
+    case TaskbarActionType::PrevVirtualDesktop:   return Loc(L"Previous Desktop", L"Önceki Masaüstü");
+    case TaskbarActionType::TaskView:             return Loc(L"Task View (Win+Tab)", L"Görev Görünümü (Win+Tab)");
+    case TaskbarActionType::MinimizeAll:          return Loc(L"Minimize All Windows", L"Tüm Pencereleri Küçült");
+    case TaskbarActionType::OpenStartMenu:        return Loc(L"Custom Start Menu", L"Özel Başlat Menüsü");
+    case TaskbarActionType::OpenExplorer:         return Loc(L"Custom File Explorer", L"Özel Dosya Yöneticisi");
+    case TaskbarActionType::OpenControlCenter:    return Loc(L"Control Center", L"Kontrol Merkezi");
+    case TaskbarActionType::ToggleNotifications:  return Loc(L"Notification Center", L"Bildirim Merkezi");
+    case TaskbarActionType::OpenClipboard:        return Loc(L"Clipboard History", L"Pano Geçmişi");
+    case TaskbarActionType::StartOcrCapture:      return Loc(L"Screen OCR Capture", L"Ekran OCR Yakala");
+    case TaskbarActionType::OpenTaskManager:      return Loc(L"Task Manager", L"Görev Yöneticisi");
+    case TaskbarActionType::OpenTerminal:         return Loc(L"Open Terminal / CMD", L"Terminal / CMD Aç");
+    case TaskbarActionType::OpenSettings:         return Loc(L"Windows Settings", L"Windows Ayarları");
+    case TaskbarActionType::LockPC:               return Loc(L"Lock PC", L"Bilgisayarı Kilitle");
+    case TaskbarActionType::LaunchApp:            return Loc(L"Launch App / URL", L"Uygulama / URL Aç");
+    case TaskbarActionType::SendKeys:             return Loc(L"Send Key Combination", L"Tuş Kombinasyonu Gönder");
+    default:                                      return Loc(L"Off", L"Kapalı");
     }
 }
 
@@ -259,12 +264,12 @@ std::wstring CustomTaskbar::FormatBindingLabel(const TaskbarActionBinding& b) {
             shortName = shortName.substr(sl + 1);
         }
         if (shortName.size() > 24) shortName = shortName.substr(0, 23) + L"…";
-        return L"Aç: " + shortName;
+        return std::wstring(Loc(L"Open: ", L"Aç: ")) + shortName;
     }
     if (b.action == TaskbarActionType::SendKeys && !b.payload.empty()) {
         std::wstring k = b.payload;
         if (k.size() > 24) k = k.substr(0, 23) + L"…";
-        return L"Tuş: " + k;
+        return std::wstring(Loc(L"Keys: ", L"Tuş: ")) + k;
     }
     return ActionName(b.action);
 }
@@ -288,6 +293,7 @@ void CustomTaskbar::ApplyConfig() {
             if (!cfg.taskbarShowGpu) ShutdownGpuMonitor();
             RefreshResourceStats();
             InvalidateRect(m_hwnd, nullptr, FALSE);
+            if (m_overflowHwnd && IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
         }
     } else if (m_active) {
         Disable();
@@ -601,7 +607,7 @@ void CustomTaskbar::HandleTrayCopyData(WPARAM /*wParam*/, LPARAM lParam) {
         if (infoLen > 0 || titleLen > 0) {
             std::wstring infoBody(nid.szInfo, infoLen);
             std::wstring infoTitle(nid.szInfoTitle, titleLen);
-            std::wstring appName = !entry->tip.empty() ? entry->tip : L"Sistem Tepsisi";
+            std::wstring appName = !entry->tip.empty() ? entry->tip : Loc(L"System Tray", L"Sistem Tepsisi");
             if (!entry->exePath.empty()) {
                 size_t sl = entry->exePath.find_last_of(L"\\/");
                 std::wstring base = (sl != std::wstring::npos) ? entry->exePath.substr(sl + 1) : entry->exePath;
@@ -703,28 +709,28 @@ bool CustomTaskbar::OpenNativeTrayContextMenu(const TrayAppIcon& app, POINT scre
 void CustomTaskbar::ShowFallbackTrayAppMenu(const TrayAppIcon& copy, POINT screenPt) {
     std::vector<DarkMenuItem> items;
     if (copy.pid == GetCurrentProcessId()) {
-        items.push_back({L"Kontrol Merkezi", L"", L"\uE713", false, true, false, true, m_onControlCenter});
-        items.push_back({L"Özel Başlat Menüsü", L"Win", L"\uE80F", false, false, false, true, m_onStart});
-        items.push_back({L"Özel Explorer'ı Aç", L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
+        items.push_back({Loc(L"Control Center", L"Kontrol Merkezi"), L"", L"\uE713", false, true, false, true, m_onControlCenter});
+        items.push_back({Loc(L"Custom Start Menu", L"Özel Başlat Menüsü"), L"Win", L"\uE80F", false, false, false, true, m_onStart});
+        items.push_back({Loc(L"Open Custom Explorer", L"Özel Explorer'ı Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Belleği Optimize Et", L"", L"\uE945", false, false, false, true,
+        items.push_back({Loc(L"Optimize Memory", L"Belleği Optimize Et"), L"", L"\uE945", false, false, false, true,
                          []() { WinUtils::TrimWorkingSet(); }});
-        items.push_back({L"Çıkış", L"", L"\uE7E8", false, false, true, true,
+        items.push_back({Loc(L"Exit", L"Çıkış"), L"", L"\uE7E8", false, false, true, true,
                          []() { PostQuitMessage(0); }});
     } else {
-        items.push_back({copy.name + L" — Aç / Öne Getir", L"", L"\uE8A7", false, true, false, true,
+        items.push_back({copy.name + Loc(L" — Open / Focus", L" — Aç / Öne Getir"), L"", L"\uE8A7", false, true, false, true,
                          [this, copy]() { ActivateTrayApp(copy); }});
         if (!copy.exePath.empty()) {
-            items.push_back({L"Dosya Konumunu Aç", L"", L"\uE8B7", false, false, false, true,
+            items.push_back({Loc(L"Open File Location", L"Dosya Konumunu Aç"), L"", L"\uE8B7", false, false, false, true,
                              [path = copy.exePath]() {
                                  std::wstring args = L"/select,\"" + path + L"\"";
                                  ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
                              }});
-            items.push_back({L"Uygulama Yolunu Kopyala", L"", L"\uE71B", false, false, false, true,
+            items.push_back({Loc(L"Copy App Path", L"Uygulama Yolunu Kopyala"), L"", L"\uE71B", false, false, false, true,
                              [path = copy.exePath]() { WinUtils::CopyTextToClipboard(path); }});
         }
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Uygulamayı Kapat", L"", L"\uE8BB", false, false, true, true,
+        items.push_back({Loc(L"Close App", L"Uygulamayı Kapat"), L"", L"\uE8BB", false, false, true, true,
                          [this, pid = copy.pid]() {
                              struct CloseCtx { DWORD pid; int sent = 0; };
                              CloseCtx c{pid, 0};
@@ -749,6 +755,9 @@ void CustomTaskbar::ShowFallbackTrayAppMenu(const TrayAppIcon& copy, POINT scree
                              if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
                          }});
     }
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
@@ -804,7 +813,9 @@ void CustomTaskbar::Enable() {
     RegisterAppBar();
     RefreshRunningApps();
     RefreshSystemTrayIcons();
+    RefreshAudioBrightnessState();
     RefreshResourceStats();
+    m_lastStatsTick = GetTickCount64();
     SetTimer(m_hwnd, kTimerTaskbarRefresh, 400, nullptr);
     m_autoHideShown = true;
     m_autoHideLeaveTick = GetTickCount();
@@ -814,8 +825,11 @@ void CustomTaskbar::Enable() {
 
 void CustomTaskbar::Disable() {
     m_active = false;
+    UiTooltip::Instance().Hide(m_hwnd);
+    UiTooltip::Instance().Hide(m_overflowHwnd);
     CancelDrag();
     HideTrayOverflowPopup();
+    VolumeMixerPopup::Instance().Hide();
     ShutdownGpuMonitor();
     m_stats.hasCpuSample = false;
     m_stats.hasNetSample = false;
@@ -955,6 +969,12 @@ void CustomTaskbar::RefreshRunningApps() {
     });
 
     m_apps = std::move(next);
+}
+
+void CustomTaskbar::RefreshAudioBrightnessState() {
+    m_cachedVolPct = SystemMedia::GetVolumePercent();
+    m_cachedMuted = SystemMedia::IsMuted();
+    m_cachedBriPct = SystemMedia::GetBrightnessPercent();
 }
 
 void CustomTaskbar::ShutdownGpuMonitor() {
@@ -1246,7 +1266,7 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
             size_t dot = label.rfind(L'.');
             if (dot != std::wstring::npos && dot > 0) label = label.substr(0, dot);
         }
-        if (label.empty()) label = L"Uygulama";
+        if (label.empty()) label = Loc(L"App", L"Uygulama");
 
         bool isPromoted = promotedByExe[low] || (live.pid == GetCurrentProcessId());
         std::wstring pinKey = !low.empty() ? low : (L"name:" + ToLowerStr(label));
@@ -1554,16 +1574,20 @@ void CustomTaskbar::ShowTrayGroupMenu(const TrayAppIcon& app, POINT screenPt) {
                          [this, copy, n]() { SetTrayAppGroup(copy, n); }});
     }
     if (!m_trayGroupNames.empty()) items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Yeni Grup...", L"", L"\uE710", false, false, false, true, [this, copy]() {
+    items.push_back({Loc(L"New Group...", L"Yeni Grup..."), L"", L"\uE710", false, false, false, true, [this, copy]() {
         std::wstring name;
-        if (DarkInputDialog::Show(m_overflowHwnd, L"Yeni Grup", L"Grup adı:", L"", name) && !name.empty()) {
+        if (DarkInputDialog::Show(m_overflowHwnd, Loc(L"New Group", L"Yeni Grup"),
+                                  Loc(L"Group name:", L"Grup adı:"), L"", name) && !name.empty()) {
             SetTrayAppGroup(copy, name);
         }
     }});
     if (!cur.empty()) {
-        items.push_back({L"Gruptan Çıkar", L"", L"\uE711", false, false, true, true,
+        items.push_back({Loc(L"Remove from Group", L"Gruptan Çıkar"), L"", L"\uE711", false, false, true, true,
                          [this, copy]() { SetTrayAppGroup(copy, L""); }});
     }
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
@@ -1686,6 +1710,7 @@ bool CustomTaskbar::IsOverflowVisible() const {
 }
 
 void CustomTaskbar::HideTrayOverflowPopup() {
+    UiTooltip::Instance().Hide(m_overflowHwnd);
     m_overflowAutoOpenedForDrag = false;
     m_overflowContextMenuOpen = false;
     m_overflowHoverIdx = -1;
@@ -1744,36 +1769,53 @@ void CustomTaskbar::UpdateOverflowLayout() {
         rows = (count + cols - 1) / cols;
     }
 
-    constexpr float kHeaderH = 20.0f;
+    constexpr float kLineW      = 2.0f;
+    constexpr float kLineGap    = 6.0f;
+    constexpr float kGroupGap   = 8.0f;
+    constexpr float kLineInsetY = 6.0f;
     bool anyGroup = false;
     for (const auto& a : m_overflowApps) if (!GetTrayGroup(a).empty()) { anyGroup = true; break; }
 
+    float lineGutter = anyGroup ? (kLineW + kLineGap) : 0.0f;
     float curY = kPad;
     if (anyGroup) {
         cols = std::max(cols, 4);
         std::wstring curGroup = L"\x01";
         int posInGroup = 0;
         bool rowOpen = false;
+        float groupStartY = curY;
+        float groupBottomY = curY;
         for (int i = 0; i < count; ++i) {
             std::wstring g = GetTrayGroup(m_overflowApps[i]);
             if (g != curGroup) {
-                if (rowOpen) curY += kCellSz + kGap;
+                if (rowOpen) {
+                    if (!curGroup.empty()) {
+                        m_overflowHeaders.push_back({curGroup, D2D1::RectF(kPad, groupStartY + kLineInsetY, kPad + kLineW, groupBottomY - kLineInsetY)});
+                    }
+                    curY += kCellSz + kGroupGap;
+                }
                 curGroup = g;
                 posInGroup = 0;
                 rowOpen = false;
-                if (!g.empty()) {
-                    m_overflowHeaders.push_back({g, D2D1::RectF(kPad, curY, kPad + cols * (kCellSz + kGap) - kGap, curY + kHeaderH)});
-                    curY += kHeaderH + 2.0f;
-                }
+                groupStartY = curY;
+                groupBottomY = curY + kCellSz;
             }
             int col = posInGroup % cols;
-            if (col == 0 && posInGroup > 0) curY += kCellSz + kGap;
-            float x = kPad + col * (kCellSz + kGap);
+            if (col == 0 && posInGroup > 0) {
+                curY += kCellSz + kGap;
+                groupBottomY = curY + kCellSz;
+            }
+            float x = kPad + lineGutter + col * (kCellSz + kGap);
             m_overflowApps[i].rect = D2D1::RectF(x, curY, x + kCellSz, curY + kCellSz);
             rowOpen = true;
             ++posInGroup;
         }
-        if (rowOpen) curY += kCellSz;
+        if (rowOpen) {
+            if (!curGroup.empty()) {
+                m_overflowHeaders.push_back({curGroup, D2D1::RectF(kPad, groupStartY + kLineInsetY, kPad + kLineW, groupBottomY - kLineInsetY)});
+            }
+            curY += kCellSz;
+        }
     } else {
         for (int i = 0; i < count; ++i) {
             int col = i % cols;
@@ -1785,7 +1827,7 @@ void CustomTaskbar::UpdateOverflowLayout() {
         curY = kPad + rows * kCellSz + std::max(0, rows - 1) * kGap;
     }
 
-    float dipW = kPad * 2.0f + cols * kCellSz + std::max(0, cols - 1) * kGap;
+    float dipW = kPad * 2.0f + lineGutter + cols * kCellSz + std::max(0, cols - 1) * kGap;
     float dipH = curY + kPad;
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
@@ -1859,9 +1901,11 @@ void CustomTaskbar::PaintOverflow() {
         return;
     }
 
-    for (const auto& [gname, hr] : m_overflowHeaders) {
-        m_overflowD2d.DrawTextStr(gname, hr, m_overflowD2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_LEADING);
-        m_overflowD2d.DrawLine(hr.left, hr.bottom, hr.right, hr.bottom, Theme::BorderSubtle, 1.0f);
+    COLORREF lc = AppConfig::Instance().taskbarTrayGroupLineColor;
+    D2D1_COLOR_F lineCol = D2D1::ColorF(GetRValue(lc) / 255.0f, GetGValue(lc) / 255.0f, GetBValue(lc) / 255.0f, 0.92f);
+    for (const auto& [gname, lr] : m_overflowHeaders) {
+        (void)gname;
+        m_overflowD2d.FillRoundRect(lr, 1.0f, lineCol);
     }
 
     std::wstring draggedKey = (m_dragActive && m_dragFromOverflow) ? MakeTrayAppKey(m_dragApp) : L"";
@@ -2066,6 +2110,7 @@ LRESULT CALLBACK CustomTaskbar::OverflowWndProc(HWND hwnd, UINT msg, WPARAM wPar
         ClientToScreen(hwnd, &sp);
 
         if (self->m_dragPending && self->m_dragFromOverflow) {
+            UiTooltip::Instance().Hide(hwnd);
             int dx = std::abs(sp.x - self->m_dragStartScreenPt.x);
             int dy = std::abs(sp.y - self->m_dragStartScreenPt.y);
             if (!self->m_dragActive && (dx >= 6 || dy >= 6)) {
@@ -2100,10 +2145,16 @@ LRESULT CALLBACK CustomTaskbar::OverflowWndProc(HWND hwnd, UINT msg, WPARAM wPar
             self->m_overflowHoverIdx = hov;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (hov >= 0 && hov < static_cast<int>(self->m_overflowApps.size())) {
+            UiTooltip::Instance().Update(hwnd, self->m_overflowApps[hov].name, self->m_overflowApps[hov].rect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_overflowTrackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
         if (self->m_overflowHoverIdx != -1) {
             self->m_overflowHoverIdx = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -2176,6 +2227,17 @@ LRESULT CALLBACK CustomTaskbar::OverflowWndProc(HWND hwnd, UINT msg, WPARAM wPar
                 return 0;
             }
         }
+        self->m_overflowContextMenuOpen = true;
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Refresh System Tray", L"Sistem Tepsisini Yenile"), L"", L"\uE72C", false, false, false, true,
+                         [self]() {
+                             self->RefreshSystemTrayIcons();
+                             if (self->m_hwnd) InvalidateRect(self->m_hwnd, nullptr, FALSE);
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(sp, std::move(items));
         return 0;
     }
     case WM_CAPTURECHANGED:
@@ -2253,6 +2315,10 @@ void CustomTaskbar::Paint() {
     // 2. RIGHT ZONE (Clock on far right, Gray Tray Icons to the left of Clock)
     float rx = sz.width - 10.0f;
     m_clockRect = D2D1::RectF(0, 0, 0, 0);
+    m_notifBadgeRect = D2D1::RectF(0, 0, 0, 0);
+    int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
+    bool showBadge = cfg.taskbarShowNotifBadge && unread > 0;
+
     if (cfg.taskbarShowClock) {
         SYSTEMTIME st{};
         GetLocalTime(&st);
@@ -2272,10 +2338,9 @@ void CustomTaskbar::Paint() {
             return tm.widthIncludingTrailingWhitespace;
         };
 
-        int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
         float textW = std::max(measureTextW(timeBuf, m_d2d.FontHeading()),
                                measureTextW(dateBuf, m_d2d.FontSmall()));
-        float badgeExtra = unread > 0 ? 22.0f : 0.0f;
+        float badgeExtra = showBadge ? 22.0f : 0.0f;
         float clockW = (textW > 1.0f ? std::ceil(textW) : 56.0f) + 12.0f + badgeExtra;
         m_clockRect = D2D1::RectF(rx - clockW, 4.0f, rx, h - 4.0f);
         if (m_hoverClock) m_d2d.FillRoundRect(m_clockRect, 7.0f, Theme::BgHover);
@@ -2285,7 +2350,7 @@ void CustomTaskbar::Paint() {
         m_d2d.DrawTextStr(dateBuf, D2D1::RectF(m_clockRect.left, h * 0.48f, m_clockRect.right - 6.0f, m_clockRect.bottom - 1.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        if (unread > 0) {
+        if (showBadge) {
             std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
             D2D1_RECT_F badgeR = D2D1::RectF(m_clockRect.left + 4.0f, m_clockRect.top + 4.0f,
                                              m_clockRect.left + 22.0f, m_clockRect.top + 20.0f);
@@ -2294,26 +2359,81 @@ void CustomTaskbar::Paint() {
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
         rx -= (clockW + 4.0f);
+    } else if (showBadge) {
+        std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
+        float bw = 26.0f;
+        m_notifBadgeRect = D2D1::RectF(rx - bw, (h - 26.0f) * 0.5f, rx, (h + 26.0f) * 0.5f);
+        if (m_hoverNotifBadge) m_d2d.FillRoundRect(m_notifBadgeRect, 6.0f, Theme::BgHover);
+        D2D1_RECT_F badgeR = D2D1::RectF(m_notifBadgeRect.left + 4.0f, m_notifBadgeRect.top + 5.0f,
+                                         m_notifBadgeRect.right - 4.0f, m_notifBadgeRect.bottom - 5.0f);
+        m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
+        m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        rx -= (bw + 4.0f);
     }
 
-    for (int i = 0; i < 4; ++i) m_trayBtns[i] = D2D1::RectF(0, 0, 0, 0);
+    for (int i = 0; i < 3; ++i) m_trayBtns[i] = D2D1::RectF(0, 0, 0, 0);
     m_chevronRect = D2D1::RectF(0, 0, 0, 0);
-    if (cfg.taskbarShowTrayIcons) {
-        // Gray monochrome status/tray icons to the left of Clock: Settings, Monitor, Brightness, Volume
-        const wchar_t* trayGlyphs[4] = {L"\uE767", L"\uE706", L"\uE7F4", L"\uE713"};
-        for (int i = 3; i >= 0; --i) {
+    {
+        // Individual status/tray icons: [0]=Volume, [1]=Display (merged Brightness+Monitor), [2]=Settings
+        bool trayVisible[3] = {
+            cfg.taskbarShowVolume,
+            cfg.taskbarShowDisplay,
+            cfg.taskbarShowSettings
+        };
+        const wchar_t* volGlyph = L"\uE767";
+        if (m_cachedMuted || m_cachedVolPct <= 0) volGlyph = L"\uE74F";
+        else if (m_cachedVolPct < 33) volGlyph = L"\uE993";
+        else if (m_cachedVolPct < 66) volGlyph = L"\uE994";
+
+        bool anyStatusBtn = false;
+        for (int i = 2; i >= 0; --i) {
+            if (!trayVisible[i]) continue;
+            anyStatusBtn = true;
             float tw = 30.0f;
             m_trayBtns[i] = D2D1::RectF(rx - tw, (h - 30.0f) * 0.5f, rx, (h + 30.0f) * 0.5f);
             if (m_hoverTrayIdx == i) m_d2d.FillRoundRect(m_trayBtns[i], 6.0f, Theme::BgHover);
-            m_d2d.DrawTextStr(trayGlyphs[i], m_trayBtns[i], m_d2d.FontIcon(),
-                              m_hoverTrayIdx == i ? Theme::TextPrimary : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            if (i == 0) {
+                D2D1_COLOR_F col = m_cachedMuted ? Theme::Danger
+                                                 : (m_hoverTrayIdx == 0 ? Theme::TextPrimary : Theme::TextSecondary);
+                m_d2d.DrawTextStr(volGlyph, m_trayBtns[i], m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else if (i == 1) {
+                // Merged Monitor + Brightness icon: color brightness + mini brightness bar inside the monitor screen
+                float bf = static_cast<float>(std::clamp(m_cachedBriPct, 0, 100)) / 100.0f;
+                D2D1_COLOR_F monCol = Theme::TextSecondary;
+                if (m_hoverTrayIdx == 1 || bf >= 0.7f) monCol = Theme::TextPrimary;
+                else if (bf <= 0.1f) monCol = Theme::TextMuted;
+
+                m_d2d.DrawTextStr(L"\uE7F4", m_trayBtns[i], m_d2d.FontIcon(), monCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                // Crisp brightness level bar inside monitor screen area
+                float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
+                float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
+                float barW = 10.0f;
+                float barL = cx - barW * 0.5f;
+                float barT = cy - 2.5f;
+                float barB = cy + 0.5f;
+                m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + barW, barB), 1.0f, Theme::BgSelected);
+                if (bf > 0.01f) {
+                    float fillW = std::max(2.0f, barW * bf);
+                    D2D1_COLOR_F fillCol = (bf >= 0.7f) ? Theme::AccentHover : Theme::TextSecondary;
+                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fillW, barB), 1.0f, fillCol);
+                }
+            } else {
+                m_d2d.DrawTextStr(L"\uE713", m_trayBtns[i], m_d2d.FontIcon(),
+                                  m_hoverTrayIdx == i ? Theme::TextPrimary : Theme::TextSecondary,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
             rx -= (tw + 3.0f);
         }
 
-        // Subtle divider before Background/Tray App Icons area
-        rx -= 4.0f;
-        m_d2d.DrawLine(rx, 10.0f, rx, h - 10.0f, Theme::BorderSubtle, 1.0f);
-        rx -= 6.0f;
+        if (cfg.taskbarShowTrayIcons) {
+            if (anyStatusBtn) {
+                rx -= 4.0f;
+                m_d2d.DrawLine(rx, 10.0f, rx, h - 10.0f, Theme::BorderSubtle, 1.0f);
+                rx -= 6.0f;
+            }
 
         // Show promoted (pinned) Windows System Tray icons directly on the taskbar
         std::vector<int> promotedIndices;
@@ -2364,6 +2484,7 @@ void CustomTaskbar::Paint() {
                           (m_hoverChevron || chevDropHighlight || IsOverflowVisible()) ? Theme::TextPrimary : Theme::TextSecondary,
                           DWRITE_TEXT_ALIGNMENT_CENTER);
         rx -= (chevW + 6.0f);
+        }
     }
 
     // 2B. RESOURCE USAGE INDICATORS (CPU / RAM / GPU / NET)
@@ -2375,16 +2496,9 @@ void CustomTaskbar::Paint() {
             return Theme::TextPrimary;
         };
         auto fmtRate = [](double bps) -> std::wstring {
-            wchar_t buf[24];
-            if (bps >= 1024.0 * 1024.0 * 1024.0) {
-                swprintf_s(buf, L"%.1fG", bps / (1024.0 * 1024.0 * 1024.0));
-            } else if (bps >= 1024.0 * 1024.0) {
-                swprintf_s(buf, L"%.1fM", bps / (1024.0 * 1024.0));
-            } else if (bps >= 1024.0) {
-                swprintf_s(buf, L"%.0fK", bps / 1024.0);
-            } else {
-                swprintf_s(buf, L"0K");
-            }
+            wchar_t buf[32];
+            double kbps = (bps > 0.0) ? (bps / 1024.0) : 0.0;
+            swprintf_s(buf, L"%.0f KB", kbps);
             return buf;
         };
 
@@ -2405,7 +2519,8 @@ void CustomTaskbar::Paint() {
         }
         if (cfg.taskbarShowNet) {
             std::wstring netStr = L"↓" + fmtRate(m_stats.netDownBps) + L" ↑" + fmtRate(m_stats.netUpBps);
-            chips.push_back({netStr, Theme::CodeColor, 108.0f});
+            float netW = std::max(108.0f, static_cast<float>(netStr.size()) * 7.2f + 12.0f);
+            chips.push_back({netStr, Theme::CodeColor, netW});
         }
 
         if (!chips.empty()) {
@@ -2507,7 +2622,8 @@ TaskbarZone CustomTaskbar::GetZoneForX(float x) const {
 bool CustomTaskbar::IsPointOnTaskbarItem(float x, float y) const {
     for (int i = 0; i < 3; ++i) if (PtIn(m_leftBtns[i], x, y)) return true;
     if (PtIn(m_chevronRect, x, y)) return true;
-    for (int i = 0; i < 4; ++i) if (PtIn(m_trayBtns[i], x, y)) return true;
+    for (int i = 0; i < 3; ++i) if (PtIn(m_trayBtns[i], x, y)) return true;
+    if (PtIn(m_notifBadgeRect, x, y)) return true;
     if (PtIn(m_statsRect, x, y)) return true;
     if (PtIn(m_clockRect, x, y)) return true;
     for (const auto& t : m_trayApps) if (PtIn(t.rect, x, y)) return true;
@@ -2521,15 +2637,19 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
     case TaskbarActionType::DefaultMenu:
         return false;
     case TaskbarActionType::VolumeUp:
-        SystemMedia::AdjustVolume(5);
+        m_cachedVolPct = SystemMedia::AdjustVolume(5);
+        m_cachedMuted = false;
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
         return true;
     case TaskbarActionType::VolumeDown:
-        SystemMedia::AdjustVolume(-5);
+        m_cachedVolPct = SystemMedia::AdjustVolume(-5);
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
         return true;
     case TaskbarActionType::VolumeMute:
-        SystemMedia::ToggleMute();
+        m_cachedMuted = SystemMedia::ToggleMute();
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
         return true;
     case TaskbarActionType::MediaPlayPause:
@@ -2551,11 +2671,13 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
         MediaFlyout::Instance().ShowVolume();
         return true;
     case TaskbarActionType::BrightnessUp:
-        SystemMedia::AdjustBrightness(10);
+        m_cachedBriPct = SystemMedia::AdjustBrightness(10);
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowBrightness();
         return true;
     case TaskbarActionType::BrightnessDown:
-        SystemMedia::AdjustBrightness(-10);
+        m_cachedBriPct = SystemMedia::AdjustBrightness(-10);
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowBrightness();
         return true;
     case TaskbarActionType::ShowBrightnessFlyout:
@@ -2641,13 +2763,13 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
 void CustomTaskbar::ShowClockContextMenu(POINT screenPt) {
     std::vector<DarkMenuItem> items;
     if (AppConfig::Instance().notificationsEnabled) {
-        items.push_back({L"Bildirim Merkezini Aç", L"Win+N", L"\uEA8F", false, true, false, true,
+        items.push_back({Loc(L"Open Notification Center", L"Bildirim Merkezini Aç"), L"Win+N", L"\uEA8F", false, true, false, true,
                          []() { NotificationCenter::Instance().Toggle(); }});
         items.push_back(DarkMenuItem::Separator());
     }
-    items.push_back({L"Tarih ve Saat Ayarları", L"", L"\uE823", false, false, false, true,
+    items.push_back({Loc(L"Date & Time Settings", L"Tarih ve Saat Ayarları"), L"", L"\uE823", false, false, false, true,
                      []() { WinUtils::OpenWithDefaultApp(L"ms-settings:dateandtime"); }});
-    items.push_back({L"Tarih ve Saati Kopyala", L"", L"\uE8C8", false, false, false, true,
+    items.push_back({Loc(L"Copy Date & Time", L"Tarih ve Saati Kopyala"), L"", L"\uE8C8", false, false, false, true,
                      []() {
                          SYSTEMTIME st{};
                          GetLocalTime(&st);
@@ -2656,21 +2778,25 @@ void CustomTaskbar::ShowClockContextMenu(POINT screenPt) {
                          WinUtils::CopyTextToClipboard(buf);
                      }});
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Medya Kontrolünü Göster", L"", L"\uE8D6", false, false, false, true,
+    items.push_back({Loc(L"Show Media Controls", L"Medya Kontrolünü Göster"), L"", L"\uE8D6", false, false, false, true,
                      []() { MediaFlyout::Instance().ShowMedia(); }});
-    items.push_back({L"Masaüstünü Göster", L"Win+D", L"\uE8FC", false, false, false, true,
+    items.push_back({Loc(L"Show Desktop", L"Masaüstünü Göster"), L"Win+D", L"\uE8FC", false, false, false, true,
                      []() { ShowDesktopToggle(); }});
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Notifications); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
 void CustomTaskbar::ShowEmptyAreaContextMenu(POINT screenPt) {
     std::vector<DarkMenuItem> items;
-    items.push_back({L"Kontrol Merkezi (Taskbar Ayarları)", L"", L"\uE713", false, true, false, true, m_onControlCenter});
-    items.push_back({L"Monitör Düzeni...", L"", L"\uE7F4", false, false, false, true,
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+    items.push_back({Loc(L"Monitor Layout...", L"Monitör Düzeni..."), L"", L"\uE7F4", false, false, false, true,
                      [screenPt]() { MonitorSwitcher::ShowQuickMenu(screenPt); }});
-    items.push_back({L"Görev Yöneticisi", L"", L"\uE9D9", false, false, false, true,
+    items.push_back({Loc(L"Task Manager", L"Görev Yöneticisi"), L"", L"\uE9D9", false, false, false, true,
                      []() { WinUtils::OpenWithDefaultApp(L"taskmgr.exe"); }});
-    items.push_back({L"Masaüstünü Göster", L"Win+D", L"\uE8FC", false, false, false, true,
+    items.push_back({Loc(L"Show Desktop", L"Masaüstünü Göster"), L"Win+D", L"\uE8FC", false, false, false, true,
                      []() { ShowDesktopToggle(); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
@@ -2698,13 +2824,24 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
         }
     }
 
-    if (PtIn(m_trayBtns[0], x, y)) { MediaFlyout::Instance().ShowVolume(); return; }
-    if (PtIn(m_trayBtns[1], x, y)) { MediaFlyout::Instance().ShowBrightness(); return; }
-    if (PtIn(m_trayBtns[2], x, y)) {
-        MonitorSwitcher::ShowQuickMenu(screenPt);
+    if (PtIn(m_trayBtns[0], x, y)) {
+        m_cachedMuted = SystemMedia::ToggleMute();
+        m_cachedVolPct = SystemMedia::GetVolumePercent();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        MediaFlyout::Instance().ShowVolume();
         return;
     }
-    if (PtIn(m_trayBtns[3], x, y)) { if (m_onControlCenter) m_onControlCenter(); return; }
+    if (PtIn(m_trayBtns[1], x, y)) {
+        int cur = SystemMedia::GetBrightnessPercent();
+        int next = (cur >= 50) ? 0 : 100;
+        SystemMedia::SetBrightnessPercent(next);
+        m_cachedBriPct = next;
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        MediaFlyout::Instance().ShowBrightness();
+        return;
+    }
+    if (PtIn(m_trayBtns[2], x, y)) { if (m_onControlCenter) m_onControlCenter(); return; }
+    if (PtIn(m_notifBadgeRect, x, y)) { NotificationCenter::Instance().Toggle(); return; }
 
     if (PtIn(m_statsRect, x, y)) {
         WinUtils::OpenWithDefaultApp(L"taskmgr.exe");
@@ -2755,8 +2892,14 @@ void CustomTaskbar::HandleMiddleClick(float x, float y, POINT screenPt) {
         }
     }
     if (PtIn(m_trayBtns[0], x, y)) {
-        SystemMedia::ToggleMute();
+        m_cachedMuted = SystemMedia::ToggleMute();
+        m_cachedVolPct = SystemMedia::GetVolumePercent();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
+        return;
+    }
+    if (PtIn(m_trayBtns[1], x, y)) {
+        MediaFlyout::Instance().ShowBrightness();
         return;
     }
     if (IsPointOnTaskbarItem(x, y)) return;
@@ -2775,23 +2918,26 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
             HWND target = app.hwnd;
             bool isTop = (GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             std::vector<DarkMenuItem> items;
-            items.push_back({L"Öne Getir", L"", L"\uE8A7", false, true, false, true, [target]() {
+            items.push_back({Loc(L"Bring to Front", L"Öne Getir"), L"", L"\uE8A7", false, true, false, true, [target]() {
                 if (IsIconic(target)) ShowWindowAsync(target, SW_RESTORE);
                 SetForegroundWindow(target);
             }});
-            items.push_back({IsZoomed(target) ? L"Geri Yükle" : L"Büyüt", L"", L"\uE922", false, false, false, true, [target]() {
+            items.push_back({IsZoomed(target) ? Loc(L"Restore", L"Geri Yükle") : Loc(L"Maximize", L"Büyüt"), L"", L"\uE922", false, false, false, true, [target]() {
                 ShowWindowAsync(target, IsZoomed(target) ? SW_RESTORE : SW_MAXIMIZE);
             }});
-            items.push_back({L"Küçült", L"", L"\uE921", false, false, false, true, [target]() {
+            items.push_back({Loc(L"Minimize", L"Küçült"), L"", L"\uE921", false, false, false, true, [target]() {
                 ShowWindowAsync(target, SW_MINIMIZE);
             }});
-            items.push_back({isTop ? L"✓ Her Zaman Üstte" : L"Her Zaman Üstte", L"", L"\uE718", false, false, false, true, [target, isTop]() {
+            items.push_back({isTop ? Loc(L"✓ Always on Top", L"✓ Her Zaman Üstte") : Loc(L"Always on Top", L"Her Zaman Üstte"), L"", L"\uE718", false, false, false, true, [target, isTop]() {
                 SetWindowPos(target, isTop ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }});
             items.push_back(DarkMenuItem::Separator());
-            items.push_back({L"Kapat", L"Orta Tık", L"\uE8BB", false, false, true, true, [target]() {
+            items.push_back({Loc(L"Close", L"Kapat"), Loc(L"Middle Click", L"Orta Tık"), L"\uE8BB", false, false, true, true, [target]() {
                 PostMessageW(target, WM_CLOSE, 0, 0);
             }});
+            items.push_back(DarkMenuItem::Separator());
+            items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                             []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
             DarkContextMenu::Instance().Show(screenPt, std::move(items));
             return;
         }
@@ -2810,93 +2956,133 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     // 3. Tray overflow chevron (^)
     if (PtIn(m_chevronRect, x, y)) {
         std::vector<DarkMenuItem> items;
-        items.push_back({L"Gizli Simgeleri Göster", L"", L"\uE70E", false, true, false, true,
+        items.push_back({Loc(L"Show Hidden Icons", L"Gizli Simgeleri Göster"), L"", L"\uE70E", false, true, false, true,
                          [this]() { ShowTrayOverflowPopup(false); }});
-        items.push_back({L"Sistem Tepsisini Yenile", L"", L"\uE72C", false, false, false, true,
+        items.push_back({Loc(L"Refresh System Tray", L"Sistem Tepsisini Yenile"), L"", L"\uE72C", false, false, false, true,
                          [this]() {
                              RefreshSystemTrayIcons();
                              if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
                          }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Görev Çubuğu Ayarları", L"", L"\uE713", false, false, false, true,
+        items.push_back({Loc(L"Taskbar Settings", L"Görev Çubuğu Ayarları"), L"", L"\uE713", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"ms-settings:taskbar"); }});
-        DarkContextMenu::Instance().Show(screenPt, std::move(items));
-        return;
-    }
-
-    // 4. Volume tray icon
-    if (PtIn(m_trayBtns[0], x, y)) {
-        bool muted = SystemMedia::IsMuted();
-        int vol = SystemMedia::GetVolumePercent();
-        std::vector<DarkMenuItem> items;
-        items.push_back({L"Ses Kontrolü (%" + std::to_wstring(vol) + L")", L"", L"\uE767", false, true, false, true,
-                         []() { MediaFlyout::Instance().ShowVolume(); }});
-        items.push_back({muted ? L"Sesi Aç" : L"Sesi Kapat", L"Orta Tık", muted ? L"\uE767" : L"\uE74F", false, false, false, true,
-                         []() {
-                             SystemMedia::ToggleMute();
-                             MediaFlyout::Instance().ShowVolume();
-                         }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Ses Karıştırıcısı", L"", L"\uE9E9", false, false, false, true,
-                         []() { WinUtils::OpenWithDefaultApp(L"ms-settings:apps-volume"); }});
-        items.push_back({L"Ses Ayarları", L"", L"\uE713", false, false, false, true,
-                         []() { WinUtils::OpenWithDefaultApp(L"ms-settings:sound"); }});
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         return;
     }
 
-    // 5. Brightness tray icon
+    // 4. Volume tray icon -> Right click opens per-app dark Volume Mixer popup
+    if (PtIn(m_trayBtns[0], x, y)) {
+        POINT anchor = screenPt;
+        if (m_hwnd) {
+            RECT wr{};
+            GetWindowRect(m_hwnd, &wr);
+            float scale = WinUtils::GetDpiScale(m_hwnd);
+            anchor.x = wr.left + WinUtils::Scale(static_cast<int>((m_trayBtns[0].left + m_trayBtns[0].right) * 0.5f), scale);
+            anchor.y = wr.top;
+        }
+        VolumeMixerPopup::Instance().Toggle(anchor, [this]() {
+            RefreshAudioBrightnessState();
+            if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+        });
+        return;
+    }
+
+    // 5. Merged Display (Brightness + Monitor) tray icon -> combined right-click menu
     if (PtIn(m_trayBtns[1], x, y)) {
         int bri = SystemMedia::GetBrightnessPercent();
+        m_cachedBriPct = bri;
+        auto setBri = [this](int val) {
+            SystemMedia::SetBrightnessPercent(val);
+            m_cachedBriPct = val;
+            if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+            MediaFlyout::Instance().ShowBrightness();
+        };
         std::vector<DarkMenuItem> items;
-        items.push_back({L"Parlaklık Kontrolü (%" + std::to_wstring(bri) + L")", L"", L"\uE706", false, true, false, true,
+        items.push_back({std::wstring(Loc(L"Brightness Control (", L"Parlaklık Kontrolü (%")) + std::to_wstring(bri) + Loc(L"%)", L")"),
+                         Loc(L"Left Click: Min/Max", L"Sol Tık: Min/Max"), L"\uE706", false, true, false, true,
                          []() { MediaFlyout::Instance().ShowBrightness(); }});
-        items.push_back({L"Parlaklık: %25", L"", L"\uE706", false, false, false, true,
-                         []() { SystemMedia::SetBrightnessPercent(25); MediaFlyout::Instance().ShowBrightness(); }});
-        items.push_back({L"Parlaklık: %50", L"", L"\uE706", false, false, false, true,
-                         []() { SystemMedia::SetBrightnessPercent(50); MediaFlyout::Instance().ShowBrightness(); }});
-        items.push_back({L"Parlaklık: %75", L"", L"\uE706", false, false, false, true,
-                         []() { SystemMedia::SetBrightnessPercent(75); MediaFlyout::Instance().ShowBrightness(); }});
-        items.push_back({L"Parlaklık: %100", L"", L"\uE706", false, false, false, true,
-                         []() { SystemMedia::SetBrightnessPercent(100); MediaFlyout::Instance().ShowBrightness(); }});
+        items.push_back({Loc(L"Brightness: 0% (Min)", L"Parlaklık: %0 (Min)"), L"", L"\uE706", false, bri == 0, false, true, [setBri]() { setBri(0); }});
+        items.push_back({Loc(L"Brightness: 25%", L"Parlaklık: %25"), L"", L"\uE706", false, (bri > 0 && bri <= 35), false, true, [setBri]() { setBri(25); }});
+        items.push_back({Loc(L"Brightness: 50%", L"Parlaklık: %50"), L"", L"\uE706", false, (bri > 35 && bri <= 62), false, true, [setBri]() { setBri(50); }});
+        items.push_back({Loc(L"Brightness: 75%", L"Parlaklık: %75"), L"", L"\uE706", false, (bri > 62 && bri < 95), false, true, [setBri]() { setBri(75); }});
+        items.push_back({Loc(L"Brightness: 100% (Max)", L"Parlaklık: %100 (Max)"), L"", L"\uE706", false, bri >= 95, false, true, [setBri]() { setBri(100); }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Gece Işığı Ayarları", L"", L"\uE708", false, false, false, true,
-                         []() { WinUtils::OpenWithDefaultApp(L"ms-settings:nightlight"); }});
-        items.push_back({L"Ekran Ayarları", L"", L"\uE7F4", false, false, false, true,
-                         []() { WinUtils::OpenWithDefaultApp(L"ms-settings:display"); }});
-        DarkContextMenu::Instance().Show(screenPt, std::move(items));
-        return;
-    }
-
-    // 6. Monitor tray icon
-    if (PtIn(m_trayBtns[2], x, y)) {
-        std::vector<DarkMenuItem> items;
-        items.push_back({L"Yalnızca PC Ekranı", L"Ctrl+Alt+1", L"\uE7F4", false, false, false, true,
+        items.push_back({Loc(L"PC Screen Only", L"Yalnızca PC Ekranı"), L"Ctrl+Alt+1", L"\uE7F4", false, false, false, true,
                          []() { MonitorSwitcher::ApplyTopology(MonitorTopology::Internal, true); }});
-        items.push_back({L"Yinele (Çoğalt)", L"Ctrl+Alt+2", L"\uE7F4", false, false, false, true,
+        items.push_back({Loc(L"Duplicate", L"Yinele (Çoğalt)"), L"Ctrl+Alt+2", L"\uE7F4", false, false, false, true,
                          []() { MonitorSwitcher::ApplyTopology(MonitorTopology::Clone, true); }});
-        items.push_back({L"Genişlet", L"Ctrl+Alt+3", L"\uE7F4", false, true, false, true,
+        items.push_back({Loc(L"Extend", L"Genişlet"), L"Ctrl+Alt+3", L"\uE7F4", false, false, false, true,
                          []() { MonitorSwitcher::ApplyTopology(MonitorTopology::Extend, true); }});
-        items.push_back({L"Yalnızca İkinci Ekran", L"Ctrl+Alt+4", L"\uE7F4", false, false, false, true,
+        items.push_back({Loc(L"Second Screen Only", L"Yalnızca İkinci Ekran"), L"Ctrl+Alt+4", L"\uE7F4", false, false, false, true,
                          []() { MonitorSwitcher::ApplyTopology(MonitorTopology::External, true); }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Ekran Ayarları", L"", L"\uE713", false, false, false, true,
+        items.push_back({Loc(L"Night Light Settings", L"Gece Işığı Ayarları"), L"", L"\uE708", false, false, false, true,
+                         []() { WinUtils::OpenWithDefaultApp(L"ms-settings:nightlight"); }});
+        items.push_back({Loc(L"Display Settings", L"Ekran Ayarları"), L"", L"\uE713", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"ms-settings:display"); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::MediaMonitor); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         return;
     }
 
-    // 7. Settings / Control Center tray icon
-    if (PtIn(m_trayBtns[3], x, y)) {
+    // 6. Settings / Control Center tray icon
+    if (PtIn(m_trayBtns[2], x, y)) {
         std::vector<DarkMenuItem> items;
-        items.push_back({L"Kontrol Merkezini Aç", L"", L"\uE713", false, true, false, true, m_onControlCenter});
-        items.push_back({L"Windows Ayarları", L"Win+I", L"\uE713", false, false, false, true,
+        items.push_back({Loc(L"Open Control Center", L"Kontrol Merkezini Aç"), L"", L"\uE713", false, true, false, true, m_onControlCenter});
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        items.push_back({Loc(L"Windows Settings", L"Windows Ayarları"), L"Win+I", L"\uE713", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"ms-settings:"); }});
-        items.push_back({L"Görev Çubuğu Ayarları", L"", L"\uE75C", false, false, false, true,
+        items.push_back({Loc(L"Taskbar Settings", L"Görev Çubuğu Ayarları"), L"", L"\uE75C", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"ms-settings:taskbar"); }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Görev Yöneticisi", L"", L"\uE9D9", false, false, false, true,
+        items.push_back({Loc(L"Task Manager", L"Görev Yöneticisi"), L"", L"\uE9D9", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"taskmgr.exe"); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+
+    // 7. Start button, Explorer button, Notification badge, Stats
+    if (PtIn(m_leftBtns[0], x, y)) {
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Open Start Menu", L"Başlat Menüsünü Aç"), L"Win", L"\uE80F", false, false, false, true, m_onStart});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Start); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_leftBtns[1], x, y)) {
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Open File Explorer", L"Dosya Yöneticisini Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Explorer); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_notifBadgeRect, x, y)) {
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Open Notification Center", L"Bildirim Merkezini Aç"), L"Win+N", L"\uEA8F", false, false, false, true,
+                         []() { NotificationCenter::Instance().Toggle(); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Notifications); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_statsRect, x, y)) {
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Task Manager", L"Görev Yöneticisi"), L"", L"\uE9D9", false, false, false, true,
+                         []() { WinUtils::OpenWithDefaultApp(L"taskmgr.exe"); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         return;
     }
@@ -2964,9 +3150,17 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (self->m_fullscreenHidden) return 0;
             if (self->m_active) self->SuppressNativeTaskbar();
             self->RefreshRunningApps();
-            if (++self->m_statsRefreshCounter >= 3) { // Refresh resource stats every ~1.2s
+            if (++self->m_statsRefreshCounter >= 3) { // Refresh audio/brightness every ~1.2s
                 self->m_statsRefreshCounter = 0;
-                self->RefreshResourceStats();
+                self->RefreshAudioBrightnessState();
+            }
+            {
+                ULONGLONG nowTick = GetTickCount64();
+                ULONGLONG intervalMs = static_cast<ULONGLONG>(std::clamp(AppConfig::Instance().taskbarStatsIntervalSec, 1, 30)) * 1000ULL;
+                if (nowTick - self->m_lastStatsTick >= intervalMs) {
+                    self->m_lastStatsTick = nowTick;
+                    self->RefreshResourceStats();
+                }
             }
             if (++self->m_bgRefreshCounter >= 7) { // Refresh system tray icons every ~3s
                 self->m_bgRefreshCounter = 0;
@@ -2982,6 +3176,7 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         if (self->m_active) self->RegisterAppBar();
         return 0;
     case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
@@ -3006,6 +3201,7 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         if (self->m_active) self->SuppressNativeTaskbar();
 
         if (self->m_dragPending && !self->m_dragFromOverflow) {
+            UiTooltip::Instance().Hide(hwnd);
             POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             ClientToScreen(hwnd, &sp);
             int dx = std::abs(sp.x - self->m_dragStartScreenPt.x);
@@ -3042,25 +3238,54 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
         int hL = -1, hA = -1, hBg = -1, hT = -1;
         bool hC = PtIn(self->m_clockRect, x, y);
+        bool hNb = PtIn(self->m_notifBadgeRect, x, y);
         bool hCh = PtIn(self->m_chevronRect, x, y);
         bool hSt = PtIn(self->m_statsRect, x, y);
         for (int i = 0; i < 3; ++i) if (PtIn(self->m_leftBtns[i], x, y)) { hL = i; break; }
-        for (int i = 0; i < 4; ++i) if (PtIn(self->m_trayBtns[i], x, y)) { hT = i; break; }
+        for (int i = 0; i < 3; ++i) if (PtIn(self->m_trayBtns[i], x, y)) { hT = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_trayApps.size()); ++i) if (PtIn(self->m_trayApps[i].rect, x, y)) { hBg = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_apps.size()); ++i) if (PtIn(self->m_apps[i].rect, x, y)) { hA = i; break; }
 
         if (hL != self->m_hoverLeftBtn || hA != self->m_hoverAppIdx || hBg != self->m_hoverBgAppIdx ||
-            hCh != self->m_hoverChevron || hT != self->m_hoverTrayIdx || hC != self->m_hoverClock || hSt != self->m_hoverStats) {
+            hCh != self->m_hoverChevron || hT != self->m_hoverTrayIdx || hC != self->m_hoverClock ||
+            hNb != self->m_hoverNotifBadge || hSt != self->m_hoverStats) {
             self->m_hoverLeftBtn = hL; self->m_hoverAppIdx = hA; self->m_hoverBgAppIdx = hBg;
-            self->m_hoverChevron = hCh; self->m_hoverTrayIdx = hT; self->m_hoverClock = hC; self->m_hoverStats = hSt;
+            self->m_hoverChevron = hCh; self->m_hoverTrayIdx = hT; self->m_hoverClock = hC;
+            self->m_hoverNotifBadge = hNb; self->m_hoverStats = hSt;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hL == 0) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Start Menu", L"Başlat Menüsü"), self->m_leftBtns[0]);
+        } else if (hL == 1) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"File Explorer", L"Dosya Yöneticisi"), self->m_leftBtns[1]);
+        } else if (hT == 0) {
+            std::wstring tip = self->m_cachedMuted
+                ? Loc(L"Unmute (Muted)", L"Sesi Aç (Sessiz)")
+                : (std::wstring(Loc(L"Volume (", L"Ses (")) + std::to_wstring(self->m_cachedVolPct) + L"%)");
+            UiTooltip::Instance().Update(hwnd, tip, self->m_trayBtns[0]);
+        } else if (hT == 1) {
+            std::wstring tip = std::wstring(Loc(L"Display Brightness (", L"Ekran Parlaklığı (")) + std::to_wstring(self->m_cachedBriPct) + L"%)";
+            UiTooltip::Instance().Update(hwnd, tip, self->m_trayBtns[1]);
+        } else if (hT == 2) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Control Center", L"Kontrol Merkezi"), self->m_trayBtns[2]);
+        } else if (hCh) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Hidden Icons", L"Gizli Simgeler"), self->m_chevronRect);
+        } else if (hNb) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Notification Center", L"Bildirim Merkezi"), self->m_notifBadgeRect);
+        } else if (hBg >= 0 && hBg < static_cast<int>(self->m_trayApps.size())) {
+            UiTooltip::Instance().Update(hwnd, self->m_trayApps[hBg].name, self->m_trayApps[hBg].rect);
+        } else if (hA >= 0 && hA < static_cast<int>(self->m_apps.size())) {
+            UiTooltip::Instance().Update(hwnd, self->m_apps[hA].title, self->m_apps[hA].rect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
         self->m_hoverLeftBtn = self->m_hoverAppIdx = self->m_hoverBgAppIdx = self->m_hoverTrayIdx = -1;
-        self->m_hoverChevron = self->m_hoverClock = self->m_hoverStats = false;
+        self->m_hoverChevron = self->m_hoverClock = self->m_hoverNotifBadge = self->m_hoverStats = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDBLCLK: {
@@ -3080,6 +3305,7 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         if (self->m_dragPending && !self->m_dragFromOverflow) {
+            UiTooltip::Instance().Hide(hwnd);
             POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
             ClientToScreen(hwnd, &sp);
             bool wasDrag = self->m_dragActive;

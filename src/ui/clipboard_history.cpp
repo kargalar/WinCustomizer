@@ -1,7 +1,10 @@
 #include "ui/clipboard_history.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 
 #include <algorithm>
@@ -54,14 +57,14 @@ std::wstring ToLowerStr(const std::wstring& s) {
 
 std::wstring FormatRelativeTime(uint64_t ts) {
     uint64_t now = NowEpochSec();
-    if (ts == 0 || now <= ts) return L"Şimdi";
+    if (ts == 0 || now <= ts) return Loc(L"Just now", L"Şimdi");
     uint64_t diff = now - ts;
-    if (diff < 45) return L"Şimdi";
-    if (diff < 3600) return std::to_wstring(diff / 60) + L" dk";
-    if (diff < 86400) return std::to_wstring(diff / 3600) + L" sa";
+    if (diff < 45) return Loc(L"Just now", L"Şimdi");
+    if (diff < 3600) return std::to_wstring(diff / 60) + Loc(L"m", L" dk");
+    if (diff < 86400) return std::to_wstring(diff / 3600) + Loc(L"h", L" sa");
     uint64_t days = diff / 86400;
-    if (days == 1) return L"Dün";
-    return std::to_wstring(days) + L" gün";
+    if (days == 1) return Loc(L"Yesterday", L"Dün");
+    return std::to_wstring(days) + Loc(L"d", L" gün");
 }
 
 std::wstring MakePreviewText(const std::wstring& src) {
@@ -328,6 +331,13 @@ void ClipboardHistory::ApplyConfig() {
 }
 
 void ClipboardHistory::RefreshTheme() {
+    if (m_hwnd) {
+        SetWindowTextW(m_hwnd, Loc(L"Clipboard History", L"Pano Geçmişi"));
+    }
+    if (m_searchEdit) {
+        SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+                     reinterpret_cast<LPARAM>(Loc(L"Search clipboard...", L"Panoda ara...")));
+    }
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
@@ -827,7 +837,7 @@ void ClipboardHistory::EnsureWindow() {
 
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        L"WinCustomizer_ClipboardHistory", L"Pano Geçmişi",
+        L"WinCustomizer_ClipboardHistory", Loc(L"Clipboard History", L"Pano Geçmişi"),
         WS_POPUP,
         0, 0, 390, 530,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -851,7 +861,8 @@ void ClipboardHistory::EnsureWindow() {
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                 DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
             SendMessageW(m_searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_searchFont), TRUE);
-            SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Panoda ara..."));
+            SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
+                         reinterpret_cast<LPARAM>(Loc(L"Search clipboard...", L"Panoda ara...")));
             SetWindowSubclass(m_searchEdit, SearchEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
         }
     }
@@ -935,6 +946,7 @@ void ClipboardHistory::Show() {
 }
 
 void ClipboardHistory::Hide() {
+    UiTooltip::Instance().Hide(m_hwnd);
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
         ClearThumbnailCache();
@@ -971,16 +983,16 @@ void ClipboardHistory::Paint() {
         m_d2d.FillRoundRect(icoR, 7.0f, Theme::AccentSoft);
         m_d2d.DrawTextStr(L"\uE77F", icoR, m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        m_d2d.DrawTextStr(L"Pano Geçmişi", D2D1::RectF(pad + 34.0f, 10.0f, sz.width - 140.0f, 38.0f),
+        m_d2d.DrawTextStr(Loc(L"Clipboard History", L"Pano Geçmişi"), D2D1::RectF(pad + 34.0f, 10.0f, sz.width - 140.0f, 38.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
 
         std::wstring cntStr = std::to_wstring(m_items.size());
-        D2D1_RECT_F cntPill = D2D1::RectF(pad + 132.0f, 15.0f, pad + 162.0f, 33.0f);
+        D2D1_RECT_F cntPill = D2D1::RectF(pad + 150.0f, 15.0f, pad + 180.0f, 33.0f);
         m_d2d.FillRoundRect(cntPill, 9.0f, Theme::BgElevated);
         m_d2d.DrawTextStr(cntStr, cntPill, m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         m_clearBtnRect = D2D1::RectF(sz.width - pad - 76.0f, 11.0f, sz.width - pad, 36.0f);
-        m_d2d.DrawButton(m_clearBtnRect, L"Temizle", false, m_hoverHeaderBtn == 2, m_items.empty());
+        m_d2d.DrawButton(m_clearBtnRect, Loc(L"Clear", L"Temizle"), false, m_hoverHeaderBtn == 2, m_items.empty());
     }
 
     // SEARCH BOX
@@ -1000,13 +1012,13 @@ void ClipboardHistory::Paint() {
         bool allActive = !m_pinnedOnly;
         m_d2d.FillRoundRect(m_tabAllRect, 7.0f, allActive ? Theme::AccentSoft : (m_hoverHeaderBtn == 0 ? Theme::BgHover : Theme::BgSurface));
         m_d2d.StrokeRoundRect(m_tabAllRect, 7.0f, allActive ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(L"Tümü", m_tabAllRect, m_d2d.FontSmall(),
+        m_d2d.DrawTextStr(Loc(L"All", L"Tümü"), m_tabAllRect, m_d2d.FontSmall(),
                           allActive ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
 
         bool pinActive = m_pinnedOnly;
         m_d2d.FillRoundRect(m_tabPinnedRect, 7.0f, pinActive ? Theme::AccentSoft : (m_hoverHeaderBtn == 1 ? Theme::BgHover : Theme::BgSurface));
         m_d2d.StrokeRoundRect(m_tabPinnedRect, 7.0f, pinActive ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(L"\uE718 Sabitli", m_tabPinnedRect, m_d2d.FontSmall(),
+        m_d2d.DrawTextStr(Loc(L"\uE718 Pinned", L"\uE718 Sabitli"), m_tabPinnedRect, m_d2d.FontSmall(),
                           pinActive ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
@@ -1035,9 +1047,10 @@ void ClipboardHistory::Paint() {
         m_d2d.DrawTextStr(L"\uE77F", D2D1::RectF(pad, cy, sz.width - pad, cy + 36.0f),
                           m_d2d.FontIconLarge(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         std::wstring emptyMsg = m_pinnedOnly
-            ? L"Sabitlenmiş pano öğesi yok"
-            : (!m_searchQuery.empty() ? L"Aramayla eşleşen öğe bulunamadı"
-                                      : L"Pano geçmişi boş\nCtrl+C ile kopyaladığınız öğeler burada görünür");
+            ? Loc(L"No pinned clipboard items", L"Sabitlenmiş pano öğesi yok")
+            : (!m_searchQuery.empty() ? Loc(L"No matching items found", L"Aramayla eşleşen öğe bulunamadı")
+                                      : Loc(L"Clipboard history is empty\nItems you copy with Ctrl+C will appear here",
+                                            L"Pano geçmişi boş\nCtrl+C ile kopyaladığınız öğeler burada görünür"));
         m_d2d.DrawTextStr(emptyMsg, D2D1::RectF(pad + 12.0f, cy + 42.0f, sz.width - pad - 12.0f, cy + 90.0f),
                           m_fmtPreview ? m_fmtPreview.Get() : m_d2d.FontSmall(),
                           Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -1082,7 +1095,7 @@ void ClipboardHistory::Paint() {
                                       Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
                     std::wstring meta = FormatRelativeTime(e.timestamp) + L"  •  " +
-                                        std::to_wstring(e.text.size()) + L" karakter";
+                                        std::to_wstring(e.text.size()) + Loc(L" chars", L" karakter");
                     m_d2d.DrawTextStr(meta, D2D1::RectF(contentLeft, card.bottom - 22.0f, card.right - 12.0f, card.bottom - 5.0f),
                                       m_d2d.FontSmall(), Theme::TextMuted);
                 } else if (e.kind == ClipboardItemKind::Files) {
@@ -1092,7 +1105,7 @@ void ClipboardHistory::Paint() {
 
                     std::wstring title = e.files.size() == 1
                         ? WinUtils::GetFileName(e.files[0])
-                        : (std::to_wstring(e.files.size()) + L" dosya — " + WinUtils::GetFileName(e.files[0]));
+                        : (std::to_wstring(e.files.size()) + Loc(L" files — ", L" dosya — ") + WinUtils::GetFileName(e.files[0]));
                     m_d2d.DrawTextStr(title, D2D1::RectF(contentLeft + 36.0f, card.top + 10.0f, contentRight, card.top + 30.0f),
                                       m_d2d.FontBody(), Theme::TextPrimary);
 
@@ -1100,7 +1113,7 @@ void ClipboardHistory::Paint() {
                     m_d2d.DrawTextStr(sub, D2D1::RectF(contentLeft + 36.0f, card.top + 31.0f, contentRight, card.top + 49.0f),
                                       m_d2d.FontSmall(), Theme::TextSecondary);
 
-                    std::wstring meta = FormatRelativeTime(e.timestamp) + L"  •  Dosya";
+                    std::wstring meta = FormatRelativeTime(e.timestamp) + Loc(L"  •  File", L"  •  Dosya");
                     m_d2d.DrawTextStr(meta, D2D1::RectF(contentLeft, card.bottom - 22.0f, card.right - 12.0f, card.bottom - 5.0f),
                                       m_d2d.FontSmall(), Theme::TextMuted);
                 } else if (e.kind == ClipboardItemKind::Image) {
@@ -1124,7 +1137,7 @@ void ClipboardHistory::Paint() {
                     }
                     m_d2d.StrokeRoundRect(thumbBox, 6.0f, Theme::BorderSubtle, 1.0f);
 
-                    m_d2d.DrawTextStr(L"Görsel", D2D1::RectF(thumbBox.right + 10.0f, card.top + 14.0f, contentRight, card.top + 34.0f),
+                    m_d2d.DrawTextStr(Loc(L"Image", L"Görsel"), D2D1::RectF(thumbBox.right + 10.0f, card.top + 14.0f, contentRight, card.top + 34.0f),
                                       m_d2d.FontBody(), Theme::TextPrimary);
                     std::wstring dim = std::to_wstring(e.imageWidth) + L" × " + std::to_wstring(e.imageHeight);
                     m_d2d.DrawTextStr(dim, D2D1::RectF(thumbBox.right + 10.0f, card.top + 36.0f, contentRight, card.top + 56.0f),
@@ -1155,18 +1168,19 @@ void ClipboardHistory::Paint() {
         }
     }
 
-    // Slim scrollbar
-    if (maxScroll > 0.0f) {
-        float thumbH = std::max(30.0f, (viewH / m_contentHeight) * viewH);
-        float thumbY = listTop + (m_scrollY / maxScroll) * (viewH - thumbH);
-        m_d2d.FillRoundRect(D2D1::RectF(sz.width - 8.0f, thumbY, sz.width - 3.0f, thumbY + thumbH), 2.5f, Theme::BorderSubtle);
-    }
+    // Slim interactive scrollbar
+    ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+        sz.width - 1.0f, listTop, listBot, m_contentHeight, m_scrollY, 30.0f, 14.0f, 3.0f, 5.0f);
+    m_scroll.SetPane(0, sb);
+    m_scroll.DrawPane(m_d2d, 0);
 
     rt->PopAxisAlignedClip();
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     // FOOTER
     m_d2d.DrawLine(pad, listBot, sz.width - pad, listBot, Theme::BorderSubtle, 1.0f);
-    m_d2d.DrawTextStr(L"Enter: Yapıştır  •  ↑↓: Seç  •  Sağ Tık: Menü  •  Esc: Kapat",
+    m_d2d.DrawTextStr(Loc(L"Enter: Paste  •  ↑↓: Select  •  Right-Click: Menu  •  Esc: Close",
+                          L"Enter: Yapıştır  •  ↑↓: Seç  •  Sağ Tık: Menü  •  Esc: Kapat"),
                       D2D1::RectF(pad, listBot, sz.width - pad, sz.height),
                       m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -1241,12 +1255,12 @@ void ClipboardHistory::HandleRightClick(float x, float y, POINT screenPt) {
         bool isPinned = m_items[idx].pinned;
 
         std::vector<DarkMenuItem> items;
-        items.push_back({L"Yapıştır", L"Enter", L"\uE77F", false, true, false, true,
+        items.push_back({Loc(L"Paste", L"Yapıştır"), L"Enter", L"\uE77F", false, true, false, true,
                          [this, idx]() { ActivateEntry(idx, true); }});
-        items.push_back({L"Yalnızca Panoya Kopyala", L"", L"\uE8C8", false, false, false, true,
+        items.push_back({Loc(L"Copy to Clipboard Only", L"Yalnızca Panoya Kopyala"), L"", L"\uE8C8", false, false, false, true,
                          [this, idx]() { ActivateEntry(idx, false); }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({isPinned ? L"Sabitlemeyi Kaldır" : L"Sabitle", L"", isPinned ? L"\uE77A" : L"\uE718",
+        items.push_back({isPinned ? Loc(L"Unpin", L"Sabitlemeyi Kaldır") : Loc(L"Pin", L"Sabitle"), L"", isPinned ? L"\uE77A" : L"\uE718",
                          false, false, false, true,
                          [this, idx]() {
                              if (idx < m_items.size()) {
@@ -1256,7 +1270,7 @@ void ClipboardHistory::HandleRightClick(float x, float y, POINT screenPt) {
                                  InvalidateRect(m_hwnd, nullptr, FALSE);
                              }
                          }});
-        items.push_back({L"Sil", L"Del", L"\uE74D", false, false, true, true,
+        items.push_back({Loc(L"Delete", L"Sil"), L"Del", L"\uE74D", false, false, true, true,
                          [this, idx]() {
                              if (idx < m_items.size()) {
                                  if (m_items[idx].kind == ClipboardItemKind::Image && !m_items[idx].imagePath.empty()) {
@@ -1269,14 +1283,24 @@ void ClipboardHistory::HandleRightClick(float x, float y, POINT screenPt) {
                              }
                          }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({L"Sabitlenmemişleri Temizle", L"", L"\uE74D", false, false, false, true,
+        items.push_back({Loc(L"Clear Unpinned", L"Sabitlenmemişleri Temizle"), L"", L"\uE74D", false, false, false, true,
                          [this]() { ClearUnpinned(); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         [this]() { Hide(); ControlCenter::Instance().ShowTab(ControlCenterTab::Clipboard); }});
 
         m_suppressDeactivate = true;
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         m_suppressDeactivate = false;
         return;
     }
+
+    std::vector<DarkMenuItem> items;
+    items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                     [this]() { Hide(); ControlCenter::Instance().ShowTab(ControlCenterTab::Clipboard); }});
+    m_suppressDeactivate = true;
+    DarkContextMenu::Instance().Show(screenPt, std::move(items));
+    m_suppressDeactivate = false;
 }
 
 LRESULT CALLBACK ClipboardHistory::SearchEditSubclassProc(
@@ -1364,6 +1388,12 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         if (wParam == kTimerAutoPaste) {
             KillTimer(hwnd, kTimerAutoPaste);
             self->TriggerAutoPaste();
+        } else if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
+                self->m_scrollY = std::clamp(self->m_scrollY + dy, 0.0f, self->m_scroll.panes[0].maxScroll);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
     case WM_ACTIVATE:
@@ -1405,11 +1435,41 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.StopAutoScroll(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         self->m_scrollY -= (delta / 120.0f) * 44.0f;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
+        break;
+    case WM_CAPTURECHANGED:
+        self->m_scroll.OnCaptureChanged(hwnd);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
+            self->m_scrollY = newScroll;
+        });
+        return 0;
+    }
+    case WM_MBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.autoScrollActive || PtIn(self->m_listRect, x, y)) {
+            self->m_scroll.StartAutoScroll(hwnd, 0, x, y);
+        }
+        return 0;
+    }
+    case WM_MBUTTONUP:
+        if (self->m_scroll.OnMButtonUp(hwnd)) return 0;
+        return 0;
     case WM_MOUSEMOVE: {
         if (!self->m_trackingMouse) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -1420,13 +1480,20 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
+        bool sbHoverChanged = false;
+        if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int, float newScroll) {
+                self->m_scrollY = newScroll;
+            }, sbHoverChanged)) {
+            return 0;
+        }
+
         int hHeader = -1;
         if (PtIn(self->m_tabAllRect, x, y)) hHeader = 0;
         else if (PtIn(self->m_tabPinnedRect, x, y)) hHeader = 1;
         else if (PtIn(self->m_clearBtnRect, x, y)) hHeader = 2;
 
         int hCard = -1, hPin = -1, hDel = -1;
-        if (PtIn(self->m_listRect, x, y)) {
+        if (PtIn(self->m_listRect, x, y) && !self->m_scroll.HitAnyScrollbar(x, y, 1)) {
             for (int i = 0; i < static_cast<int>(self->m_cardLayouts.size()); ++i) {
                 const auto& cl = self->m_cardLayouts[i];
                 if (PtIn(cl.cardRect, x, y)) {
@@ -1438,7 +1505,7 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             }
         }
 
-        if (hHeader != self->m_hoverHeaderBtn || hCard != self->m_hoverCard ||
+        if (sbHoverChanged || hHeader != self->m_hoverHeaderBtn || hCard != self->m_hoverCard ||
             hPin != self->m_hoverPinBtn || hDel != self->m_hoverDelBtn) {
             self->m_hoverHeaderBtn = hHeader;
             self->m_hoverCard = hCard;
@@ -1446,10 +1513,21 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             self->m_hoverDelBtn = hDel;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
+        if (hPin >= 0 && hPin < static_cast<int>(self->m_cardLayouts.size())) {
+            const auto& cl = self->m_cardLayouts[hPin];
+            bool isPinned = (cl.itemIndex < self->m_items.size()) && self->m_items[cl.itemIndex].pinned;
+            UiTooltip::Instance().Update(hwnd, isPinned ? Loc(L"Unpin", L"Sabitlemeyi Kaldır") : Loc(L"Pin", L"Sabitle"), cl.pinRect);
+        } else if (hDel >= 0 && hDel < static_cast<int>(self->m_cardLayouts.size())) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Delete", L"Sil"), self->m_cardLayouts[hDel].delRect);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
+        }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.OnMouseLeave();
         self->m_hoverHeaderBtn = -1;
         self->m_hoverCard = -1;
         self->m_hoverPinBtn = -1;
@@ -1457,12 +1535,16 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONUP: {
+        if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
         self->HandleClick(x, y);
         return 0;
     }
+    case WM_RBUTTONDOWN:
+        if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        return 0;
     case WM_RBUTTONUP: {
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;

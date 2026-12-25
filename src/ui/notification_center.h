@@ -1,5 +1,6 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/scroll_helper.h"
 #include "modules/notification_manager.h"
 #include <vector>
 #include <windows.h>
@@ -42,6 +43,7 @@ private:
 
     float m_scrollY = 0.0f;
     float m_contentHeight = 0.0f;
+    ScrollUI::Controller m_scroll;
     int m_hoverItemIdx = -1;
     bool m_hoverItemClose = false;
     bool m_hoverDnd = false;

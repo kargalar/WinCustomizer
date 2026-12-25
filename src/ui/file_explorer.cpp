@@ -1,13 +1,19 @@
 #include "ui/file_explorer.h"
 #include "ui/context_menu.h"
+#include "ui/control_center.h"
 #include "ui/input_dialog.h"
 #include "core/config.h"
+#include "core/i18n.h"
 #include "core/theme.h"
+#include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
+#include <cmath>
 #include <commctrl.h>
 #include <commoncontrols.h>
+#include <condition_variable>
 #include <cwctype>
+#include <deque>
 #include <propsys.h>
 #include <propkey.h>
 #include <shellapi.h>
@@ -17,14 +23,16 @@
 namespace {
 constexpr UINT WM_APP_FOLDER_SIZE_READY = WM_APP + 210;
 constexpr UINT WM_APP_MEDIA_META_READY  = WM_APP + 211;
+constexpr UINT WM_APP_THUMBNAIL_READY   = WM_APP + 212;
 constexpr UINT_PTR kMarqueeScrollTimerId = 101;
+constexpr UINT_PTR kSizeSpinnerTimerId   = 102;
 
 constexpr float kToolBarH   = 44.0f;
 constexpr float kHeaderH    = 30.0f;
 constexpr float kStatusH    = 28.0f;
 constexpr float kRowH       = 30.0f;
 constexpr float kGridCellW  = 118.0f;
-constexpr float kGridCellH  = 102.0f;
+constexpr float kGridCellH  = 122.0f;
 constexpr float kGridGap    = 10.0f;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
@@ -113,18 +121,18 @@ std::wstring FormatAttributes(DWORD attrs) {
 
 const wchar_t* ColumnTitle(int col) {
     switch (static_cast<ExplorerColumn>(col)) {
-    case ExplorerColumn::Name:         return L"Ad";
-    case ExplorerColumn::DateModified: return L"Değiştirme Tarihi";
-    case ExplorerColumn::Type:         return L"Tür";
-    case ExplorerColumn::Size:         return L"Boyut";
-    case ExplorerColumn::DateCreated:  return L"Oluşturma Tarihi";
-    case ExplorerColumn::Extension:    return L"Uzantı";
-    case ExplorerColumn::Attributes:   return L"Öznitelikler";
-    case ExplorerColumn::Duration:     return L"Süre";
-    case ExplorerColumn::Dimensions:   return L"Çözünürlük";
-    case ExplorerColumn::FrameRate:    return L"Kare Hızı";
-    case ExplorerColumn::Bitrate:      return L"Bit Hızı";
-    case ExplorerColumn::Artist:       return L"Sanatçı / Albüm";
+    case ExplorerColumn::Name:         return Loc(L"Name", L"Ad");
+    case ExplorerColumn::DateModified: return Loc(L"Date Modified", L"Değiştirme Tarihi");
+    case ExplorerColumn::Type:         return Loc(L"Type", L"Tür");
+    case ExplorerColumn::Size:         return Loc(L"Size", L"Boyut");
+    case ExplorerColumn::DateCreated:  return Loc(L"Date Created", L"Oluşturma Tarihi");
+    case ExplorerColumn::Extension:    return Loc(L"Extension", L"Uzantı");
+    case ExplorerColumn::Attributes:   return Loc(L"Attributes", L"Öznitelikler");
+    case ExplorerColumn::Duration:     return Loc(L"Duration", L"Süre");
+    case ExplorerColumn::Dimensions:   return Loc(L"Dimensions", L"Çözünürlük");
+    case ExplorerColumn::FrameRate:    return Loc(L"Frame Rate", L"Kare Hızı");
+    case ExplorerColumn::Bitrate:      return Loc(L"Bitrate", L"Bit Hızı");
+    case ExplorerColumn::Artist:       return Loc(L"Artist / Album", L"Sanatçı / Albüm");
     default:                           return L"";
     }
 }
@@ -190,19 +198,70 @@ D2D1_COLOR_F FileColorForExt(const std::wstring& ext) {
     return Theme::TextSecondary;
 }
 
-uint64_t ComputeDirectorySize(const std::wstring& dir, const std::atomic<uint64_t>& genRef, uint64_t myGen, int depth = 0) {
-    if (depth > 32 || genRef.load(std::memory_order_relaxed) != myGen) return 0;
+void DrawLoadingSpinner(ID2D1RenderTarget* rt, D2DRenderer& d2d, float cx, float cy, float radius, float phaseRad) {
+    if (!rt) return;
+    ID2D1Factory* factory = D2DRenderer::Factory();
+    if (!factory) return;
 
-    std::wstring search = dir;
+    D2D1_COLOR_F trackCol = {Theme::TextMuted.r, Theme::TextMuted.g, Theme::TextMuted.b, 0.28f};
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), d2d.Brush(trackCol), 1.6f);
+
+    constexpr float kSweepRad = 2.2f; // ~126 deg arc
+    float startAngle = phaseRad;
+    float endAngle = phaseRad + kSweepRad;
+    D2D1_POINT_2F startPt = D2D1::Point2F(cx + radius * std::cos(startAngle), cy + radius * std::sin(startAngle));
+    D2D1_POINT_2F endPt   = D2D1::Point2F(cx + radius * std::cos(endAngle),   cy + radius * std::sin(endAngle));
+
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) return;
+
+    sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddArc(D2D1::ArcSegment(
+        endPt,
+        D2D1::SizeF(radius, radius),
+        0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_ARC_SIZE_SMALL));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    if (SUCCEEDED(sink->Close())) {
+        rt->DrawGeometry(geo.Get(), d2d.Brush(Theme::Accent), 1.8f);
+    }
+}
+
+std::wstring ToExtendedPath(const std::wstring& path) {
+    if (path.empty()) return path;
+    std::wstring norm = path;
+    std::replace(norm.begin(), norm.end(), L'/', L'\\');
+    if (norm.size() >= 4 && norm[0] == L'\\' && norm[1] == L'\\' && (norm[2] == L'?' || norm[2] == L'.') && norm[3] == L'\\') {
+        return norm;
+    }
+    if (norm.size() >= 2 && norm[0] == L'\\' && norm[1] == L'\\') {
+        return L"\\\\?\\UNC\\" + norm.substr(2);
+    }
+    if (norm.size() >= 2 && norm[1] == L':') {
+        return L"\\\\?\\" + norm;
+    }
+    return norm;
+}
+
+template <typename ProgressFn>
+void AccumulateDirectorySize(const std::wstring& extDir, const std::atomic<uint64_t>& genRef, uint64_t myGen,
+                             std::atomic<uint64_t>& sharedBytes, ProgressFn& onProgress, int depth = 0) {
+    if (depth > 64 || genRef.load(std::memory_order_relaxed) != myGen) return;
+
+    std::wstring search = extDir;
     if (!search.empty() && search.back() != L'\\') search += L'\\';
     search += L"*";
 
     WIN32_FIND_DATAW fd{};
     HANDLE hFind = FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-    if (hFind == INVALID_HANDLE_VALUE) return 0;
+    if (hFind == INVALID_HANDLE_VALUE) return;
 
-    uint64_t total = 0;
-    std::wstring base = dir;
+    uint64_t localBytes = 0;
+    uint32_t entriesVisited = 0;
+    std::wstring base = extDir;
     if (!base.empty() && base.back() != L'\\') base += L'\\';
 
     do {
@@ -211,18 +270,151 @@ uint64_t ComputeDirectorySize(const std::wstring& dir, const std::atomic<uint64_
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-                total += ComputeDirectorySize(base + fd.cFileName, genRef, myGen, depth + 1);
+                if (localBytes > 0) {
+                    sharedBytes.fetch_add(localBytes, std::memory_order_relaxed);
+                    localBytes = 0;
+                    onProgress();
+                }
+                AccumulateDirectorySize(base + fd.cFileName, genRef, myGen, sharedBytes, onProgress, depth + 1);
             }
         } else {
             ULARGE_INTEGER sz{};
             sz.LowPart = fd.nFileSizeLow;
             sz.HighPart = fd.nFileSizeHigh;
-            total += sz.QuadPart;
+            localBytes += sz.QuadPart;
+            if ((++entriesVisited & 0x3FFu) == 0) {
+                if (localBytes > 0) {
+                    sharedBytes.fetch_add(localBytes, std::memory_order_relaxed);
+                    localBytes = 0;
+                }
+                onProgress();
+            }
         }
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
-    return total;
+    if (localBytes > 0) {
+        sharedBytes.fetch_add(localBytes, std::memory_order_relaxed);
+        onProgress();
+    }
+}
+
+bool ExtractShellThumbnail(const std::wstring& path, int maxSize,
+                           uint32_t& outW, uint32_t& outH, std::vector<uint8_t>& outPixels) {
+    ComPtr<IShellItem> item;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) || !item) {
+        return false;
+    }
+    ComPtr<IShellItemImageFactory> factory;
+    if (FAILED(item.As(&factory)) || !factory) {
+        return false;
+    }
+
+    HBITMAP hBmp = nullptr;
+    SIZE sz{maxSize, maxSize};
+    HRESULT hr = factory->GetImage(sz, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK, &hBmp);
+    if (FAILED(hr) || !hBmp) {
+        return false;
+    }
+
+    BITMAP bm{};
+    if (!GetObjectW(hBmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        DeleteObject(hBmp);
+        return false;
+    }
+
+    int w = bm.bmWidth;
+    int h = bm.bmHeight;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    outPixels.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+    HDC hdc = GetDC(nullptr);
+    int lines = GetDIBits(hdc, hBmp, 0, static_cast<UINT>(h), outPixels.data(), &bi, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, hdc);
+    DeleteObject(hBmp);
+    if (lines != h) {
+        outPixels.clear();
+        return false;
+    }
+
+    // Some video/image thumbnail providers return alpha=0 everywhere; make opaque in that case
+    bool anyAlpha = false;
+    for (size_t i = 3; i < outPixels.size(); i += 4) {
+        if (outPixels[i] != 0) {
+            anyAlpha = true;
+            break;
+        }
+    }
+    if (!anyAlpha) {
+        for (size_t i = 3; i < outPixels.size(); i += 4) {
+            outPixels[i] = 255;
+        }
+    }
+
+    outW = static_cast<uint32_t>(w);
+    outH = static_cast<uint32_t>(h);
+    return true;
+}
+
+void DrawThumbnailInRect(ID2D1HwndRenderTarget* rt, D2DRenderer& d2d, ID2D1Bitmap* bmp,
+                         const D2D1_RECT_F& box, float radius, bool isVideo) {
+    D2D1_SIZE_F bmpSz = bmp->GetSize();
+    if (bmpSz.width <= 0.0f || bmpSz.height <= 0.0f) return;
+
+    float boxW = box.right - box.left;
+    float boxH = box.bottom - box.top;
+    if (boxW <= 0.0f || boxH <= 0.0f) return;
+
+    // Cover (center-crop) so the thumbnail completely fills the target area with no letterboxing
+    float srcAspect = bmpSz.width / bmpSz.height;
+    float dstAspect = boxW / boxH;
+    D2D1_RECT_F src = D2D1::RectF(0.0f, 0.0f, bmpSz.width, bmpSz.height);
+    if (srcAspect > dstAspect) {
+        float cropW = bmpSz.height * dstAspect;
+        float offX = (bmpSz.width - cropW) * 0.5f;
+        src.left = offX;
+        src.right = offX + cropW;
+    } else if (srcAspect < dstAspect) {
+        float cropH = bmpSz.width / dstAspect;
+        float offY = (bmpSz.height - cropH) * 0.5f;
+        src.top = offY;
+        src.bottom = offY + cropH;
+    }
+
+    ComPtr<ID2D1RoundedRectangleGeometry> clipGeom;
+    if (radius > 0.0f && D2DRenderer::Factory()) {
+        D2DRenderer::Factory()->CreateRoundedRectangleGeometry(
+            D2D1::RoundedRect(box, radius, radius), &clipGeom);
+    }
+
+    if (clipGeom) {
+        rt->PushLayer(D2D1::LayerParameters(box, clipGeom.Get()), nullptr);
+        rt->DrawBitmap(bmp, box, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+        rt->PopLayer();
+        d2d.StrokeRoundRect(box, radius, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f), 1.0f);
+    } else {
+        rt->DrawBitmap(bmp, box, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &src);
+        rt->DrawRectangle(box, d2d.Brush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f)), 1.0f);
+    }
+
+    if (isVideo && boxW >= 32.0f && boxH >= 24.0f) {
+        float badgeSize = 20.0f;
+        D2D1_RECT_F badge = D2D1::RectF(
+            box.right - badgeSize - 5.0f,
+            box.bottom - badgeSize - 5.0f,
+            box.right - 5.0f,
+            box.bottom - 5.0f);
+        d2d.FillRoundRect(badge, badgeSize * 0.5f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.65f));
+        d2d.DrawTextStr(L"\uE768", badge, d2d.FontSmall(),
+                        D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.95f),
+                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
 }
 } // namespace
 
@@ -279,14 +471,19 @@ ExplorerWindow::ExplorerWindow(std::function<void()> onOpenControlCenter,
       m_metaGen(std::make_shared<std::atomic<uint64_t>>(0)),
       m_metaMutex(std::make_shared<std::mutex>()),
       m_metaResults(std::make_shared<std::vector<MediaMetaResult>>()),
+      m_thumbGen(std::make_shared<std::atomic<uint64_t>>(0)),
+      m_thumbMutex(std::make_shared<std::mutex>()),
+      m_thumbResults(std::make_shared<std::vector<ThumbnailResult>>()),
       m_onOpenControlCenter(std::move(onOpenControlCenter)),
       m_onDestroyed(std::move(onDestroyed)) {}
 
 ExplorerWindow::~ExplorerWindow() {
     ++(*m_sizeGen);
     ++(*m_metaGen);
+    ++(*m_thumbGen);
     m_iconCache.clear();
     m_sysIconCache.clear();
+    m_thumbCache.clear();
     m_d2d.Detach();
     if (m_editFont) { DeleteObject(m_editFont); m_editFont = nullptr; }
     if (m_editBgBrush) { DeleteObject(m_editBgBrush); m_editBgBrush = nullptr; }
@@ -315,7 +512,7 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2 + offset;
 
     m_hwnd = CreateWindowExW(
-        0, L"WinCustomizer_FileExplorer", L"WinCustomizer — Dosya Yöneticisi",
+        0, L"WinCustomizer_FileExplorer", Loc(L"WinCustomizer — File Explorer", L"WinCustomizer — Dosya Yöneticisi"),
         WS_OVERLAPPEDWINDOW,
         sx, sy, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -325,6 +522,10 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     DragAcceptFiles(m_hwnd, TRUE);
+    // Allow drag-and-drop from standard-privilege apps when running elevated
+    ChangeWindowMessageFilterEx(m_hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
     m_d2d.Attach(m_hwnd);
     m_editBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
     m_sidebarW = static_cast<float>(std::clamp(AppConfig::Instance().explorerSidebarWidth, 140, 420));
@@ -465,7 +666,7 @@ void ExplorerWindow::LoadDrivesAndQuickAccess() {
         if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
             di.label = std::wstring(vol) + L" (" + std::wstring(p, 2) + L")";
         } else {
-            di.label = L"Yerel Disk (" + std::wstring(p, 2) + L")";
+            di.label = std::wstring(Loc(L"Local Disk (", L"Yerel Disk (")) + std::wstring(p, 2) + L")";
         }
         ULARGE_INTEGER avail{}, total{}, freeBytes{};
         if (GetDiskFreeSpaceExW(p, &avail, &total, &freeBytes)) {
@@ -484,14 +685,47 @@ bool ExplorerWindow::IsInQuickAccess(const std::wstring& path) const {
     return false;
 }
 
-void ExplorerWindow::AddToQuickAccess(const std::wstring& path) {
+int ExplorerWindow::ComputeQuickInsertIndex(float y) const {
+    int insertIdx = static_cast<int>(m_quickRects.size());
+    for (int i = 0; i < static_cast<int>(m_quickRects.size()); ++i) {
+        float midY = (m_quickRects[i].top + m_quickRects[i].bottom) * 0.5f;
+        if (y < midY) { insertIdx = i; break; }
+    }
+    return insertIdx;
+}
+
+int ExplorerWindow::AddToQuickAccess(const std::wstring& path, int insertIndex) {
     std::wstring clean = CleanPath(path);
-    if (clean.empty() || !WinUtils::IsDirectory(clean) || IsInQuickAccess(clean)) return;
+    if (clean.empty() || !WinUtils::IsDirectory(clean)) return -1;
+
+    std::wstring low = ToLower(clean);
+    int oldIdx = -1;
+    for (int i = 0; i < static_cast<int>(m_quickAccess.size()); ++i) {
+        if (ToLower(CleanPath(m_quickAccess[i].path)) == low) { oldIdx = i; break; }
+    }
+
+    if (oldIdx >= 0) {
+        if (insertIndex < 0) return oldIdx;
+        int target = std::clamp(insertIndex, 0, static_cast<int>(m_quickAccess.size()));
+        if (target == oldIdx || target == oldIdx + 1) return oldIdx;
+        QuickAccessItem moved = m_quickAccess[oldIdx];
+        m_quickAccess.erase(m_quickAccess.begin() + oldIdx);
+        if (target > oldIdx) --target;
+        m_quickAccess.insert(m_quickAccess.begin() + target, std::move(moved));
+        ExplorerStore::SaveQuickAccess(m_quickAccess);
+        CustomFileExplorer::Instance().ReloadQuickAccess();
+        return target;
+    }
+
     std::wstring label = WinUtils::GetFileName(clean);
     if (label.empty()) label = clean;
-    m_quickAccess.push_back({label, clean, L"\uE8B7"});
+    int target = (insertIndex < 0)
+                     ? static_cast<int>(m_quickAccess.size())
+                     : std::clamp(insertIndex, 0, static_cast<int>(m_quickAccess.size()));
+    m_quickAccess.insert(m_quickAccess.begin() + target, {label, clean, L"\uE8B7"});
     ExplorerStore::SaveQuickAccess(m_quickAccess);
     CustomFileExplorer::Instance().ReloadQuickAccess();
+    return target;
 }
 
 void ExplorerWindow::RemoveFromQuickAccess(const std::wstring& path) {
@@ -511,12 +745,29 @@ void ExplorerWindow::ReloadQuickAccess() {
     for (const auto& q : m_quickAccess) {
         m_quickIcons.push_back(ExplorerStore::GetFolderIcon(q.path));
     }
+    if (AppConfig::Instance().explorerShowRecycleBin) {
+        SHQUERYRBINFO rbi{};
+        rbi.cbSize = sizeof(rbi);
+        if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
+            m_recycleItemCount = rbi.i64NumItems;
+            m_recycleSizeBytes = rbi.i64Size;
+        }
+    }
     Invalidate();
 }
 
 void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     std::wstring clean = CleanPath(path);
-    if (!WinUtils::IsDirectory(clean)) return;
+    DWORD attr = GetFileAttributesW(clean.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        DWORD err = (attr == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_DIRECTORY;
+        if (m_hwnd && IsWindowVisible(m_hwnd)) {
+            WinUtils::ShowFileErrorDialog(m_hwnd, Loc(L"Could Not Open Folder", L"Klasör Açılamadı"),
+                                          Loc(L"The specified folder could not be accessed.", L"Belirtilen klasöre erişilemedi."),
+                                          err, {clean});
+        }
+        return;
+    }
 
     m_typeAheadQuery.clear();
     m_typeAheadLastTick = 0;
@@ -527,6 +778,7 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     tab.scrollY = 0.0f;
     tab.scrollX = 0.0f;
     tab.searchQuery.clear();
+    m_searchVisible = false;
     tab.lastClickedIdx = -1;
     tab.view = ExplorerStore::LoadFolderView(clean);
 
@@ -543,7 +795,8 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     AppConfig::Instance().lastExplorerPath = clean;
     AppConfig::Instance().Save();
 
-    ReloadEntries();
+    bool visible = (m_hwnd != nullptr && IsWindowVisible(m_hwnd));
+    ReloadEntries(visible);
     if (m_hwnd) {
         std::wstring title = WinUtils::GetFileName(clean);
         if (title.empty()) title = clean;
@@ -552,9 +805,11 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     }
 }
 
-void ExplorerWindow::ReloadEntries() {
+void ExplorerWindow::ReloadEntries(bool showErrorDialog) {
     auto& tab = m_tab;
     tab.allEntries.clear();
+    tab.lastLoadError = ERROR_SUCCESS;
+    tab.lastLoadErrorText.clear();
 
     std::wstring search = tab.path;
     if (!search.empty() && search.back() != L'\\') search += L'\\';
@@ -563,7 +818,19 @@ void ExplorerWindow::ReloadEntries() {
     WIN32_FIND_DATAW fd{};
     HANDLE hFind = FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (hFind == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
+            tab.lastLoadError = err;
+            tab.lastLoadErrorText = WinUtils::FormatWin32Error(err);
+        }
         ApplyFilterAndSort();
+        UpdateSizeSpinnerTimer();
+        if (showErrorDialog && tab.lastLoadError != ERROR_SUCCESS && m_hwnd) {
+            Invalidate();
+            WinUtils::ShowFileErrorDialog(m_hwnd, Loc(L"Could Not Open Folder", L"Klasör Açılamadı"),
+                                          Loc(L"The contents of this folder could not be read.", L"Bu klasörün içeriği okunamadı."),
+                                          tab.lastLoadError, {tab.path});
+        }
         return;
     }
 
@@ -594,14 +861,14 @@ void ExplorerWindow::ReloadEntries() {
         fe.createdTime64 = culi.QuadPart;
 
         if (fe.isDir) {
-            fe.typeLabel = L"Klasör";
+            fe.typeLabel = Loc(L"Folder", L"Klasör");
             uint64_t cachedBytes = 0;
             if (ExplorerStore::TryGetCachedFolderSize(fe.fullPath, fe.modTime64, cachedBytes)) {
                 fe.sizeBytes = cachedBytes;
                 fe.sizeStr = WinUtils::FormatFileSize(cachedBytes);
                 fe.sizeCalculated = true;
             } else {
-                fe.sizeStr = L"…";
+                fe.sizeStr.clear();
                 fe.sizeBytes = 0;
                 fe.sizeCalculated = false;
             }
@@ -618,9 +885,9 @@ void ExplorerWindow::ReloadEntries() {
                 std::wstring up = fe.extLower.substr(1);
                 std::transform(up.begin(), up.end(), up.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
                 fe.extUpper = up;
-                fe.typeLabel = up + L" Dosyası";
+                fe.typeLabel = up + Loc(L" File", L" Dosyası");
             } else {
-                fe.typeLabel = L"Dosya";
+                fe.typeLabel = Loc(L"File", L"Dosya");
             }
         }
         tab.allEntries.push_back(std::move(fe));
@@ -630,6 +897,7 @@ void ExplorerWindow::ReloadEntries() {
     ApplyFilterAndSort();
     StartAsyncFolderSizes();
     StartAsyncMediaMeta();
+    StartAsyncThumbnails();
 }
 
 void ExplorerWindow::StartAsyncFolderSizes() {
@@ -640,33 +908,193 @@ void ExplorerWindow::StartAsyncFolderSizes() {
     }
     if (!m_hwnd) return;
 
-    std::vector<std::pair<std::wstring, uint64_t>> dirs;
+    struct FolderWork {
+        std::wstring fullPath;
+        uint64_t mtime = 0;
+        std::atomic<uint64_t> bytes{0};
+        std::atomic<int> pendingTasks{1};
+        std::atomic<ULONGLONG> lastProgressTick{0};
+    };
+    struct SubdirTask {
+        size_t folderIdx = 0;
+        std::wstring extPath;
+        int depth = 0;
+    };
+    struct SizeJob {
+        std::vector<std::unique_ptr<FolderWork>> folders;
+        std::deque<SubdirTask> queue;
+        std::mutex queueMtx;
+        std::condition_variable queueCv;
+        int activeWorkers = 0;
+        std::atomic<bool> anySaved{false};
+        std::atomic<int> remainingWorkers{0};
+    };
+
+    auto job = std::make_shared<SizeJob>();
     for (const auto& e : m_tab.allEntries) {
-        if (e.isDir && !e.sizeCalculated) dirs.emplace_back(e.fullPath, e.modTime64);
+        if (e.isDir && !e.sizeCalculated) {
+            auto fw = std::make_unique<FolderWork>();
+            fw->fullPath = e.fullPath;
+            fw->mtime = e.modTime64;
+            size_t idx = job->folders.size();
+            job->folders.push_back(std::move(fw));
+            job->queue.push_back({idx, ToExtendedPath(e.fullPath), 0});
+        }
     }
-    if (dirs.empty()) return;
+    if (job->folders.empty()) {
+        UpdateSizeSpinnerTimer();
+        return;
+    }
+    UpdateSizeSpinnerTimer();
+
+    unsigned int hw = std::thread::hardware_concurrency();
+    int workerCount = static_cast<int>(std::clamp<unsigned int>(hw ? hw : 4u, 4u, 6u));
+    job->remainingWorkers.store(workerCount, std::memory_order_relaxed);
 
     HWND hwnd = m_hwnd;
     auto genPtr = m_sizeGen;
     auto mtxPtr = m_sizeMutex;
     auto resPtr = m_sizeResults;
 
-    std::thread([hwnd, gen, genPtr, mtxPtr, resPtr, dirs = std::move(dirs)]() {
-        bool anySaved = false;
-        for (const auto& [d, mtime] : dirs) {
-            if (genPtr->load(std::memory_order_relaxed) != gen) break;
-            uint64_t bytes = ComputeDirectorySize(d, *genPtr, gen);
-            if (genPtr->load(std::memory_order_relaxed) != gen) break;
-            ExplorerStore::PutCachedFolderSize(d, mtime, bytes);
-            anySaved = true;
-            {
-                std::lock_guard<std::mutex> lk(*mtxPtr);
-                resPtr->push_back({gen, d, bytes});
+    for (int w = 0; w < workerCount; ++w) {
+        std::thread([hwnd, gen, genPtr, mtxPtr, resPtr, job]() {
+            auto postProgress = [&](FolderWork& fw) {
+                if (genPtr->load(std::memory_order_relaxed) != gen) return;
+                uint64_t curBytes = fw.bytes.load(std::memory_order_relaxed);
+                if (curBytes == 0) return;
+                ULONGLONG now = GetTickCount64();
+                ULONGLONG prev = fw.lastProgressTick.load(std::memory_order_relaxed);
+                if (now - prev < 250) return;
+                if (!fw.lastProgressTick.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+                {
+                    std::lock_guard<std::mutex> lk(*mtxPtr);
+                    resPtr->push_back({gen, fw.fullPath, curBytes, false});
+                }
+                if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP_FOLDER_SIZE_READY, 0, 0);
+            };
+
+            while (true) {
+                SubdirTask task;
+                {
+                    std::unique_lock<std::mutex> lk(job->queueMtx);
+                    job->queueCv.wait(lk, [&]() {
+                        return genPtr->load(std::memory_order_relaxed) != gen ||
+                               !job->queue.empty() ||
+                               job->activeWorkers == 0;
+                    });
+                    if (genPtr->load(std::memory_order_relaxed) != gen) {
+                        job->queueCv.notify_all();
+                        break;
+                    }
+                    if (job->queue.empty()) {
+                        break;
+                    }
+                    task = std::move(job->queue.front());
+                    job->queue.pop_front();
+                    ++job->activeWorkers;
+                }
+
+                FolderWork& fw = *job->folders[task.folderIdx];
+                auto onProgress = [&]() { postProgress(fw); };
+
+                if (task.depth < 2) {
+                    std::wstring search = task.extPath;
+                    if (!search.empty() && search.back() != L'\\') search += L'\\';
+                    search += L"*";
+
+                    WIN32_FIND_DATAW fd{};
+                    HANDLE hFind = FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd,
+                                                    FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+                    if (hFind != INVALID_HANDLE_VALUE) {
+                        uint64_t localBytes = 0;
+                        std::vector<std::wstring> subDirs;
+                        std::wstring base = task.extPath;
+                        if (!base.empty() && base.back() != L'\\') base += L'\\';
+
+                        do {
+                            if (genPtr->load(std::memory_order_relaxed) != gen) break;
+                            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+                            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+                                    subDirs.push_back(base + fd.cFileName);
+                                }
+                            } else {
+                                ULARGE_INTEGER sz{};
+                                sz.LowPart = fd.nFileSizeLow;
+                                sz.HighPart = fd.nFileSizeHigh;
+                                localBytes += sz.QuadPart;
+                            }
+                        } while (FindNextFileW(hFind, &fd));
+                        FindClose(hFind);
+
+                        if (localBytes > 0) {
+                            fw.bytes.fetch_add(localBytes, std::memory_order_relaxed);
+                        }
+                        if (!subDirs.empty() && genPtr->load(std::memory_order_relaxed) == gen) {
+                            fw.pendingTasks.fetch_add(static_cast<int>(subDirs.size()), std::memory_order_relaxed);
+                            {
+                                std::lock_guard<std::mutex> lk(job->queueMtx);
+                                for (auto& sd : subDirs) {
+                                    job->queue.push_back({task.folderIdx, std::move(sd), task.depth + 1});
+                                }
+                            }
+                            job->queueCv.notify_all();
+                        }
+                    }
+                } else {
+                    AccumulateDirectorySize(task.extPath, *genPtr, gen, fw.bytes, onProgress, task.depth);
+                }
+
+                if (fw.pendingTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (genPtr->load(std::memory_order_relaxed) == gen) {
+                        uint64_t finalBytes = fw.bytes.load(std::memory_order_relaxed);
+                        ExplorerStore::PutCachedFolderSize(fw.fullPath, fw.mtime, finalBytes);
+                        job->anySaved.store(true, std::memory_order_relaxed);
+                        {
+                            std::lock_guard<std::mutex> lk(*mtxPtr);
+                            resPtr->push_back({gen, fw.fullPath, finalBytes, true});
+                        }
+                        if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP_FOLDER_SIZE_READY, 0, 0);
+                    }
+                } else {
+                    postProgress(fw);
+                }
+
+                {
+                    std::lock_guard<std::mutex> lk(job->queueMtx);
+                    --job->activeWorkers;
+                    if (job->queue.empty() && job->activeWorkers == 0) {
+                        job->queueCv.notify_all();
+                    } else if (genPtr->load(std::memory_order_relaxed) != gen) {
+                        job->queueCv.notify_all();
+                    }
+                }
             }
-            if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP_FOLDER_SIZE_READY, 0, 0);
+
+            if (job->remainingWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                if (job->anySaved.load(std::memory_order_relaxed)) {
+                    ExplorerStore::FlushFolderSizeCache();
+                }
+            }
+        }).detach();
+    }
+}
+
+void ExplorerWindow::UpdateSizeSpinnerTimer() {
+    bool hasPending = false;
+    for (const auto& e : m_tab.allEntries) {
+        if (e.isDir && !e.sizeCalculated) {
+            hasPending = true;
+            break;
         }
-        if (anySaved) ExplorerStore::FlushFolderSizeCache();
-    }).detach();
+    }
+    if (hasPending && !m_sizeSpinnerActive && m_hwnd) {
+        SetTimer(m_hwnd, kSizeSpinnerTimerId, 33, nullptr);
+        m_sizeSpinnerActive = true;
+    } else if (!hasPending && m_sizeSpinnerActive) {
+        if (m_hwnd) KillTimer(m_hwnd, kSizeSpinnerTimerId);
+        m_sizeSpinnerActive = false;
+    }
 }
 
 void ExplorerWindow::ApplyPendingFolderSizes() {
@@ -680,22 +1108,32 @@ void ExplorerWindow::ApplyPendingFolderSizes() {
     uint64_t curGen = m_sizeGen->load(std::memory_order_relaxed);
     auto& tab = m_tab;
     bool updated = false;
+    bool anyFinal = false;
 
     for (const auto& r : batch) {
         if (r.gen != curGen) continue;
         for (auto& e : tab.allEntries) {
             if (e.isDir && e.fullPath == r.fullPath) {
-                e.sizeBytes = r.bytes;
-                e.sizeStr = WinUtils::FormatFileSize(r.bytes);
-                e.sizeCalculated = true;
-                updated = true;
+                if (r.isFinal) {
+                    e.sizeBytes = r.bytes;
+                    e.sizeStr = WinUtils::FormatFileSize(r.bytes);
+                    e.sizeCalculated = true;
+                    anyFinal = true;
+                    updated = true;
+                } else if (!e.sizeCalculated) {
+                    e.sizeBytes = r.bytes;
+                    e.sizeStr = WinUtils::FormatFileSize(r.bytes);
+                    updated = true;
+                }
                 break;
             }
         }
     }
 
+    if (anyFinal) UpdateSizeSpinnerTimer();
+
     if (updated) {
-        if (m_sortCol == ExplorerColumn::Size) ApplyFilterAndSort();
+        if (anyFinal && m_sortCol == ExplorerColumn::Size) ApplyFilterAndSort();
         Invalidate();
     }
 }
@@ -840,6 +1278,105 @@ void ExplorerWindow::ApplyPendingMediaMeta() {
     }
 }
 
+ID2D1Bitmap* ExplorerWindow::GetThumbnailBitmap(const FileEntry& fe) {
+    if (fe.isDir) return nullptr;
+    if (!IsImageExt(fe.extLower) && !IsVideoExt(fe.extLower)) return nullptr;
+    auto it = m_thumbCache.find(ToLower(fe.fullPath));
+    if (it == m_thumbCache.end()) return nullptr;
+    return it->second.Get();
+}
+
+void ExplorerWindow::StartAsyncThumbnails() {
+    uint64_t gen = ++(*m_thumbGen);
+    {
+        std::lock_guard<std::mutex> lk(*m_thumbMutex);
+        m_thumbResults->clear();
+    }
+    m_thumbCache.clear();
+    if (!m_hwnd) return;
+
+    std::vector<std::wstring> tasks;
+    for (const auto& e : m_tab.allEntries) {
+        if (e.isDir) continue;
+        if (IsImageExt(e.extLower) || IsVideoExt(e.extLower)) {
+            tasks.push_back(e.fullPath);
+        }
+    }
+    if (tasks.empty()) return;
+
+    HWND hwnd = m_hwnd;
+    auto genPtr = m_thumbGen;
+    auto mtxPtr = m_thumbMutex;
+    auto resPtr = m_thumbResults;
+
+    std::thread([hwnd, gen, genPtr, mtxPtr, resPtr, tasks = std::move(tasks)]() {
+        // STA is required by several Windows shell thumbnail handlers
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        int batchCount = 0;
+
+        for (const auto& path : tasks) {
+            if (genPtr->load(std::memory_order_relaxed) != gen) break;
+
+            ThumbnailResult tr{};
+            tr.gen = gen;
+            tr.fullPath = path;
+
+            if (!ExtractShellThumbnail(path, 192, tr.width, tr.height, tr.pixelsBGRA)) {
+                tr.failed = true;
+            }
+
+            if (genPtr->load(std::memory_order_relaxed) != gen) break;
+            if (!tr.failed) {
+                std::lock_guard<std::mutex> lk(*mtxPtr);
+                resPtr->push_back(std::move(tr));
+                if (++batchCount >= 4) {
+                    batchCount = 0;
+                    if (IsWindow(hwnd)) PostMessageW(hwnd, WM_APP_THUMBNAIL_READY, 0, 0);
+                }
+            }
+        }
+
+        if (batchCount > 0 && IsWindow(hwnd)) {
+            PostMessageW(hwnd, WM_APP_THUMBNAIL_READY, 0, 0);
+        }
+        if (SUCCEEDED(hrCo)) CoUninitialize();
+    }).detach();
+}
+
+void ExplorerWindow::ApplyPendingThumbnails() {
+    std::vector<ThumbnailResult> batch;
+    {
+        std::lock_guard<std::mutex> lk(*m_thumbMutex);
+        batch.swap(*m_thumbResults);
+    }
+    if (batch.empty() || !m_d2d.Target()) return;
+
+    uint64_t curGen = m_thumbGen->load(std::memory_order_relaxed);
+    bool updated = false;
+
+    for (const auto& tr : batch) {
+        if (tr.gen != curGen || tr.failed || tr.width == 0 || tr.height == 0 || tr.pixelsBGRA.empty()) continue;
+
+        if (m_thumbCache.size() >= 400) break;
+
+        D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        ComPtr<ID2D1Bitmap> bmp;
+        HRESULT hr = m_d2d.Target()->CreateBitmap(
+            D2D1::SizeU(tr.width, tr.height),
+            tr.pixelsBGRA.data(),
+            tr.width * 4,
+            props,
+            &bmp);
+        if (SUCCEEDED(hr) && bmp) {
+            m_thumbCache[ToLower(tr.fullPath)] = std::move(bmp);
+            updated = true;
+        }
+    }
+
+    if (updated) Invalidate();
+}
+
 void ExplorerWindow::ApplyFilterAndSort() {
     auto& tab = m_tab;
     tab.visibleIndices.clear();
@@ -912,6 +1449,15 @@ void ExplorerWindow::ApplyFilterAndSort() {
 
 void ExplorerWindow::RefreshActiveTab() {
     ReloadQuickAccess();
+    for (auto& d : m_drives) {
+        if (GetDriveTypeW(d.root.c_str()) == DRIVE_FIXED) {
+            ULARGE_INTEGER avail{}, total{}, freeBytes{};
+            if (GetDiskFreeSpaceExW(d.root.c_str(), &avail, &total, &freeBytes)) {
+                d.totalBytes = total.QuadPart;
+                d.freeBytes = freeBytes.QuadPart;
+            }
+        }
+    }
     ReloadEntries();
     Invalidate();
 }
@@ -927,7 +1473,12 @@ void ExplorerWindow::GoUp() {
 void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
     auto& tab = m_tab;
     std::vector<DarkMenuItem> items;
-    items.push_back({L"✓ Ad (Sabit)", L"", L"\uE8B7", false, false, false, false, nullptr});
+    {
+        DarkMenuItem nameItem{Loc(L"Name (Fixed)", L"Ad (Sabit)"), L"", L"\uE8B7", false, false, false, false, nullptr};
+        nameItem.isToggle = true;
+        nameItem.isChecked = true;
+        items.push_back(std::move(nameItem));
+    }
 
     const wchar_t* colIcons[kExplorerColCount] = {
         L"\uE8B7", // Name
@@ -946,28 +1497,20 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
 
     for (int c = 1; c < kExplorerColCount; ++c) {
         bool vis = tab.view.colVisible[c];
-        std::wstring lbl = std::wstring(vis ? L"✓ " : L"○ ") + ColumnTitle(c);
-        items.push_back({lbl, L"", colIcons[c], false, false, false, true,
-                         [this, c]() {
-                             auto& t = m_tab;
-                             t.view.colVisible[c] = !t.view.colVisible[c];
-                             ExplorerStore::SaveFolderView(t.path, t.view);
-                             Invalidate();
-                         }});
+        DarkMenuItem item{ColumnTitle(c), L"", colIcons[c], false, false, false, true,
+                          [this, c]() {
+                              auto& t = m_tab;
+                              t.view.colVisible[c] = !t.view.colVisible[c];
+                              ExplorerStore::SaveFolderView(t.path, t.view);
+                              Invalidate();
+                          }};
+        item.isToggle = true;
+        item.isChecked = vis;
+        items.push_back(std::move(item));
     }
 
     items.push_back(DarkMenuItem::Separator());
-    items.push_back({L"Medya / Video Sütunlarını Aç", L"", L"\uE714", false, true, false, true,
-                     [this]() {
-                         auto& t = m_tab;
-                         t.view.colVisible[static_cast<int>(ExplorerColumn::Duration)] = true;
-                         t.view.colVisible[static_cast<int>(ExplorerColumn::Dimensions)] = true;
-                         t.view.colVisible[static_cast<int>(ExplorerColumn::FrameRate)] = true;
-                         t.view.colVisible[static_cast<int>(ExplorerColumn::Bitrate)] = true;
-                         ExplorerStore::SaveFolderView(t.path, t.view);
-                         Invalidate();
-                     }});
-    items.push_back({L"Sütunları Varsayılana Sıfırla", L"", L"\uE777", false, false, false, true,
+    items.push_back({Loc(L"Reset Columns to Default", L"Sütunları Varsayılana Sıfırla"), L"", L"\uE777", false, false, false, true,
                      [this]() {
                          auto& t = m_tab;
                          bool keepGrid = t.view.isGrid;
@@ -984,11 +1527,26 @@ void ExplorerWindow::BeginInlineEdit(bool isSearch) {
     if (!m_hwnd) return;
     EndInlineEdit(false);
 
-    m_editingSearch = isSearch;
+    m_inlineEditMode = isSearch ? InlineEditMode::Search : InlineEditMode::Address;
     m_inlineEditActive = true;
-    const D2D1_RECT_F& r = isSearch ? m_searchRect : m_addressRect;
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
+    if (isSearch) {
+        m_searchVisible = true;
+        RECT rc{};
+        GetClientRect(m_hwnd, &rc);
+        float winW = static_cast<float>(rc.right - rc.left) / scale;
+        float rx = winW - 4.0f;
+        rx -= 3.0f * (28.0f + 2.0f);
+        rx -= 8.0f;
+        if (AppConfig::Instance().explorerShowSettingsBtn) rx -= 36.0f;
+        if (AppConfig::Instance().explorerShowTerminalBtn) rx -= 36.0f;
+        float searchW = 190.0f;
+        m_searchRect = D2D1::RectF(rx - searchW - 8.0f, 7.0f, rx - 8.0f, kToolBarH - 7.0f);
+        Invalidate();
+    }
+    const D2D1_RECT_F& r = isSearch ? m_searchRect : m_addressRect;
+
     float leftPad = isSearch ? 30.0f : 10.0f;
     float innerH = 18.0f;
     float innerY = r.top + ((r.bottom - r.top) - innerH) * 0.5f;
@@ -1012,25 +1570,166 @@ void ExplorerWindow::BeginInlineEdit(bool isSearch) {
     SendMessageW(m_inlineEdit, EM_SETSEL, 0, -1);
 }
 
+void ExplorerWindow::BeginRenameItem(int visibleIdx) {
+    if (!m_hwnd) return;
+    if (visibleIdx < 0 || visibleIdx >= static_cast<int>(m_tab.visibleIndices.size())) return;
+    EndInlineEdit(false);
+
+    auto& tab = m_tab;
+    EnsureItemVisible(visibleIdx);
+
+    // Clamp scrollY identically to Paint() so the edit box aligns accurately
+    float viewH = m_listRect.bottom - m_listRect.top;
+    if (viewH > 0.0f) {
+        float totalH = 0.0f;
+        if (!tab.view.isGrid) {
+            totalH = static_cast<float>(tab.visibleIndices.size()) * kRowH;
+        } else {
+            int cols = std::max(1, m_gridCols);
+            int totalRows = (static_cast<int>(tab.visibleIndices.size()) + cols - 1) / cols;
+            totalH = totalRows * (kGridCellH + kGridGap) + 20.0f;
+        }
+        float maxScroll = std::max(0.0f, totalH - viewH);
+        tab.scrollY = std::clamp(tab.scrollY, 0.0f, maxScroll);
+    }
+
+    const auto& fe = tab.allEntries[tab.visibleIndices[visibleIdx]];
+    m_inlineEditMode = InlineEditMode::Rename;
+    m_inlineEditActive = true;
+    m_renameTargetPath = fe.fullPath;
+    m_renameVisibleIdx = visibleIdx;
+
+    float boxLeft = 0.0f, boxTop = 0.0f, boxRight = 0.0f, boxBottom = 0.0f;
+    DWORD alignStyle = ES_LEFT;
+    if (!tab.view.isGrid) {
+        float ry = m_listRect.top + visibleIdx * kRowH - tab.scrollY;
+        float iconBaseX = m_colRects[0].left - 6.0f;
+        boxLeft = std::max(m_listRect.left + 8.0f, iconBaseX + 29.0f);
+        boxRight = std::min(m_listRect.right - 18.0f, m_colRects[0].right - 6.0f);
+        if (boxRight < boxLeft + 90.0f) boxRight = std::min(m_listRect.right - 18.0f, boxLeft + 180.0f);
+        boxTop = ry + 3.0f;
+        boxBottom = ry + kRowH - 3.0f;
+    } else {
+        int cols = std::max(1, m_gridCols);
+        int r = visibleIdx / cols;
+        int c = visibleIdx % cols;
+        float gx = m_listRect.left + 12.0f + c * (kGridCellW + kGridGap);
+        float gy = m_listRect.top + 10.0f + r * (kGridCellH + kGridGap) - tab.scrollY;
+        boxLeft = gx + 6.0f;
+        boxRight = gx + kGridCellW - 6.0f;
+        boxTop = gy + 76.0f;
+        boxBottom = gy + 99.0f;
+        alignStyle = ES_CENTER;
+    }
+    m_renameEditRect = D2D1::RectF(boxLeft, boxTop, boxRight, boxBottom);
+
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    float innerH = 18.0f;
+    float innerY = boxTop + ((boxBottom - boxTop) - innerH) * 0.5f;
+    int x = WinUtils::Scale(static_cast<int>(boxLeft + 5.0f), scale);
+    int y = WinUtils::Scale(static_cast<int>(innerY), scale);
+    int w = WinUtils::Scale(static_cast<int>(std::max(40.0f, (boxRight - boxLeft) - 10.0f)), scale);
+    int h = WinUtils::Scale(static_cast<int>(innerH), scale);
+
+    m_inlineEdit = CreateWindowExW(0, L"EDIT", fe.name.c_str(),
+                                   WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | alignStyle,
+                                   x, y, w, h, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!m_editFont) {
+        m_editFont = CreateFontW(-WinUtils::Scale(13, scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                 DEFAULT_PITCH, L"Segoe UI");
+    }
+    SendMessageW(m_inlineEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_editFont), TRUE);
+    SetWindowSubclass(m_inlineEdit, InlineEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    SetForegroundWindow(m_hwnd);
+    SetFocus(m_inlineEdit);
+
+    int selEnd = -1;
+    if (!fe.isDir) {
+        size_t dot = fe.name.rfind(L'.');
+        if (dot != std::wstring::npos && dot > 0) selEnd = static_cast<int>(dot);
+    }
+    SendMessageW(m_inlineEdit, EM_SETSEL, 0, selEnd);
+    Invalidate();
+}
+
+void ExplorerWindow::CreateNewFolderAndRename() {
+    EndInlineEdit(false);
+    std::wstring createdPath;
+    if (!WinUtils::CreateNewFolder(m_tab.path, Loc(L"New Folder", L"Yeni Klasör"), &createdPath, m_hwnd)) return;
+
+    if (!m_tab.searchQuery.empty()) {
+        m_tab.searchQuery.clear();
+        m_searchVisible = false;
+    }
+    RefreshActiveTab();
+
+    std::wstring targetLow = ToLower(CleanPath(createdPath));
+    int visIdx = -1;
+    for (int i = 0; i < static_cast<int>(m_tab.visibleIndices.size()); ++i) {
+        auto& fe = m_tab.allEntries[m_tab.visibleIndices[i]];
+        if (ToLower(CleanPath(fe.fullPath)) == targetLow) {
+            fe.selected = true;
+            visIdx = i;
+            m_tab.lastClickedIdx = i;
+        } else {
+            fe.selected = false;
+        }
+    }
+    if (visIdx >= 0) {
+        BeginRenameItem(visIdx);
+    }
+}
+
 void ExplorerWindow::EndInlineEdit(bool commit) {
     if (!m_inlineEditActive) return;
+    InlineEditMode mode = m_inlineEditMode;
+    std::wstring targetPath = std::move(m_renameTargetPath);
     m_inlineEditActive = false;
+    m_inlineEditMode = InlineEditMode::None;
+    m_renameVisibleIdx = -1;
+    m_renameEditRect = D2D1::RectF(0, 0, 0, 0);
+
+    std::wstring val;
     if (m_inlineEdit && IsWindow(m_inlineEdit)) {
         if (commit) {
             int len = GetWindowTextLengthW(m_inlineEdit);
-            std::wstring val(len, L'\0');
+            val.resize(len);
             GetWindowTextW(m_inlineEdit, val.data(), len + 1);
-            if (m_editingSearch) {
-                m_tab.searchQuery = val;
-                m_tab.scrollY = 0.0f;
-                ApplyFilterAndSort();
-            } else if (!val.empty()) {
-                Navigate(val, true);
-            }
         }
         DestroyWindow(m_inlineEdit);
         m_inlineEdit = nullptr;
     }
+
+    if (commit) {
+        if (mode == InlineEditMode::Search) {
+            m_tab.searchQuery = val;
+            m_searchVisible = !m_tab.searchQuery.empty();
+            m_tab.scrollY = 0.0f;
+            ApplyFilterAndSort();
+        } else if (mode == InlineEditMode::Address && !val.empty()) {
+            Navigate(val, true);
+        } else if (mode == InlineEditMode::Rename && !targetPath.empty()) {
+            while (!val.empty() && std::iswspace(val.front())) val.erase(val.begin());
+            while (!val.empty() && std::iswspace(val.back())) val.pop_back();
+            std::wstring oldName = WinUtils::GetFileName(targetPath);
+            if (!val.empty() && val != oldName) {
+                std::wstring newPath;
+                if (WinUtils::RenameFileOrFolder(targetPath, val, &newPath, m_hwnd)) {
+                    RefreshActiveTab();
+                    std::wstring targetLow = ToLower(CleanPath(newPath));
+                    for (int i = 0; i < static_cast<int>(m_tab.visibleIndices.size()); ++i) {
+                        auto& fe = m_tab.allEntries[m_tab.visibleIndices[i]];
+                        fe.selected = (ToLower(CleanPath(fe.fullPath)) == targetLow);
+                        if (fe.selected) m_tab.lastClickedIdx = i;
+                    }
+                }
+            }
+        }
+    } else if (mode == InlineEditMode::Search) {
+        m_searchVisible = !m_tab.searchQuery.empty();
+    }
+
     if (m_hwnd && IsWindow(m_hwnd)) {
         SetFocus(m_hwnd);
         Invalidate();
@@ -1044,9 +1743,11 @@ LRESULT CALLBACK ExplorerWindow::InlineEditSubclassProc(HWND hwnd, UINT msg, WPA
         if (wParam == VK_RETURN) { self->EndInlineEdit(true); return 0; }
         if (wParam == VK_ESCAPE) { self->EndInlineEdit(false); return 0; }
     } else if (msg == WM_KILLFOCUS) {
-        self->EndInlineEdit(self->m_editingSearch);
+        bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
+                             self->m_inlineEditMode == InlineEditMode::Rename);
+        self->EndInlineEdit(shouldCommit);
         return 0;
-    } else if (msg == WM_KEYUP && self->m_editingSearch) {
+    } else if (msg == WM_KEYUP && self->m_inlineEditMode == InlineEditMode::Search) {
         int len = GetWindowTextLengthW(hwnd);
         std::wstring val(len, L'\0');
         GetWindowTextW(hwnd, val.data(), len + 1);
@@ -1078,7 +1779,7 @@ void ExplorerWindow::OpenSelectedItems() {
     }
     for (const auto& p : sel) {
         if (WinUtils::IsDirectory(p)) CustomFileExplorer::Instance().OpenPath(p);
-        else WinUtils::OpenWithDefaultApp(p);
+        else WinUtils::OpenWithDefaultApp(p, true, m_hwnd);
     }
 }
 
@@ -1163,7 +1864,7 @@ bool ExplorerWindow::IsPointOnToolbarControl(float x, float y) const {
         if (PtIn(m_winBtns[i], x, y)) return true;
     }
     if (PtIn(m_addressRect, x, y)) return true;
-    if (PtIn(m_searchRect, x, y)) return true;
+    if (m_searchVisible && PtIn(m_searchRect, x, y)) return true;
     return false;
 }
 
@@ -1180,66 +1881,99 @@ void ExplorerWindow::Paint() {
     m_d2d.FillRoundRect(D2D1::RectF(0, tbY, sz.width, tbY + kToolBarH), 0.0f, Theme::BgSurface);
     m_d2d.DrawLine(0, tbY + kToolBarH, sz.width, tbY + kToolBarH, Theme::BorderSubtle, 1.0f);
 
-    const wchar_t* navIcons[4] = {L"\uE72B", L"\uE72A", L"\uE74A", L"\uE72C"};
-    float bx = 10.0f;
     for (int i = 0; i < 4; ++i) {
-        m_toolbarBtns[i] = D2D1::RectF(bx, tbY + 7.0f, bx + 30.0f, tbY + kToolBarH - 7.0f);
-        if (m_hoverToolbarBtn == i) m_d2d.FillRoundRect(m_toolbarBtns[i], 6.0f, Theme::BgHover);
-        m_d2d.DrawTextStr(navIcons[i], m_toolbarBtns[i], m_d2d.FontIcon(), Theme::TextPrimary,
-                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        bx += 34.0f;
+        m_toolbarBtns[i] = D2D1::RectF(0, 0, 0, 0);
     }
 
-    // Window control buttons (Minimize, Maximize/Restore, Close) on far right
-    float winBtnW = 38.0f;
-    float rx = sz.width;
+    // New Folder button on top-left (replaces Back/Forward/Up/Refresh)
+    float bx = 10.0f;
+    m_toolbarBtns[5] = D2D1::RectF(bx, tbY + 7.0f, bx + 30.0f, tbY + kToolBarH - 7.0f);
+    if (m_hoverToolbarBtn == 5) m_d2d.FillRoundRect(m_toolbarBtns[5], 6.0f, Theme::BgHover);
+    m_d2d.DrawTextStr(L"\uE8F4", m_toolbarBtns[5], m_d2d.FontIcon(), Theme::TextPrimary,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    bx += 34.0f;
+
+    // Compact window control buttons (Minimize, Maximize/Restore, Close) on far right
+    float winBtnW = 28.0f;
+    float winPadY = 8.0f;
+    float rx = sz.width - 4.0f;
     bool maximized = (m_hwnd && IsZoomed(m_hwnd));
-    const wchar_t* winIcons[3] = {L"\uE921", maximized ? L"\uE923" : L"\uE922", L"\uE8BB"};
     for (int i = 2; i >= 0; --i) {
-        m_winBtns[i] = D2D1::RectF(rx - winBtnW, tbY, rx, tbY + kToolBarH - 1.0f);
+        D2D1_RECT_F r = D2D1::RectF(rx - winBtnW, tbY + winPadY, rx, tbY + kToolBarH - winPadY);
+        m_winBtns[i] = r;
         if (m_hoverWinBtn == i) {
-            m_d2d.FillRoundRect(m_winBtns[i], 0.0f, (i == 2) ? Theme::Danger : Theme::BgHover);
+            m_d2d.FillRoundRect(r, 5.0f, (i == 2) ? Theme::Danger : Theme::BgHover);
         }
         D2D1_COLOR_F icCol = (m_hoverWinBtn == i && i == 2) ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
                                                             : (m_hoverWinBtn == i ? Theme::TextPrimary : Theme::TextSecondary);
-        m_d2d.DrawTextStr(winIcons[i], m_winBtns[i], m_d2d.FontIcon(), icCol,
-                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        rx -= winBtnW;
+        float cx = (r.left + r.right) * 0.5f;
+        float cy = (r.top + r.bottom) * 0.5f;
+        if (i == 0) {
+            m_d2d.DrawLine(cx - 4.5f, cy, cx + 4.5f, cy, icCol, 1.15f);
+        } else if (i == 1) {
+            if (maximized) {
+                m_d2d.DrawLine(cx - 2.0f, cy - 4.0f, cx + 4.5f, cy - 4.0f, icCol, 1.1f);
+                m_d2d.DrawLine(cx + 4.5f, cy - 4.0f, cx + 4.5f, cy + 2.5f, icCol, 1.1f);
+                D2D1_RECT_F front = D2D1::RectF(cx - 4.5f, cy - 2.0f, cx + 2.5f, cy + 4.5f);
+                m_d2d.StrokeRoundRect(front, 1.0f, icCol, 1.1f);
+            } else {
+                D2D1_RECT_F sq = D2D1::RectF(cx - 4.25f, cy - 4.25f, cx + 4.25f, cy + 4.25f);
+                m_d2d.StrokeRoundRect(sq, 1.2f, icCol, 1.1f);
+            }
+        } else {
+            m_d2d.DrawLine(cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, icCol, 1.15f);
+            m_d2d.DrawLine(cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, icCol, 1.15f);
+        }
+        rx -= winBtnW + 2.0f;
     }
 
-    // Subtle divider + draggable caption gap between window controls and explorer buttons
-    m_d2d.DrawLine(rx - 1.0f, tbY + 11.0f, rx - 1.0f, tbY + kToolBarH - 11.0f, Theme::BorderSubtle, 1.0f);
-    rx -= 18.0f;
+    // Subtle compact divider between window controls and explorer buttons
+    m_d2d.DrawLine(rx - 2.0f, tbY + 13.0f, rx - 2.0f, tbY + kToolBarH - 13.0f, Theme::BorderSubtle, 1.0f);
+    rx -= 8.0f;
 
-    const wchar_t* rightIcons[4] = {L"\uE713", L"\uE756", L"\uE8F4", isGrid ? L"\uE8FD" : L"\uF0E2"};
-    for (int i = 0; i < 4; ++i) {
-        int btnId = 7 - i;
-        m_toolbarBtns[btnId] = D2D1::RectF(rx - 32.0f, tbY + 7.0f, rx, tbY + kToolBarH - 7.0f);
-        bool isViewToggle = (btnId == 4);
-        if (isViewToggle && isGrid) m_d2d.FillRoundRect(m_toolbarBtns[btnId], 6.0f, Theme::AccentSoft);
-        else if (m_hoverToolbarBtn == btnId) m_d2d.FillRoundRect(m_toolbarBtns[btnId], 6.0f, Theme::BgHover);
-
-        D2D1_COLOR_F icCol = (btnId == 7 || (isViewToggle && isGrid)) ? Theme::AccentHover : Theme::TextSecondary;
-        m_d2d.DrawTextStr(rightIcons[i], m_toolbarBtns[btnId], m_d2d.FontIcon(), icCol,
+    if (AppConfig::Instance().explorerShowSettingsBtn) {
+        m_toolbarBtns[7] = D2D1::RectF(rx - 32.0f, tbY + 7.0f, rx, tbY + kToolBarH - 7.0f);
+        if (m_hoverToolbarBtn == 7) m_d2d.FillRoundRect(m_toolbarBtns[7], 6.0f, Theme::BgHover);
+        m_d2d.DrawTextStr(L"\uE713", m_toolbarBtns[7], m_d2d.FontIcon(), Theme::AccentHover,
                           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         rx -= 36.0f;
+    } else {
+        m_toolbarBtns[7] = D2D1::RectF(0, 0, 0, 0);
     }
 
-    float searchW = 190.0f;
-    m_searchRect = D2D1::RectF(rx - searchW - 8.0f, tbY + 7.0f, rx - 8.0f, tbY + kToolBarH - 7.0f);
-    m_d2d.DrawTextField(m_searchRect, m_inlineEditActive && m_editingSearch, false, 7.0f, L"\uE721");
-    if (!(m_inlineEditActive && m_editingSearch)) {
-        std::wstring q = !m_tab.searchQuery.empty() ? m_tab.searchQuery : L"Ara... (Ctrl+F)";
-        D2D1_COLOR_F qCol = !m_tab.searchQuery.empty() ? Theme::TextPrimary : Theme::TextMuted;
-        m_d2d.DrawTextStr(q, D2D1::RectF(m_searchRect.left + 30.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
-                          m_d2d.FontSmall(), qCol);
+    if (AppConfig::Instance().explorerShowTerminalBtn) {
+        m_toolbarBtns[6] = D2D1::RectF(rx - 32.0f, tbY + 7.0f, rx, tbY + kToolBarH - 7.0f);
+        if (m_hoverToolbarBtn == 6) m_d2d.FillRoundRect(m_toolbarBtns[6], 6.0f, Theme::BgHover);
+        m_d2d.DrawTextStr(L"\uE756", m_toolbarBtns[6], m_d2d.FontIcon(), Theme::TextSecondary,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        rx -= 36.0f;
+    } else {
+        m_toolbarBtns[6] = D2D1::RectF(0, 0, 0, 0);
     }
 
-    m_addressRect = D2D1::RectF(bx + 6.0f, tbY + 7.0f, m_searchRect.left - 10.0f, tbY + kToolBarH - 7.0f);
-    m_d2d.DrawTextField(m_addressRect, m_inlineEditActive && !m_editingSearch, false, 7.0f);
+    bool showSearch = m_searchVisible || !m_tab.searchQuery.empty() ||
+                      (m_inlineEditActive && m_inlineEditMode == InlineEditMode::Search);
+    float addressRight = rx - 8.0f;
+    if (showSearch) {
+        float searchW = 190.0f;
+        m_searchRect = D2D1::RectF(rx - searchW - 8.0f, tbY + 7.0f, rx - 8.0f, tbY + kToolBarH - 7.0f);
+        m_d2d.DrawTextField(m_searchRect, m_inlineEditActive && m_inlineEditMode == InlineEditMode::Search, false, 7.0f, L"\uE721");
+        if (!(m_inlineEditActive && m_inlineEditMode == InlineEditMode::Search)) {
+            std::wstring q = !m_tab.searchQuery.empty() ? m_tab.searchQuery : Loc(L"Search... (Ctrl+F)", L"Ara... (Ctrl+F)");
+            D2D1_COLOR_F qCol = !m_tab.searchQuery.empty() ? Theme::TextPrimary : Theme::TextMuted;
+            m_d2d.DrawTextStr(q, D2D1::RectF(m_searchRect.left + 30.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
+                              m_d2d.FontSmall(), qCol);
+        }
+        addressRight = m_searchRect.left - 10.0f;
+    } else {
+        m_searchRect = D2D1::RectF(0, 0, 0, 0);
+    }
+
+    m_addressRect = D2D1::RectF(bx + 6.0f, tbY + 7.0f, addressRight, tbY + kToolBarH - 7.0f);
+    m_d2d.DrawTextField(m_addressRect, m_inlineEditActive && m_inlineEditMode == InlineEditMode::Address, false, 7.0f);
 
     m_breadcrumbs.clear();
-    if (!(m_inlineEditActive && !m_editingSearch)) {
+    if (!(m_inlineEditActive && m_inlineEditMode == InlineEditMode::Address)) {
         const std::wstring& curPath = m_tab.path;
         std::vector<std::pair<std::wstring, std::wstring>> parts;
         size_t pos = 0;
@@ -1288,19 +2022,8 @@ void ExplorerWindow::Paint() {
                    (m_hoverSidebarDivider || m_resizingSidebar) ? Theme::BorderAccent : Theme::BorderSubtle,
                    (m_hoverSidebarDivider || m_resizingSidebar) ? 2.0f : 1.0f);
 
-    float sy = contentTop + 12.0f;
-    m_quickHeaderRect = D2D1::RectF(8.0f, sy - 2.0f, m_sidebarW - 8.0f, sy + 22.0f);
+    float sy = contentTop + 10.0f;
     bool pinHov = (m_isDragging && m_dropKind == DropTargetKind::PinQuickAccess);
-    if (pinHov) {
-        m_d2d.FillRoundRect(m_quickHeaderRect, 5.0f, Theme::AccentSoft);
-    }
-    m_d2d.DrawTextStr(L"HIZLI ERİŞİM", D2D1::RectF(14.0f, sy, m_sidebarW - 38.0f, sy + 20.0f), m_d2d.FontSmall(),
-                      pinHov ? Theme::AccentHover : Theme::TextMuted);
-    m_quickAddRect = D2D1::RectF(m_sidebarW - 32.0f, sy - 1.0f, m_sidebarW - 10.0f, sy + 21.0f);
-    if (m_hoverQuickAdd) m_d2d.FillRoundRect(m_quickAddRect, 5.0f, Theme::BgHover);
-    m_d2d.DrawTextStr(L"+", m_quickAddRect, m_d2d.FontBody(), m_hoverQuickAdd ? Theme::AccentHover : Theme::TextSecondary,
-                      DWRITE_TEXT_ALIGNMENT_CENTER);
-    sy += 24.0f;
 
     std::wstring activePathLower = ToLower(CleanPath(m_tab.path));
     m_quickRects.clear();
@@ -1382,10 +2105,49 @@ void ExplorerWindow::Paint() {
         sy += 32.0f;
     }
 
-    // Insertion line while reordering Quick Access items
-    if (m_isReorderingQuick && m_quickDropInsertIdx >= 0 && !m_quickRects.empty()) {
-        float lineY = (m_quickDropInsertIdx < static_cast<int>(m_quickRects.size()))
-                          ? (m_quickRects[m_quickDropInsertIdx].top - 1.0f)
+    // Optional Recycle Bin entry inside Quick Access (controlled from Control Center)
+    if (AppConfig::Instance().explorerShowRecycleBin) {
+        D2D1_RECT_F r = D2D1::RectF(8.0f, sy, m_sidebarW - 8.0f, sy + 30.0f);
+        m_recycleBinRect = r;
+        if (m_hoverRecycleBin && !m_isDragging && !m_isReorderingQuick) {
+            m_d2d.FillRoundRect(r, 6.0f, Theme::BgHover);
+        }
+
+        bool isFull = (m_recycleItemCount > 0);
+        ComPtr<ID2D1Bitmap>& rbIcon = isFull ? m_recycleIconFull : m_recycleIconEmpty;
+        if (!rbIcon) {
+            SHSTOCKICONINFO sii{};
+            sii.cbSize = sizeof(sii);
+            if (SUCCEEDED(SHGetStockIconInfo(isFull ? SIID_RECYCLERFULL : SIID_RECYCLER,
+                                             SHGSI_ICON | SHGSI_SMALLICON, &sii)) && sii.hIcon) {
+                rbIcon = m_d2d.CreateBitmapFromIcon(sii.hIcon);
+                DestroyIcon(sii.hIcon);
+            }
+        }
+        if (rbIcon) {
+            rt->DrawBitmap(rbIcon.Get(), D2D1::RectF(r.left + 9.0f, r.top + 6.0f, r.left + 27.0f, r.top + 24.0f),
+                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            m_d2d.DrawTextStr(L"\uE74D", D2D1::RectF(r.left + 8.0f, r.top, r.left + 28.0f, r.bottom),
+                              m_d2d.FontIcon(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        m_d2d.DrawTextStr(Loc(L"Recycle Bin", L"Geri Dönüşüm Kutusu"), D2D1::RectF(r.left + 32.0f, r.top, r.right - 8.0f, r.bottom),
+                          m_d2d.FontBody(), Theme::TextSecondary);
+        sy += 32.0f;
+    } else {
+        m_recycleBinRect = D2D1::RectF(0, 0, 0, 0);
+    }
+
+    // Insertion line while reordering Quick Access items or dragging folder(s) into Quick Access
+    int visualInsertIdx = -1;
+    if (m_isReorderingQuick && m_quickDropInsertIdx >= 0) {
+        visualInsertIdx = m_quickDropInsertIdx;
+    } else if (m_isDragging && m_dropKind == DropTargetKind::PinQuickAccess && m_dropTargetIndex >= 0) {
+        visualInsertIdx = m_dropTargetIndex;
+    }
+    if (visualInsertIdx >= 0 && !m_quickRects.empty()) {
+        float lineY = (visualInsertIdx < static_cast<int>(m_quickRects.size()))
+                          ? (m_quickRects[visualInsertIdx].top - 1.0f)
                           : (m_quickRects.back().bottom + 1.0f);
         m_d2d.FillRoundRect(D2D1::RectF(12.0f, lineY - 1.2f, m_sidebarW - 12.0f, lineY + 1.3f), 1.2f, Theme::Accent);
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(12.0f, lineY), 3.0f, 3.0f), m_d2d.Brush(Theme::Accent));
@@ -1394,21 +2156,22 @@ void ExplorerWindow::Paint() {
     // Dedicated glowing drop zone to pin folders to Quick Access while dragging
     if (m_isDragging && m_dragHasFolder) {
         m_quickPinDropRect = D2D1::RectF(8.0f, sy + 2.0f, m_sidebarW - 8.0f, sy + 36.0f);
-        m_d2d.FillRoundRect(m_quickPinDropRect, 7.0f, pinHov ? Theme::AccentSoft : Theme::BgElevated);
-        m_d2d.StrokeRoundRect(m_quickPinDropRect, 7.0f, pinHov ? Theme::Accent : Theme::BorderAccent, pinHov ? 1.6f : 1.0f);
+        bool pinBtnHov = pinHov && PtIn(m_quickPinDropRect, m_dragCurX, m_dragCurY);
+        m_d2d.FillRoundRect(m_quickPinDropRect, 7.0f, pinBtnHov ? Theme::AccentSoft : Theme::BgElevated);
+        m_d2d.StrokeRoundRect(m_quickPinDropRect, 7.0f, pinBtnHov ? Theme::Accent : Theme::BorderAccent, pinBtnHov ? 1.6f : 1.0f);
         m_d2d.DrawTextStr(L"\uE718", D2D1::RectF(m_quickPinDropRect.left + 8.0f, m_quickPinDropRect.top,
                                                  m_quickPinDropRect.left + 28.0f, m_quickPinDropRect.bottom),
-                          m_d2d.FontIcon(), pinHov ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Hızlı Erişime Sabitle", D2D1::RectF(m_quickPinDropRect.left + 30.0f, m_quickPinDropRect.top,
+                          m_d2d.FontIcon(), pinBtnHov ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"Pin to Quick Access", L"Hızlı Erişime Sabitle"), D2D1::RectF(m_quickPinDropRect.left + 30.0f, m_quickPinDropRect.top,
                                                                 m_quickPinDropRect.right - 6.0f, m_quickPinDropRect.bottom),
-                          m_d2d.FontSmall(), pinHov ? Theme::TextPrimary : Theme::TextSecondary);
+                          m_d2d.FontSmall(), pinBtnHov ? Theme::TextPrimary : Theme::TextSecondary);
         sy += 40.0f;
     } else {
         m_quickPinDropRect = D2D1::RectF(0, 0, 0, 0);
     }
 
     sy += 12.0f;
-    m_d2d.DrawTextStr(L"SÜRÜCÜLER", D2D1::RectF(14.0f, sy, m_sidebarW - 10.0f, sy + 18.0f), m_d2d.FontSmall(), Theme::TextMuted);
+    m_d2d.DrawTextStr(Loc(L"DRIVES", L"SÜRÜCÜLER"), D2D1::RectF(14.0f, sy, m_sidebarW - 10.0f, sy + 18.0f), m_d2d.FontSmall(), Theme::TextMuted);
     sy += 22.0f;
 
     m_driveRects.clear();
@@ -1493,8 +2256,20 @@ void ExplorerWindow::Paint() {
         float viewH = m_listRect.bottom - m_listRect.top;
 
         if (tab.visibleIndices.empty()) {
-            m_d2d.DrawTextStr(L"Bu klasör boş.", m_listRect, m_d2d.FontBody(), Theme::TextMuted,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            m_scroll.ClearPane(0);
+            if (tab.lastLoadError != ERROR_SUCCESS) {
+                std::wstring errMsg = tab.lastLoadErrorText.empty()
+                                          ? Loc(L"Could not access this folder.", L"Bu klasöre erişilemedi.")
+                                          : tab.lastLoadErrorText;
+                m_d2d.DrawTextStr(errMsg, m_listRect, m_d2d.FontBody(), Theme::Warning,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                const wchar_t* emptyMsg = !tab.searchQuery.empty()
+                                              ? Loc(L"No items match your search.", L"Aramayla eşleşen öğe bulunamadı.")
+                                              : Loc(L"This folder is empty.", L"Bu klasör boş.");
+                m_d2d.DrawTextStr(emptyMsg, m_listRect, m_d2d.FontBody(), Theme::TextMuted,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
         } else if (!isGrid) {
             float totalH = static_cast<float>(tab.visibleIndices.size()) * kRowH;
             float maxScroll = std::max(0.0f, totalH - viewH);
@@ -1556,7 +2331,11 @@ void ExplorerWindow::Paint() {
                         m_d2d.DrawFolderGlyph(iconBaseX + 8.0f, ry + 7.0f, 16.0f, fe.folderIcon.color);
                     }
                 } else {
-                    if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
+                    if (ID2D1Bitmap* thumb = GetThumbnailBitmap(fe)) {
+                        DrawThumbnailInRect(rt, m_d2d, thumb,
+                                            D2D1::RectF(iconBaseX + 4.0f, ry + 3.0f, iconBaseX + 28.0f, ry + 27.0f),
+                                            4.0f, false);
+                    } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                         rt->DrawBitmap(bmp, D2D1::RectF(iconBaseX + 7.0f, ry + 6.0f, iconBaseX + 25.0f, ry + 24.0f),
                                        1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     } else {
@@ -1565,8 +2344,13 @@ void ExplorerWindow::Paint() {
                 }
 
                 D2D1_COLOR_F nameCol = fe.isHidden ? Theme::TextMuted : Theme::TextPrimary;
-                m_d2d.DrawTextStr(fe.name, D2D1::RectF(iconBaseX + 32.0f, ry, m_colRects[0].right - 8.0f, ry + kRowH),
-                                  m_d2d.FontBody(), nameCol);
+                if (m_inlineEditActive && m_inlineEditMode == InlineEditMode::Rename && r == m_renameVisibleIdx) {
+                    m_d2d.FillRoundRect(m_renameEditRect, 5.0f, Theme::BgInputFocus);
+                    m_d2d.StrokeRoundRect(m_renameEditRect, 5.0f, Theme::BorderAccent, 1.2f);
+                } else {
+                    m_d2d.DrawTextStr(fe.name, D2D1::RectF(iconBaseX + 32.0f, ry, m_colRects[0].right - 8.0f, ry + kRowH),
+                                      m_d2d.FontBody(), nameCol);
+                }
 
                 for (int c = 1; c < kExplorerColCount; ++c) {
                     if (!m_colVisible[c]) continue;
@@ -1577,8 +2361,19 @@ void ExplorerWindow::Paint() {
                     case ExplorerColumn::DateModified: cellText = &fe.dateStr; break;
                     case ExplorerColumn::Type:         cellText = &fe.typeLabel; break;
                     case ExplorerColumn::Size:
+                        if (fe.isDir && !fe.sizeCalculated) {
+                            float spinCx = m_colRects[c].right - 14.0f;
+                            float spinCy = ry + kRowH * 0.5f;
+                            float spinnerPhase = static_cast<float>(GetTickCount64() % 900ULL) / 900.0f * 6.2831853f;
+                            DrawLoadingSpinner(rt, m_d2d, spinCx, spinCy, 5.2f, spinnerPhase);
+                            if (!fe.sizeStr.empty() && (spinCx - 10.0f) > (m_colRects[c].left + 4.0f)) {
+                                m_d2d.DrawTextStr(fe.sizeStr,
+                                                  D2D1::RectF(m_colRects[c].left + 4.0f, ry, spinCx - 10.0f, ry + kRowH),
+                                                  m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                            }
+                            continue;
+                        }
                         cellText = &fe.sizeStr;
-                        if (fe.isDir && !fe.sizeCalculated) cellCol = Theme::TextMuted;
                         break;
                     case ExplorerColumn::DateCreated:  cellText = &fe.createdDateStr; break;
                     case ExplorerColumn::Extension:    cellText = &fe.extUpper; break;
@@ -1599,11 +2394,10 @@ void ExplorerWindow::Paint() {
                 }
             }
 
-            if (maxScroll > 0.0f) {
-                float thumbH = std::max(28.0f, (viewH / totalH) * viewH);
-                float thumbY = m_listRect.top + (tab.scrollY / maxScroll) * (viewH - thumbH);
-                m_d2d.FillRoundRect(D2D1::RectF(sz.width - 9.0f, thumbY, sz.width - 3.0f, thumbY + thumbH), 3.0f, Theme::BorderSubtle);
-            }
+            ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+                sz.width - 1.0f, m_listRect.top, m_listRect.bottom, totalH, tab.scrollY, 28.0f, 14.0f, 2.5f, 5.5f);
+            m_scroll.SetPane(0, sb);
+            m_scroll.DrawPane(m_d2d, 0);
         } else {
             float availW = (m_listRect.right - m_listRect.left) - 28.0f;
             m_gridCols = std::max(1, static_cast<int>((availW + kGridGap) / (kGridCellW + kGridGap)));
@@ -1638,7 +2432,7 @@ void ExplorerWindow::Paint() {
                     }
 
                     float icX = gx + kGridCellW * 0.5f - 18.0f;
-                    float icY = gy + 14.0f;
+                    float icY = gy + 20.0f;
                     if (fe.isDir) {
                         if (fe.folderIcon.isCustom) {
                             D2D1_RECT_F badge = D2D1::RectF(icX - 2.0f, icY - 2.0f, icX + 38.0f, icY + 38.0f);
@@ -1674,7 +2468,10 @@ void ExplorerWindow::Paint() {
                             m_d2d.DrawFolderGlyph(icX, icY, 36.0f, fe.folderIcon.color);
                         }
                     } else {
-                        if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
+                        if (ID2D1Bitmap* thumb = GetThumbnailBitmap(fe)) {
+                            D2D1_RECT_F thumbBox = D2D1::RectF(gx + 3.0f, gy + 3.0f, gx + kGridCellW - 3.0f, gy + 75.0f);
+                            DrawThumbnailInRect(rt, m_d2d, thumb, thumbBox, 7.0f, IsVideoExt(fe.extLower));
+                        } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                             rt->DrawBitmap(bmp, D2D1::RectF(icX, icY, icX + 36.0f, icY + 36.0f),
                                            1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                         } else {
@@ -1682,18 +2479,34 @@ void ExplorerWindow::Paint() {
                         }
                     }
 
-                    m_d2d.DrawTextStr(fe.name, D2D1::RectF(card.left + 6.0f, gy + 56.0f, card.right - 6.0f, gy + 76.0f),
-                                      m_d2d.FontSmall(), fe.isHidden ? Theme::TextMuted : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    m_d2d.DrawTextStr(fe.sizeStr, D2D1::RectF(card.left + 6.0f, gy + 76.0f, card.right - 6.0f, gy + 94.0f),
-                                      m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    if (m_inlineEditActive && m_inlineEditMode == InlineEditMode::Rename && idx == m_renameVisibleIdx) {
+                        m_d2d.FillRoundRect(m_renameEditRect, 5.0f, Theme::BgInputFocus);
+                        m_d2d.StrokeRoundRect(m_renameEditRect, 5.0f, Theme::BorderAccent, 1.2f);
+                    } else {
+                        m_d2d.DrawTextStr(fe.name, D2D1::RectF(card.left + 6.0f, gy + 78.0f, card.right - 6.0f, gy + 97.0f),
+                                          m_d2d.FontSmall(), fe.isHidden ? Theme::TextMuted : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
+                    if (fe.isDir && !fe.sizeCalculated) {
+                        float spinnerPhase = static_cast<float>(GetTickCount64() % 900ULL) / 900.0f * 6.2831853f;
+                        if (!fe.sizeStr.empty()) {
+                            float spinCx = card.right - 14.0f;
+                            DrawLoadingSpinner(rt, m_d2d, spinCx, gy + 106.0f, 4.8f, spinnerPhase);
+                            m_d2d.DrawTextStr(fe.sizeStr, D2D1::RectF(card.left + 6.0f, gy + 97.0f, spinCx - 9.0f, gy + 115.0f),
+                                              m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        } else {
+                            DrawLoadingSpinner(rt, m_d2d, (card.left + card.right) * 0.5f, gy + 106.0f, 5.0f, spinnerPhase);
+                        }
+                    } else {
+                        m_d2d.DrawTextStr(fe.sizeStr, D2D1::RectF(card.left + 6.0f, gy + 97.0f, card.right - 6.0f, gy + 115.0f),
+                                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    }
                 }
             }
 
-            if (maxScroll > 0.0f) {
-                float thumbH = std::max(28.0f, (viewH / totalH) * viewH);
-                float thumbY = m_listRect.top + (tab.scrollY / maxScroll) * (viewH - thumbH);
-                m_d2d.FillRoundRect(D2D1::RectF(sz.width - 9.0f, thumbY, sz.width - 3.0f, thumbY + thumbH), 3.0f, Theme::BorderSubtle);
-            }
+            ScrollUI::ScrollbarGeom sb = ScrollUI::ComputeVertical(
+                sz.width - 1.0f, m_listRect.top, m_listRect.bottom, totalH, tab.scrollY, 28.0f, 14.0f, 2.5f, 5.5f);
+            m_scroll.SetPane(0, sb);
+            m_scroll.DrawPane(m_d2d, 0);
         }
     }
 
@@ -1713,6 +2526,7 @@ void ExplorerWindow::Paint() {
         }
     }
     rt->PopAxisAlignedClip();
+    m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     // 6. STATUS BAR
     m_d2d.FillRoundRect(D2D1::RectF(0, contentBot, sz.width, sz.height), 0.0f, Theme::BgSurface);
@@ -1739,25 +2553,35 @@ void ExplorerWindow::Paint() {
                 }
             }
         }
-        std::wstring status = std::to_wstring(tab.visibleIndices.size()) + L" öğe";
+        std::wstring status = std::to_wstring(tab.visibleIndices.size()) + Loc(L" items", L" öğe");
         if (selCount > 0) {
-            status += L"   •   " + std::to_wstring(selCount) + L" seçili";
+            status += L"   •   " + std::to_wstring(selCount) + Loc(L" selected", L" seçili");
             if (selBytes > 0) status += L" (" + WinUtils::FormatFileSize(selBytes) + L")";
             if (selDuration100ns > 0) {
-                status += (selDurationCount > 1 ? L"   •   Toplam Süre: " : L"   •   Süre: ") +
+                status += std::wstring(selDurationCount > 1 ? Loc(L"   •   Total Duration: ", L"   •   Toplam Süre: ")
+                                                            : Loc(L"   •   Duration: ", L"   •   Süre: ")) +
                           FormatDuration100ns(selDuration100ns);
             }
             if (selCount == 1 && !singleDims.empty()) {
                 status += L"   •   " + singleDims;
             }
         }
-        m_d2d.DrawTextStr(status, D2D1::RectF(14.0f, contentBot, sz.width - 310.0f, sz.height),
+        m_d2d.DrawTextStr(status, D2D1::RectF(14.0f, contentBot, sz.width - 344.0f, sz.height),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
-        std::wstring rightStatus = (tab.view.isGrid ? L"Izgara" : L"Liste");
-        rightStatus += L"   •   Ctrl+N: Yeni Pencere   •   Orta Tık: Üst Klasör";
-        m_d2d.DrawTextStr(rightStatus, D2D1::RectF(sz.width - 310.0f, contentBot, sz.width - 14.0f, sz.height),
+        std::wstring rightStatus = (tab.view.isGrid ? Loc(L"Grid", L"Izgara") : Loc(L"List", L"Liste"));
+        rightStatus += Loc(L"   •   Ctrl+N: New Window   •   Middle Click: Up",
+                           L"   •   Ctrl+N: Yeni Pencere   •   Orta Tık: Üst Klasör");
+        m_d2d.DrawTextStr(rightStatus, D2D1::RectF(sz.width - 344.0f, contentBot, sz.width - 46.0f, sz.height),
                           m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+        // View toggle button (List / Grid) on bottom-right status bar
+        m_toolbarBtns[4] = D2D1::RectF(sz.width - 36.0f, contentBot + 3.0f, sz.width - 6.0f, sz.height - 3.0f);
+        if (isGrid) m_d2d.FillRoundRect(m_toolbarBtns[4], 5.0f, Theme::AccentSoft);
+        else if (m_hoverToolbarBtn == 4) m_d2d.FillRoundRect(m_toolbarBtns[4], 5.0f, Theme::BgHover);
+        D2D1_COLOR_F viewIcCol = isGrid ? Theme::AccentHover : (m_hoverToolbarBtn == 4 ? Theme::TextPrimary : Theme::TextSecondary);
+        m_d2d.DrawTextStr(isGrid ? L"\uE8FD" : L"\uF0E2", m_toolbarBtns[4], m_d2d.FontIcon(), viewIcCol,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
     // 7. FLOATING DRAG PREVIEW BADGE
@@ -1765,14 +2589,15 @@ void ExplorerWindow::Paint() {
         bool isCopy = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         std::wstring mainText = (m_dragPaths.size() == 1)
                                     ? WinUtils::GetFileName(m_dragPaths[0])
-                                    : (std::to_wstring(m_dragPaths.size()) + L" öğe");
+                                    : (std::to_wstring(m_dragPaths.size()) + Loc(L" items", L" öğe"));
         std::wstring subText;
         if (m_dropKind == DropTargetKind::PinQuickAccess) {
-            subText = L"Hızlı Erişime Sabitle";
+            subText = m_dropTargetLabel.empty() ? Loc(L"Pin to Quick Access", L"Hızlı Erişime Sabitle") : m_dropTargetLabel;
         } else if (m_dropKind != DropTargetKind::None && !m_dropTargetLabel.empty()) {
-            subText = (isCopy ? L"Kopyala → " : L"Taşı → ") + m_dropTargetLabel;
+            subText = std::wstring(isCopy ? Loc(L"Copy → ", L"Kopyala → ") : Loc(L"Move → ", L"Taşı → ")) + m_dropTargetLabel;
         } else {
-            subText = isCopy ? L"Kopyalamak için bırakın" : L"Taşımak için sürükleyin (Ctrl: Kopyala)";
+            subText = isCopy ? Loc(L"Drop to copy", L"Kopyalamak için bırakın")
+                             : Loc(L"Drag to move (Ctrl: Copy)", L"Taşımak için sürükleyin (Ctrl: Kopyala)");
         }
 
         float badgeW = std::clamp(static_cast<float>(std::max(mainText.size(), subText.size())) * 7.2f + 44.0f, 170.0f, 300.0f);
@@ -1794,11 +2619,88 @@ void ExplorerWindow::Paint() {
                           m_d2d.FontSmall(), m_dropKind != DropTargetKind::None ? Theme::AccentHover : Theme::TextMuted);
     }
 
+    // 8. DRIVE HOVER TOOLTIP (Total & Free Space)
+    if (m_hoverDrive >= 0 &&
+        m_hoverDrive < static_cast<int>(m_drives.size()) &&
+        m_hoverDrive < static_cast<int>(m_driveRects.size()) &&
+        !m_isDragging && !m_isReorderingQuick && !m_resizingSidebar && m_resizingCol < 0 && !m_isMarquee) {
+        const auto& d = m_drives[m_hoverDrive];
+        const auto& dr = m_driveRects[m_hoverDrive];
+
+        if (d.totalBytes > 0) {
+            std::wstring totalStr = WinUtils::FormatFileSize(d.totalBytes);
+            std::wstring freeStr = WinUtils::FormatFileSize(d.freeBytes);
+            double usedFrac = 1.0 - (static_cast<double>(d.freeBytes) / static_cast<double>(d.totalBytes));
+            usedFrac = std::clamp(usedFrac, 0.0, 1.0);
+            int usedPct = static_cast<int>(usedFrac * 100.0 + 0.5);
+            std::wstring pctStr = I18n::IsTurkish()
+                                      ? (L"%" + std::to_wstring(usedPct) + L" dolu")
+                                      : (std::to_wstring(usedPct) + L"% full");
+
+            float headerNeeded = static_cast<float>(d.label.size() + pctStr.size()) * 6.8f + 42.0f;
+            float rowNeeded = std::max(
+                static_cast<float>(totalStr.size()) * 6.8f + 115.0f,
+                static_cast<float>(freeStr.size()) * 6.8f + 115.0f);
+            float tipW = std::clamp(std::max(headerNeeded, rowNeeded), 204.0f, 320.0f);
+            float tipH = 82.0f;
+            float tx = std::clamp(dr.right + 10.0f, 8.0f, std::max(8.0f, sz.width - tipW - 8.0f));
+            float ty = std::clamp(dr.top + ((dr.bottom - dr.top) - tipH) * 0.5f, 8.0f, std::max(8.0f, sz.height - tipH - 8.0f));
+            D2D1_RECT_F tipR = D2D1::RectF(tx, ty, tx + tipW, ty + tipH);
+
+            m_d2d.FillRoundRect(D2D1::RectF(tx + 2.0f, ty + 3.0f, tx + tipW + 2.0f, ty + tipH + 3.0f),
+                                8.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.38f));
+            m_d2d.FillRoundRect(tipR, 8.0f, Theme::BgMenu);
+            m_d2d.StrokeRoundRect(tipR, 8.0f, Theme::BorderHover, 1.0f);
+
+            m_d2d.DrawTextStr(d.label, D2D1::RectF(tx + 12.0f, ty + 8.0f, tx + tipW - 72.0f, ty + 26.0f),
+                              m_d2d.FontSmall(), Theme::TextPrimary);
+            m_d2d.DrawTextStr(pctStr, D2D1::RectF(tx + tipW - 70.0f, ty + 8.0f, tx + tipW - 12.0f, ty + 26.0f),
+                              m_d2d.FontSmall(), usedFrac > 0.88 ? Theme::Danger : Theme::TextMuted,
+                              DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            D2D1_RECT_F barBg = D2D1::RectF(tx + 12.0f, ty + 29.0f, tx + tipW - 12.0f, ty + 33.5f);
+            m_d2d.FillRoundRect(barBg, 2.0f, Theme::BgElevated);
+            D2D1_RECT_F barFg = D2D1::RectF(barBg.left, barBg.top,
+                                            barBg.left + (barBg.right - barBg.left) * static_cast<float>(usedFrac),
+                                            barBg.bottom);
+            m_d2d.FillRoundRect(barFg, 2.0f, usedFrac > 0.88 ? Theme::Danger : Theme::Accent);
+
+            m_d2d.DrawTextStr(Loc(L"Total Size", L"Toplam Boyut"), D2D1::RectF(tx + 12.0f, ty + 40.0f, tx + 108.0f, ty + 56.0f),
+                              m_d2d.FontSmall(), Theme::TextSecondary);
+            m_d2d.DrawTextStr(totalStr, D2D1::RectF(tx + 110.0f, ty + 40.0f, tx + tipW - 12.0f, ty + 56.0f),
+                              m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            m_d2d.DrawTextStr(Loc(L"Free Space", L"Boş Alan"), D2D1::RectF(tx + 12.0f, ty + 58.0f, tx + 108.0f, ty + 74.0f),
+                              m_d2d.FontSmall(), Theme::TextSecondary);
+            m_d2d.DrawTextStr(freeStr, D2D1::RectF(tx + 110.0f, ty + 58.0f, tx + tipW - 12.0f, ty + 74.0f),
+                              m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        } else {
+            float tipW = std::clamp(static_cast<float>(d.label.size()) * 6.8f + 32.0f, 170.0f, 280.0f);
+            float tipH = 52.0f;
+            float tx = std::clamp(dr.right + 10.0f, 8.0f, std::max(8.0f, sz.width - tipW - 8.0f));
+            float ty = std::clamp(dr.top + ((dr.bottom - dr.top) - tipH) * 0.5f, 8.0f, std::max(8.0f, sz.height - tipH - 8.0f));
+            D2D1_RECT_F tipR = D2D1::RectF(tx, ty, tx + tipW, ty + tipH);
+
+            m_d2d.FillRoundRect(D2D1::RectF(tx + 2.0f, ty + 3.0f, tx + tipW + 2.0f, ty + tipH + 3.0f),
+                                8.0f, D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.38f));
+            m_d2d.FillRoundRect(tipR, 8.0f, Theme::BgMenu);
+            m_d2d.StrokeRoundRect(tipR, 8.0f, Theme::BorderHover, 1.0f);
+
+            m_d2d.DrawTextStr(d.label, D2D1::RectF(tx + 12.0f, ty + 8.0f, tx + tipW - 12.0f, ty + 26.0f),
+                              m_d2d.FontSmall(), Theme::TextPrimary);
+            m_d2d.DrawTextStr(Loc(L"Size information unavailable", L"Boyut bilgisi alınamadı"), D2D1::RectF(tx + 12.0f, ty + 26.0f, tx + tipW - 12.0f, ty + 44.0f),
+                              m_d2d.FontSmall(), Theme::TextMuted);
+        }
+    }
+
     m_d2d.EndDraw();
 }
 
 void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, bool shift) {
     m_typeAheadQuery.clear();
+    if (m_inlineEditActive && m_inlineEditMode == InlineEditMode::Rename) {
+        EndInlineEdit(true);
+    }
 
     // Window control buttons (Minimize, Maximize/Restore, Close)
     if (PtIn(m_winBtns[0], x, y)) { ShowWindow(m_hwnd, SW_MINIMIZE); return; }
@@ -1824,11 +2726,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         return;
     }
     if (PtIn(m_toolbarBtns[5], x, y)) {
-        std::wstring name;
-        if (DarkInputDialog::Show(m_hwnd, L"Yeni Klasör", L"Klasör adı:", L"Yeni Klasör", name) && !name.empty()) {
-            WinUtils::CreateNewFolder(tab.path, name);
-            RefreshActiveTab();
-        }
+        CreateNewFolderAndRename();
         return;
     }
     if (PtIn(m_toolbarBtns[6], x, y)) { WinUtils::OpenTerminalAt(tab.path); return; }
@@ -1838,7 +2736,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         if (PtIn(seg.rect, x, y)) { Navigate(seg.fullPath, true); return; }
     }
     if (PtIn(m_addressRect, x, y)) { BeginInlineEdit(false); return; }
-    if (PtIn(m_searchRect, x, y)) { BeginInlineEdit(true); return; }
+    if (m_searchVisible && PtIn(m_searchRect, x, y)) { BeginInlineEdit(true); return; }
 
     if (HitTestSidebarDivider(x, y)) {
         m_resizingSidebar = true;
@@ -1848,7 +2746,6 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         return;
     }
 
-    if (PtIn(m_quickAddRect, x, y)) { AddToQuickAccess(tab.path); return; }
     for (int i = 0; i < static_cast<int>(m_quickRects.size()); ++i) {
         if (PtIn(m_quickRemoveRects[i], x, y)) { RemoveFromQuickAccess(m_quickAccess[i].path); return; }
         if (PtIn(m_quickRects[i], x, y)) {
@@ -1861,6 +2758,10 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
             }
             return;
         }
+    }
+    if (AppConfig::Instance().explorerShowRecycleBin && PtIn(m_recycleBinRect, x, y)) {
+        ShellExecuteW(m_hwnd, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
     }
     for (int i = 0; i < static_cast<int>(m_driveRects.size()); ++i) {
         if (PtIn(m_driveRects[i], x, y)) { Navigate(m_drives[i].root, true); return; }
@@ -2044,10 +2945,23 @@ void ExplorerWindow::UpdateDragTarget(float x, float y) {
         return false;
     };
 
-    // 1. Quick Access Pin Zone (Header or dedicated glowing drop zone)
-    if (m_dragHasFolder && (PtIn(m_quickHeaderRect, x, y) || PtIn(m_quickPinDropRect, x, y))) {
+    // 1. Quick Access Pin / Position Zone
+    bool inQuickList = !m_quickRects.empty() &&
+                       x >= 0.0f && x <= m_sidebarW &&
+                       y >= (m_quickRects.front().top - 6.0f) &&
+                       y <= (m_quickRects.back().bottom + 6.0f);
+    if (m_dragAllFolders && inQuickList) {
         m_dropKind = DropTargetKind::PinQuickAccess;
-        m_dropTargetLabel = L"Hızlı Erişime Sabitle";
+        m_dropTargetIndex = ComputeQuickInsertIndex(y);
+        m_dropTargetLabel = (m_dragPaths.size() == 1 && IsInQuickAccess(m_dragPaths[0]))
+                                ? Loc(L"Position in Quick Access", L"Hızlı Erişimde Konumlandır")
+                                : Loc(L"Pin to Quick Access", L"Hızlı Erişime Sabitle");
+        return;
+    }
+    if (m_dragHasFolder && PtIn(m_quickPinDropRect, x, y)) {
+        m_dropKind = DropTargetKind::PinQuickAccess;
+        m_dropTargetIndex = static_cast<int>(m_quickRects.size());
+        m_dropTargetLabel = Loc(L"Pin to Quick Access", L"Hızlı Erişime Sabitle");
         return;
     }
 
@@ -2108,6 +3022,7 @@ void ExplorerWindow::UpdateDragTarget(float x, float y) {
 void ExplorerWindow::CompleteDrag(float x, float y) {
     UpdateDragTarget(x, y);
     DropTargetKind kind = m_dropKind;
+    int targetIdx = m_dropTargetIndex;
     std::wstring dest = m_dropTargetPath;
     std::vector<std::wstring> paths = m_dragPaths;
     bool isCopy = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -2117,8 +3032,12 @@ void ExplorerWindow::CompleteDrag(float x, float y) {
     if (paths.empty()) return;
 
     if (kind == DropTargetKind::PinQuickAccess) {
+        int ins = targetIdx;
         for (const auto& p : paths) {
-            if (WinUtils::IsDirectory(p)) AddToQuickAccess(p);
+            if (WinUtils::IsDirectory(p)) {
+                int placed = AddToQuickAccess(p, ins);
+                if (ins >= 0 && placed >= 0) ins = placed + 1;
+            }
         }
         return;
     }
@@ -2135,6 +3054,7 @@ void ExplorerWindow::CancelDrag() {
     m_dragPending = false;
     m_isDragging = false;
     m_dragHasFolder = false;
+    m_dragAllFolders = false;
     m_deferSingleSelectIdx = -1;
     m_dragPaths.clear();
     m_dropKind = DropTargetKind::None;
@@ -2166,10 +3086,20 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
     float x = pt.x / scale;
     float y = pt.y / scale;
 
-    // Check if dropped on Quick Access header to pin folder(s)
-    if (PtIn(m_quickHeaderRect, x, y)) {
+    // If all externally dropped items are folders and dropped onto Quick Access, pin/position them there
+    bool allDirs = true;
+    for (const auto& p : files) {
+        if (!WinUtils::IsDirectory(p)) { allDirs = false; break; }
+    }
+    bool inQuickList = !m_quickRects.empty() &&
+                       x >= 0.0f && x <= m_sidebarW &&
+                       y >= (m_quickRects.front().top - 6.0f) &&
+                       y <= (m_quickRects.back().bottom + 6.0f);
+    if (allDirs && (inQuickList || PtIn(m_quickPinDropRect, x, y))) {
+        int ins = inQuickList ? ComputeQuickInsertIndex(y) : static_cast<int>(m_quickRects.size());
         for (const auto& p : files) {
-            if (WinUtils::IsDirectory(p)) AddToQuickAccess(p);
+            int placed = AddToQuickAccess(p, ins);
+            if (placed >= 0) ins = placed + 1;
         }
         return;
     }
@@ -2222,11 +3152,41 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
         if (PtIn(m_quickRects[i], x, y)) {
             std::wstring qPath = m_quickAccess[i].path;
             std::vector<DarkMenuItem> items;
-            items.push_back({L"Yeni Pencerede Aç", L"", L"\uE8A7", false, true, false, true, [qPath]() { CustomFileExplorer::Instance().OpenPath(qPath); }});
-            items.push_back({L"Hızlı Erişimden Kaldır", L"", L"\uE77A", false, false, true, true, [this, qPath]() { RemoveFromQuickAccess(qPath); }});
+            items.push_back({Loc(L"Open in New Window", L"Yeni Pencerede Aç"), L"", L"\uE8A7", false, true, false, true, [qPath]() { CustomFileExplorer::Instance().OpenPath(qPath); }});
+            items.push_back({Loc(L"Unpin from Quick Access", L"Hızlı Erişimden Kaldır"), L"", L"\uE77A", false, false, true, true, [this, qPath]() { RemoveFromQuickAccess(qPath); }});
             DarkContextMenu::Instance().Show(screenPt, std::move(items));
             return;
         }
+    }
+
+    if (AppConfig::Instance().explorerShowRecycleBin && PtIn(m_recycleBinRect, x, y)) {
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Open", L"Aç"), L"", L"\uE8E5", false, true, false, true, [this]() {
+                             ShellExecuteW(m_hwnd, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+                         }});
+        items.push_back({Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt"), L"", L"\uE74D", false, false, true, m_recycleItemCount > 0, [this]() {
+                             SHEmptyRecycleBinW(m_hwnd, nullptr, 0);
+                             CustomFileExplorer::Instance().ReloadQuickAccess();
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Unpin from Quick Access", L"Hızlı Erişimden Kaldır"), L"", L"\uE77A", false, false, false, true, []() {
+                             AppConfig::Instance().explorerShowRecycleBin = false;
+                             AppConfig::Instance().Save();
+                             CustomFileExplorer::Instance().ReloadQuickAccess();
+                         }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+
+    if (x >= 0.0f && x < m_sidebarW && y >= kToolBarH && y <= m_listRect.bottom) {
+        for (const auto& dr : m_driveRects) {
+            if (PtIn(dr, x, y)) return;
+        }
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Explorer); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
     }
 
     if (!PtIn(m_listRect, x, y)) return;
@@ -2246,50 +3206,33 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
     }
 
     auto sel = GetSelectedPaths();
-    std::vector<DarkMenuItem> extra;
-
-    if (sel.size() == 1 && WinUtils::IsDirectory(sel[0])) {
-        std::wstring dirPath = sel[0];
-        bool pinned = IsInQuickAccess(dirPath);
-        extra.push_back({L"Yeni Pencerede Aç", L"", L"\uE8A7", false, false, false, true,
-                         [dirPath]() { CustomFileExplorer::Instance().OpenPath(dirPath); }});
-        extra.push_back({pinned ? L"Hızlı Erişimden Kaldır" : L"Hızlı Erişime Sabitle", L"",
-                         pinned ? L"\uE77A" : L"\uE718", false, false, false, true,
-                         [this, dirPath, pinned]() {
-                             if (pinned) RemoveFromQuickAccess(dirPath);
-                             else AddToQuickAccess(dirPath);
-                         }});
-    } else if (sel.empty()) {
-        bool currentlyGrid = tab.view.isGrid;
-        extra.push_back({currentlyGrid ? L"Liste Görünümüne Geç" : L"Izgara (Grid) Görünümüne Geç", L"",
-                         currentlyGrid ? L"\uE8FD" : L"\uF0E2", false, false, false, true,
-                         [this]() {
-                             auto& t = m_tab;
-                             t.view.isGrid = !t.view.isGrid;
-                             t.scrollY = 0.0f;
-                             ExplorerStore::SaveFolderView(t.path, t.view);
-                             Invalidate();
-                         }});
-        if (!currentlyGrid) {
-            extra.push_back({L"Sütunları Ayarla...", L"", L"\uE71D", false, false, false, true,
-                             [this, screenPt]() { ShowColumnPickerMenu(screenPt); }});
+    FileMenuExtras extras;
+    extras.isGridView = tab.view.isGrid;
+    extras.onToggleViewMode = [this]() {
+        auto& t = m_tab;
+        t.view.isGrid = !t.view.isGrid;
+        t.scrollY = 0.0f;
+        ExplorerStore::SaveFolderView(t.path, t.view);
+        Invalidate();
+    };
+    extras.onConfigureColumns = [this, screenPt]() { ShowColumnPickerMenu(screenPt); };
+    extras.onNewFolder = [this](const std::wstring& targetDir) {
+        if (ToLower(CleanPath(targetDir)) != ToLower(CleanPath(m_tab.path))) {
+            Navigate(targetDir, true);
         }
-        bool curPinned = IsInQuickAccess(tab.path);
-        std::wstring curPath = tab.path;
-        extra.push_back({curPinned ? L"Bu Klasörü Hızlı Erişimden Kaldır" : L"Bu Klasörü Hızlı Erişime Sabitle", L"",
-                         curPinned ? L"\uE77A" : L"\uE718", false, false, false, true,
-                         [this, curPath, curPinned]() {
-                             if (curPinned) RemoveFromQuickAccess(curPath);
-                             else AddToQuickAccess(curPath);
-                         }});
-    }
+        CreateNewFolderAndRename();
+    };
 
+    bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     DarkContextMenu::Instance().ShowForFiles(
         screenPt, tab.path, sel, false,
         [this](const std::wstring& dir) { Navigate(dir, true); },
         [this]() { RefreshActiveTab(); },
         m_onOpenControlCenter,
-        std::move(extra));
+        {},
+        CTX_LOC_CUSTOM_EXPLORER,
+        std::move(extras),
+        shiftHeld);
 }
 
 void ExplorerWindow::HandleKeyDown(WPARAM vk) {
@@ -2323,11 +3266,7 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         return;
     }
     if (ctrl && shift && vk == 'N') {
-        std::wstring name;
-        if (DarkInputDialog::Show(m_hwnd, L"Yeni Klasör", L"Klasör adı:", L"Yeni Klasör", name) && !name.empty()) {
-            WinUtils::CreateNewFolder(tab.path, name);
-            RefreshActiveTab();
-        }
+        CreateNewFolderAndRename();
         return;
     }
     if (ctrl && vk == 'C') { WinUtils::CopyFilesToClipboard(GetSelectedPaths(), false, m_hwnd); return; }
@@ -2346,10 +3285,12 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         if (sel.size() == 1) {
             std::wstring curName = WinUtils::GetFileName(sel[0]);
             std::wstring newName;
-            if (DarkInputDialog::Show(m_hwnd, L"Yeniden Adlandır", L"Yeni ad:", curName, newName) &&
+            if (DarkInputDialog::Show(m_hwnd, Loc(L"Rename", L"Yeniden Adlandır"),
+                                      Loc(L"New name:", L"Yeni ad:"), curName, newName) &&
                 !newName.empty() && newName != curName) {
-                WinUtils::RenameFileOrFolder(sel[0], newName);
-                RefreshActiveTab();
+                if (WinUtils::RenameFileOrFolder(sel[0], newName, nullptr, m_hwnd)) {
+                    RefreshActiveTab();
+                }
             }
         }
         return;
@@ -2462,6 +3403,31 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         break;
     }
+    case WM_NCACTIVATE: {
+        if (IsIconic(hwnd)) {
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        // Return TRUE without calling DefWindowProcW so Windows/UXTheme never
+        // paints the legacy Aero Basic titlebar or borders when focus changes.
+        return TRUE;
+    }
+    case WM_NCPAINT:
+    case 0x00AE: // WM_NCUAHDRAWCAPTION
+    case 0x00AF: // WM_NCUAHDRAWFRAME
+        return 0;
+    case WM_SETTEXT:
+    case WM_SETICON: {
+        // Temporarily clear WS_VISIBLE while DefWindowProc updates the title/icon
+        // so user32/uxtheme never draws the classic caption directly to the window DC.
+        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if (style & WS_VISIBLE) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~WS_VISIBLE);
+            LRESULT res = DefWindowProcW(hwnd, msg, wParam, lParam);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            return res;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
     case WM_NCHITTEST: {
         POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
         RECT wr{};
@@ -2515,6 +3481,31 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             return 0;
+        } else if (wParam == kSizeSpinnerTimerId) {
+            self->UpdateSizeSpinnerTimer();
+            if (self->m_sizeSpinnerActive) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        } else if (wParam == ScrollUI::Controller::kDefaultTimerId) {
+            float dx = 0.0f, dy = 0.0f;
+            if (self->m_scroll.TickAutoScroll(dx, dy)) {
+                bool changed = false;
+                if (dy != 0.0f && self->m_scroll.panes[0].visible) {
+                    float oldY = self->m_tab.scrollY;
+                    self->m_tab.scrollY = std::clamp(self->m_tab.scrollY + dy, 0.0f, self->m_scroll.panes[0].maxScroll);
+                    changed = (self->m_tab.scrollY != oldY);
+                }
+                if (dx != 0.0f && !self->m_tab.view.isGrid) {
+                    float viewW = self->m_listRect.right - self->m_listRect.left;
+                    float maxScrollX = std::max(0.0f, self->m_totalColsWidth - viewW);
+                    float oldX = self->m_tab.scrollX;
+                    self->m_tab.scrollX = std::clamp(self->m_tab.scrollX + dx, 0.0f, maxScrollX);
+                    changed = changed || (self->m_tab.scrollX != oldX);
+                }
+                if (changed) InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
         }
         break;
     }
@@ -2523,6 +3514,9 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     case WM_APP_MEDIA_META_READY:
         self->ApplyPendingMediaMeta();
+        return 0;
+    case WM_APP_THUMBNAIL_READY:
+        self->ApplyPendingThumbnails();
         return 0;
     case WM_SIZE:
         self->EndInlineEdit(false);
@@ -2543,6 +3537,9 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return reinterpret_cast<LRESULT>(self->m_editBgBrush);
     }
     case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) {
+            return TRUE;
+        }
         if (LOWORD(lParam) == HTCLIENT) {
             POINT pt{};
             GetCursorPos(&pt);
@@ -2561,9 +3558,12 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->HandleExternalDrop(reinterpret_cast<HDROP>(wParam));
         return 0;
     case WM_CAPTURECHANGED:
+        self->m_scroll.OnCaptureChanged(hwnd);
+        self->m_mbtnAutoScrolled = false;
         if (self->m_isMarquee) self->EndMarqueeSelection();
         if (self->m_isDragging) self->CancelDrag();
         if (self->m_isReorderingQuick) {
+            UiTooltip::Instance().Hide(hwnd);
             self->m_isReorderingQuick = false;
             self->m_quickDragPending = false;
             self->m_quickDragIdx = -1;
@@ -2571,6 +3571,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (self->m_resizingSidebar) {
+            UiTooltip::Instance().Hide(hwnd);
             self->m_resizingSidebar = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
@@ -2585,7 +3586,15 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
+        bool sbHoverChanged = false;
+        if (self->m_scroll.OnMouseMove(hwnd, x, y, [self](int, float newScroll) {
+                self->m_tab.scrollY = newScroll;
+            }, sbHoverChanged, 1)) {
+            return 0;
+        }
+
         if (self->m_isMarquee) {
+            UiTooltip::Instance().Hide(hwnd);
             self->m_marqueeRawY = y;
             self->m_marqueeCurX = std::clamp(x, self->m_listRect.left, self->m_listRect.right);
             self->m_marqueeCurY = std::clamp(y, self->m_listRect.top, self->m_listRect.bottom);
@@ -2600,6 +3609,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         if (self->m_resizingSidebar) {
+            UiTooltip::Instance().Hide(hwnd);
             self->m_sidebarW = std::clamp(self->m_resizeOrigWidth + (x - self->m_resizeStartX), 140.0f, 420.0f);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -2618,11 +3628,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         if (self->m_isReorderingQuick) {
-            int insertIdx = static_cast<int>(self->m_quickRects.size());
-            for (int i = 0; i < static_cast<int>(self->m_quickRects.size()); ++i) {
-                float midY = (self->m_quickRects[i].top + self->m_quickRects[i].bottom) * 0.5f;
-                if (y < midY) { insertIdx = i; break; }
-            }
+            UiTooltip::Instance().Hide(hwnd);
+            int insertIdx = self->ComputeQuickInsertIndex(y);
             if (insertIdx != self->m_quickDropInsertIdx) {
                 self->m_quickDropInsertIdx = insertIdx;
                 InvalidateRect(hwnd, nullptr, FALSE);
@@ -2650,8 +3657,10 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                     self->m_isDragging = true;
                     self->m_dragPaths = std::move(paths);
                     self->m_dragHasFolder = false;
+                    self->m_dragAllFolders = !self->m_dragPaths.empty();
                     for (const auto& p : self->m_dragPaths) {
-                        if (WinUtils::IsDirectory(p)) { self->m_dragHasFolder = true; break; }
+                        if (WinUtils::IsDirectory(p)) self->m_dragHasFolder = true;
+                        else self->m_dragAllFolders = false;
                     }
                     self->m_dragCurX = x;
                     self->m_dragCurY = y;
@@ -2664,6 +3673,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
 
         if (self->m_isDragging) {
+            UiTooltip::Instance().Hide(hwnd);
             RECT crc{};
             GetClientRect(hwnd, &crc);
             float cw = (crc.right - crc.left) / scale;
@@ -2684,8 +3694,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
-        int hTb = -1, hWin = -1, hBc = -1, hSide = -1, hQRem = -1, hItem = -1;
-        bool hQAdd = PtIn(self->m_quickAddRect, x, y);
+        int hTb = -1, hWin = -1, hBc = -1, hSide = -1, hDrive = -1, hQRem = -1, hItem = -1;
+        bool hRecycle = AppConfig::Instance().explorerShowRecycleBin && PtIn(self->m_recycleBinRect, x, y);
         bool hSideDiv = self->HitTestSidebarDivider(x, y);
 
         for (int i = 0; i < 8; ++i) if (PtIn(self->m_toolbarBtns[i], x, y)) { hTb = i; break; }
@@ -2702,46 +3712,83 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (hSide == -1) {
             for (int i = 0; i < static_cast<int>(self->m_driveRects.size()); ++i, ++sideIdx) {
-                if (PtIn(self->m_driveRects[i], x, y)) { hSide = sideIdx; break; }
+                if (PtIn(self->m_driveRects[i], x, y)) { hSide = sideIdx; hDrive = i; break; }
             }
         }
-        hItem = self->HitTestItemIndex(x, y);
+        if (!self->m_scroll.HitAnyScrollbar(x, y, 1)) {
+            hItem = self->HitTestItemIndex(x, y);
+        }
 
-        if (hTb != self->m_hoverToolbarBtn || hWin != self->m_hoverWinBtn ||
+        if (sbHoverChanged || hTb != self->m_hoverToolbarBtn || hWin != self->m_hoverWinBtn ||
             hBc != self->m_hoverBreadcrumb || hSide != self->m_hoverSidebar ||
-            hQRem != self->m_hoverQuickRemove || hQAdd != self->m_hoverQuickAdd || hItem != self->m_hoverItem ||
+            hDrive != self->m_hoverDrive || hRecycle != self->m_hoverRecycleBin ||
+            hQRem != self->m_hoverQuickRemove || hItem != self->m_hoverItem ||
             hSideDiv != self->m_hoverSidebarDivider) {
             self->m_hoverToolbarBtn = hTb;
             self->m_hoverWinBtn = hWin;
             self->m_hoverBreadcrumb = hBc;
             self->m_hoverSidebar = hSide;
+            self->m_hoverDrive = hDrive;
+            self->m_hoverRecycleBin = hRecycle;
             self->m_hoverQuickRemove = hQRem;
-            self->m_hoverQuickAdd = hQAdd;
             self->m_hoverItem = hItem;
             self->m_hoverSidebarDivider = hSideDiv;
             InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (hWin == 0) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Minimize", L"Küçült"), self->m_winBtns[0]);
+        } else if (hWin == 1) {
+            UiTooltip::Instance().Update(hwnd, IsZoomed(hwnd) ? Loc(L"Restore", L"Önceki Boyut")
+                                                              : Loc(L"Maximize", L"Ekranı Kapla"), self->m_winBtns[1]);
+        } else if (hWin == 2) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Close", L"Kapat"), self->m_winBtns[2]);
+        } else if (hTb == 4) {
+            UiTooltip::Instance().Update(hwnd, self->m_tab.view.isGrid ? Loc(L"List View", L"Liste Görünümü")
+                                                                       : Loc(L"Grid View", L"Izgara Görünümü"), self->m_toolbarBtns[4]);
+        } else if (hTb == 5) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"New Folder", L"Yeni Klasör"), self->m_toolbarBtns[5]);
+        } else if (hTb == 6) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Open in Terminal", L"Terminalde Aç"), self->m_toolbarBtns[6]);
+        } else if (hTb == 7) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Control Center", L"Kontrol Merkezi"), self->m_toolbarBtns[7]);
+        } else if (hQRem >= 0 && hQRem < static_cast<int>(self->m_quickRemoveRects.size())) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Unpin from Quick Access", L"Hızlı Erişimden Kaldır"), self->m_quickRemoveRects[hQRem]);
+        } else {
+            UiTooltip::Instance().Hide(hwnd);
         }
         return 0;
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        UiTooltip::Instance().Hide(hwnd);
+        self->m_scroll.OnMouseLeave();
         self->m_hoverToolbarBtn = self->m_hoverWinBtn = self->m_hoverBreadcrumb =
-            self->m_hoverSidebar = self->m_hoverQuickRemove = self->m_hoverItem = -1;
-        self->m_hoverQuickAdd = self->m_hoverSidebarDivider = false;
+            self->m_hoverSidebar = self->m_hoverDrive = self->m_hoverQuickRemove = self->m_hoverItem = -1;
+        self->m_hoverRecycleBin = self->m_hoverSidebarDivider = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
+        UiTooltip::Instance().Hide(hwnd);
         float scale = WinUtils::GetDpiScale(hwnd);
-        self->HandleClick(static_cast<short>(LOWORD(lParam)) / scale, static_cast<short>(HIWORD(lParam)) / scale,
-                          false, (wParam & MK_CONTROL) != 0, (wParam & MK_SHIFT) != 0);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.OnLButtonDown(hwnd, x, y, [self](int, float newScroll) {
+                self->m_tab.scrollY = newScroll;
+            }, ScrollUI::Controller::kDefaultTimerId, 1)) {
+            return 0;
+        }
+        self->HandleClick(x, y, false, (wParam & MK_CONTROL) != 0, (wParam & MK_SHIFT) != 0);
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (self->m_scroll.OnLButtonUp(hwnd)) return 0;
         if (self->m_isMarquee) {
+            UiTooltip::Instance().Hide(hwnd);
             self->EndMarqueeSelection();
             return 0;
         }
         if (self->m_resizingSidebar) {
+            UiTooltip::Instance().Hide(hwnd);
             self->m_resizingSidebar = false;
             ReleaseCapture();
             AppConfig::Instance().explorerSidebarWidth = static_cast<int>(self->m_sidebarW);
@@ -2750,6 +3797,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         if (self->m_isReorderingQuick) {
+            UiTooltip::Instance().Hide(hwnd);
             int from = self->m_quickDragIdx;
             int to = self->m_quickDropInsertIdx;
             self->m_isReorderingQuick = false;
@@ -2781,6 +3829,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         if (self->m_isDragging) {
+            UiTooltip::Instance().Hide(hwnd);
             float scale = WinUtils::GetDpiScale(hwnd);
             float x = static_cast<short>(LOWORD(lParam)) / scale;
             float y = static_cast<short>(HIWORD(lParam)) / scale;
@@ -2814,10 +3863,41 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                           true, (wParam & MK_CONTROL) != 0, (wParam & MK_SHIFT) != 0);
         return 0;
     }
+    case WM_MBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_scroll.autoScrollActive) {
+            self->m_scroll.StopAutoScroll(hwnd);
+            self->m_mbtnAutoScrolled = true;
+            return 0;
+        }
+        float viewW = self->m_listRect.right - self->m_listRect.left;
+        bool canScrollX = (!self->m_tab.view.isGrid && self->m_totalColsWidth > viewW + 0.5f);
+        bool canScrollY = self->m_scroll.panes[0].visible;
+        if (PtIn(self->m_listRect, x, y) && (canScrollY || canScrollX)) {
+            self->m_mbtnAutoScrolled = self->m_scroll.StartAutoScroll(hwnd, 0, x, y, canScrollX);
+            return 0;
+        }
+        self->m_mbtnAutoScrolled = false;
+        return 0;
+    }
     case WM_MBUTTONUP: {
+        if (self->m_mbtnAutoScrolled) {
+            bool wasAutoScroll = self->m_scroll.autoScrollActive;
+            self->m_mbtnAutoScrolled = false;
+            self->m_scroll.OnMButtonUp(hwnd);
+            if (!wasAutoScroll) {
+                self->GoUp();
+            }
+            return 0;
+        }
         self->GoUp();
         return 0;
     }
+    case WM_RBUTTONDOWN:
+        if (self->m_scroll.StopAutoScroll(hwnd)) return 0;
+        return 0;
     case WM_RBUTTONUP: {
         float scale = WinUtils::GetDpiScale(hwnd);
         POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
@@ -2826,6 +3906,10 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        if (self->m_inlineEditActive && self->m_inlineEditMode == InlineEditMode::Rename) {
+            self->EndInlineEdit(true);
+        }
+        self->m_scroll.StopAutoScroll(hwnd);
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         auto& tab = self->m_tab;
         if (!tab.view.isGrid && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
@@ -2838,6 +3922,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MOUSEHWHEEL: {
+        self->m_scroll.StopAutoScroll(hwnd);
         if (!self->m_tab.view.isGrid) {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             self->m_tab.scrollX += (delta / 120.0f) * 64.0f;
@@ -2846,6 +3931,9 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && self->m_scroll.StopAutoScroll(hwnd)) {
+            return 0;
+        }
         if (wParam == VK_ESCAPE && self->m_isMarquee) {
             self->EndMarqueeSelection();
             return 0;

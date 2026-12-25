@@ -1,6 +1,7 @@
 #pragma once
 #include "core/d2d_renderer.h"
 #include "core/explorer_store.h"
+#include "core/scroll_helper.h"
 #include <atomic>
 #include <functional>
 #include <map>
@@ -57,6 +58,8 @@ struct ExplorerTab {
     std::vector<FileEntry> allEntries;
     std::vector<size_t> visibleIndices;
     std::wstring searchQuery;
+    DWORD lastLoadError = ERROR_SUCCESS;
+    std::wstring lastLoadErrorText;
     FolderViewSettings view;
     float scrollY = 0.0f;
     float scrollX = 0.0f;
@@ -78,17 +81,22 @@ public:
 private:
     void LoadDrivesAndQuickAccess();
     void Navigate(const std::wstring& path, bool pushHistory = true);
-    void ReloadEntries();
+    void ReloadEntries(bool showErrorDialog = false);
     void StartAsyncFolderSizes();
     void ApplyPendingFolderSizes();
+    void UpdateSizeSpinnerTimer();
     void StartAsyncMediaMeta();
     void ApplyPendingMediaMeta();
+    void StartAsyncThumbnails();
+    void ApplyPendingThumbnails();
+    ID2D1Bitmap* GetThumbnailBitmap(const FileEntry& fe);
     void ApplyFilterAndSort();
     void EnsureItemVisible(int visibleIdx);
 
     bool IsInQuickAccess(const std::wstring& path) const;
-    void AddToQuickAccess(const std::wstring& path);
+    int AddToQuickAccess(const std::wstring& path, int insertIndex = -1);
     void RemoveFromQuickAccess(const std::wstring& path);
+    int ComputeQuickInsertIndex(float y) const;
     void ShowColumnPickerMenu(POINT screenPt);
 
     ID2D1Bitmap* GetFileIconBitmap(const FileEntry& fe);
@@ -96,7 +104,9 @@ private:
     ID2D1Bitmap* GetCustomIconBitmap(const std::wstring& iconPath);
 
     void BeginInlineEdit(bool isSearch);
+    void BeginRenameItem(int visibleIdx);
     void EndInlineEdit(bool commit);
+    void CreateNewFolderAndRename();
 
     void Paint();
     int HitTestItemIndex(float x, float y) const;
@@ -127,15 +137,20 @@ private:
                                                    UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
 
     HWND m_hwnd = nullptr;
+    enum class InlineEditMode { None, Address, Search, Rename };
     HWND m_inlineEdit = nullptr;
     HFONT m_editFont = nullptr;
     HBRUSH m_editBgBrush = nullptr;
-    bool m_editingSearch = false;
+    InlineEditMode m_inlineEditMode = InlineEditMode::None;
     bool m_inlineEditActive = false;
+    std::wstring m_renameTargetPath;
+    int m_renameVisibleIdx = -1;
+    D2D1_RECT_F m_renameEditRect{};
 
     D2DRenderer m_d2d;
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
     std::map<int, ComPtr<ID2D1Bitmap>> m_sysIconCache;
+    std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_thumbCache;
 
     ExplorerTab m_tab;
 
@@ -165,10 +180,12 @@ private:
         uint64_t gen = 0;
         std::wstring fullPath;
         uint64_t bytes = 0;
+        bool isFinal = true;
     };
     std::shared_ptr<std::atomic<uint64_t>> m_sizeGen;
     std::shared_ptr<std::mutex> m_sizeMutex;
     std::shared_ptr<std::vector<FolderSizeResult>> m_sizeResults;
+    bool m_sizeSpinnerActive = false;
 
     struct MediaMetaResult {
         uint64_t gen = 0;
@@ -183,6 +200,18 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> m_metaGen;
     std::shared_ptr<std::mutex> m_metaMutex;
     std::shared_ptr<std::vector<MediaMetaResult>> m_metaResults;
+
+    struct ThumbnailResult {
+        uint64_t gen = 0;
+        std::wstring fullPath;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint8_t> pixelsBGRA;
+        bool failed = false;
+    };
+    std::shared_ptr<std::atomic<uint64_t>> m_thumbGen;
+    std::shared_ptr<std::mutex> m_thumbMutex;
+    std::shared_ptr<std::vector<ThumbnailResult>> m_thumbResults;
 
     float m_sidebarW = 212.0f;
     bool m_resizingSidebar = false;
@@ -199,8 +228,9 @@ private:
     float m_quickDragStartY = 0.0f;
 
     int m_hoverSidebar = -1;
+    int m_hoverDrive = -1;
+    bool m_hoverRecycleBin = false;
     int m_hoverQuickRemove = -1;
-    bool m_hoverQuickAdd = false;
     int m_hoverItem = -1;
     int m_hoverToolbarBtn = -1;
     int m_hoverWinBtn = -1;
@@ -213,11 +243,15 @@ private:
     D2D1_RECT_F m_winBtns[3]{}; // 0=Minimize, 1=Maximize/Restore, 2=Close
     D2D1_RECT_F m_addressRect{};
     D2D1_RECT_F m_searchRect{};
-    D2D1_RECT_F m_quickHeaderRect{};
-    D2D1_RECT_F m_quickAddRect{};
+    bool m_searchVisible = false;
     D2D1_RECT_F m_quickPinDropRect{};
     std::vector<D2D1_RECT_F> m_quickRects;
     std::vector<D2D1_RECT_F> m_quickRemoveRects;
+    D2D1_RECT_F m_recycleBinRect{};
+    int64_t m_recycleItemCount = 0;
+    int64_t m_recycleSizeBytes = 0;
+    ComPtr<ID2D1Bitmap> m_recycleIconEmpty;
+    ComPtr<ID2D1Bitmap> m_recycleIconFull;
     std::vector<D2D1_RECT_F> m_driveRects;
     D2D1_RECT_F m_headerBarRect{};
     D2D1_RECT_F m_colRects[kExplorerColCount]{};
@@ -225,11 +259,14 @@ private:
     float m_totalColsWidth = 0.0f;
     D2D1_RECT_F m_listRect{};
     int m_gridCols = 5;
+    ScrollUI::Controller m_scroll;
+    bool m_mbtnAutoScrolled = false;
 
     // Drag & Drop state
     bool m_dragPending = false;
     bool m_isDragging = false;
     bool m_dragHasFolder = false;
+    bool m_dragAllFolders = false;
     int m_deferSingleSelectIdx = -1;
     float m_dragStartX = 0.0f;
     float m_dragStartY = 0.0f;
