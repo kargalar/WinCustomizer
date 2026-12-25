@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 #include "core/d2d_renderer.h"
 #include "core/system_media.h"
 #include <cstdint>
@@ -20,7 +20,7 @@ public:
 private:
     MediaFlyout() = default;
 
-    // OSD window (Volume / Brightness / Toast — bottom-center)
+    // OSD window (Volume / Brightness / Toast â€” bottom-center)
     void EnsureOsdWindow();
     void PresentOsd(FlyoutMode mode);
     void ResetOsdAutoHideTimer();
@@ -28,10 +28,11 @@ private:
     void HandleOsdClick(float x, float y);
     static LRESULT CALLBACK OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-    // Separate Active Media window (Cover art + Track + Controls — bottom-left)
+    // Separate Active Media window (Cover art + Track + Controls â€” bottom-left)
     void EnsureMediaWindow();
     void PresentMedia();
     void RefreshMediaState();
+    void ShowMediaIfActive();
     void EnsureCoverBitmap();
     void ResetMediaAutoHideTimer();
     void PaintMedia();
@@ -69,3 +70,4 @@ private:
     int m_mediaHoverBtn = -1; // 0=Prev, 1=PlayPause, 2=Next
     D2D1_RECT_F m_mediaBtns[3]{};
 };
+

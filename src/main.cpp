@@ -1,4 +1,5 @@
 #include "core/config.h"
+#include "core/context_menu_config.h"
 #include "core/d2d_renderer.h"
 #include "core/system_media.h"
 #include "core/win_utils.h"
@@ -6,6 +7,7 @@
 #include "hooks/shell_inspector.h"
 #include "modules/file_locksmith.h"
 #include "modules/monitor_switcher.h"
+#include "modules/notification_manager.h"
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
 #include "modules/window_manager.h"
@@ -16,6 +18,8 @@
 #include "ui/file_explorer.h"
 #include "ui/media_flyout.h"
 #include "ui/monitor_preset_editor.h"
+#include "ui/notification_center.h"
+#include "ui/notification_toast.h"
 #include "ui/shortcut_editor.h"
 #include "ui/start_menu.h"
 #include "ui/tray_icon.h"
@@ -48,10 +52,12 @@ void ShowTrayMenu() {
                      []() { CustomStartMenu::Instance().Toggle(); }});
     items.push_back({L"Özel Explorer'ı Aç", L"Win+E", L"\uE8B7", false, false, false, true,
                      []() { CustomFileExplorer::Instance().OpenPath(); }});
-    items.push_back({L"Ekrandan Metin Yakala", L"Alt+Q", L"\uE8C8", false, false, false, true,
+    items.push_back({L"Ekrandan Metin Yakala", cfg.textCaptureShortcut, L"\uE8C8", false, false, false, true,
                      []() { TextCapture::Instance().StartCapture(); }});
-    items.push_back({L"Pano Geçmişi", L"Win+V", L"\uE77F", false, false, false, true,
+    items.push_back({L"Pano Geçmişi", cfg.clipboardShortcut, L"\uE77F", false, false, false, true,
                      []() { ClipboardHistory::Instance().Toggle(); }});
+    items.push_back({L"Bildirim Merkezi", L"Win+N", L"\uEA8F", false, false, false, true,
+                     []() { NotificationCenter::Instance().Toggle(); }});
     items.push_back(DarkMenuItem::Separator());
 
     items.push_back({cfg.startMenuEnabled ? L"✓ Başlat Menüsü: Açık" : L"○ Başlat Menüsü: Kapalı",
@@ -90,7 +96,10 @@ void ShowTrayMenu() {
                          c.Save();
                          HookManager::Instance().ApplyConfig();
                      }});
-    items.push_back({cfg.clipboardEnabled ? L"✓ Pano Geçmişi (Win+V): Açık" : L"○ Pano Geçmişi: Kapalı",
+    std::wstring clipLabel = cfg.clipboardEnabled
+        ? (cfg.clipboardShortcut.empty() ? L"✓ Pano Geçmişi: Açık" : (L"✓ Pano Geçmişi (" + cfg.clipboardShortcut + L"): Açık"))
+        : L"○ Pano Geçmişi: Kapalı";
+    items.push_back({clipLabel,
                      L"", L"\uE77F", false, false, false, true,
                      []() {
                          auto& c = AppConfig::Instance();
@@ -141,6 +150,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_APP_TOGGLE_CLIPBOARD:
         ClipboardHistory::Instance().Toggle();
         return 0;
+    case WM_APP_TOGGLE_NOTIFICATIONS:
+        NotificationCenter::Instance().Toggle();
+        return 0;
+    case WM_APP_NEW_NOTIFICATION:
+        NotificationManager::Instance().HandleNewNotificationMessage(static_cast<uint64_t>(wParam));
+        return 0;
     case WM_CLIPBOARDUPDATE:
         ClipboardHistory::Instance().OnClipboardUpdate();
         return 0;
@@ -162,6 +177,12 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         return 0;
     case WM_APP_EXEC_SHORTCUT:
         ShortcutManager::Instance().ExecuteRuleByIndex(static_cast<size_t>(wParam), static_cast<int>(lParam));
+        return 0;
+    case WM_APP_VOLUME_CHANGED:
+        MediaFlyout::Instance().ShowVolume();
+        return 0;
+    case WM_APP_AUDIO_DEVICE_CHANGED:
+        SystemMedia::RebindVolumeMonitor();
         return 0;
     case WM_APP_APPLY_MONITOR_PRESET:
         MonitorPresetManager::Instance().ApplyPreset(static_cast<size_t>(wParam), true);
@@ -243,6 +264,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     D2DRenderer::InitSharedFactories();
 
     AppConfig::Instance().Load();
+    ContextMenuConfig::Instance().Load();
     if (AppConfig::Instance().startupNumLock == 1) {
         WinUtils::SetNumLockState(true);
     } else if (AppConfig::Instance().startupNumLock == 2) {
@@ -267,11 +289,20 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ShortcutManager::Instance().Initialize(hostHwnd);
     ClipboardHistory::Instance().Initialize(hostHwnd);
     TextCapture::Instance().Initialize(hostHwnd);
+    NotificationManager::Instance().SetOnToastRequested([](const NotificationItem& item) {
+        NotificationToast::Instance().Show(item);
+    });
+    NotificationManager::Instance().SetOnHistoryChanged([]() {
+        NotificationCenter::Instance().Refresh();
+        CustomTaskbar::Instance().RefreshTheme();
+    });
+    NotificationManager::Instance().Initialize(hostHwnd);
     CustomTaskbar::Instance().SetCallbacks(
         []() { CustomStartMenu::Instance().Toggle(); },
         []() { CustomFileExplorer::Instance().OpenPath(); },
         []() { ControlCenter::Instance().Show(); });
     CustomTaskbar::Instance().ApplyConfig();
+    SystemMedia::StartVolumeMonitor(hostHwnd);
     HookManager::Instance().Initialize(hostHwnd);
 
     // Wire cross-module callbacks
@@ -297,6 +328,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CustomStartMenu::Instance().ApplyConfig();
         CustomStartMenu::Instance().RefreshTheme();
         ClipboardHistory::Instance().ApplyConfig();
+        NotificationManager::Instance().ApplyConfig();
         if (CustomFileExplorer::Instance().IsVisible()) {
             CustomFileExplorer::Instance().RefreshActiveTab();
         }
@@ -307,6 +339,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CustomTaskbar::Instance().RefreshTheme();
         CustomFileExplorer::Instance().RefreshTheme();
         ClipboardHistory::Instance().RefreshTheme();
+        NotificationToast::Instance().RefreshTheme();
+        NotificationCenter::Instance().RefreshTheme();
         MonitorPresetEditor::Instance().RefreshTheme();
         FileLocksmith::Instance().RefreshTheme();
     });
@@ -329,6 +363,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     HookManager::Instance().Shutdown();
     ShortcutManager::Instance().StopAllAutomations();
     ClipboardHistory::Instance().Shutdown();
+    NotificationToast::Instance().Shutdown();
+    NotificationCenter::Instance().Shutdown();
+    NotificationManager::Instance().Shutdown();
     TextCapture::Instance().Shutdown();
     FileLocksmith::Instance().Shutdown();
     WindowManager::Instance().Shutdown();

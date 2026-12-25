@@ -540,10 +540,13 @@ private:
         const D2D1_RECT_F& r = isSearch ? m_searchRect : m_addressRect;
 
         float scale = WinUtils::GetDpiScale(m_hwnd);
-        int x = WinUtils::Scale(static_cast<int>(r.left + (isSearch ? 26.0f : 8.0f)), scale);
-        int y = WinUtils::Scale(static_cast<int>(r.top + 5.0f), scale);
-        int w = WinUtils::Scale(static_cast<int>((r.right - r.left) - (isSearch ? 34.0f : 16.0f)), scale);
-        int h = WinUtils::Scale(static_cast<int>((r.bottom - r.top) - 10.0f), scale);
+        float leftPad = isSearch ? 30.0f : 10.0f;
+        float innerH = 18.0f;
+        float innerY = r.top + ((r.bottom - r.top) - innerH) * 0.5f;
+        int x = WinUtils::Scale(static_cast<int>(r.left + leftPad), scale);
+        int y = WinUtils::Scale(static_cast<int>(innerY), scale);
+        int w = WinUtils::Scale(static_cast<int>(std::max(40.0f, (r.right - r.left) - leftPad - 10.0f)), scale);
+        int h = WinUtils::Scale(static_cast<int>(innerH), scale);
 
         if (!m_editFont) {
             m_editFont = CreateFontW(-WinUtils::Scale(13, scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -551,7 +554,7 @@ private:
                                      DEFAULT_PITCH, L"Segoe UI");
         }
         if (!m_editBgBrush) {
-            m_editBgBrush = CreateSolidBrush(RGB(26, 26, 26));
+            m_editBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
         }
 
         std::wstring initial = isSearch ? m_searchQuery : m_currentPath;
@@ -704,24 +707,17 @@ private:
         // Search box
         float searchW = std::min(190.0f, std::max(120.0f, sz.width * 0.22f));
         m_searchRect = D2D1::RectF(rx - searchW, 9.0f, rx, kToolBarH - 9.0f);
-        m_d2d.FillRoundRect(m_searchRect, 7.0f, Theme::BgElevated);
-        m_d2d.StrokeRoundRect(m_searchRect, 7.0f,
-                              (m_inlineEditActive && m_editingSearch) ? Theme::Accent : Theme::BorderSubtle, 1.0f);
+        m_d2d.DrawTextField(m_searchRect, m_inlineEditActive && m_editingSearch, false, 7.0f, L"\uE721");
         if (!(m_inlineEditActive && m_editingSearch)) {
             std::wstring q = m_searchQuery.empty() ? L"Ara... (Ctrl+F)" : m_searchQuery;
-            m_d2d.DrawTextStr(L"\uE721",
-                              D2D1::RectF(m_searchRect.left + 8.0f, m_searchRect.top, m_searchRect.left + 26.0f, m_searchRect.bottom),
-                              m_d2d.FontIcon(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
             m_d2d.DrawTextStr(q,
-                              D2D1::RectF(m_searchRect.left + 28.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
+                              D2D1::RectF(m_searchRect.left + 30.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
                               m_d2d.FontSmall(), m_searchQuery.empty() ? Theme::TextMuted : Theme::TextPrimary);
         }
 
         // Address / Breadcrumb bar
         m_addressRect = D2D1::RectF(bx + 6.0f, 9.0f, m_searchRect.left - 10.0f, kToolBarH - 9.0f);
-        m_d2d.FillRoundRect(m_addressRect, 7.0f, Theme::BgElevated);
-        m_d2d.StrokeRoundRect(m_addressRect, 7.0f,
-                              (m_inlineEditActive && !m_editingSearch) ? Theme::Accent : Theme::BorderSubtle, 1.0f);
+        m_d2d.DrawTextField(m_addressRect, m_inlineEditActive && !m_editingSearch, false, 7.0f);
 
         m_breadcrumbs.clear();
         if (!(m_inlineEditActive && !m_editingSearch)) {
@@ -1286,7 +1282,7 @@ private:
         case WM_CTLCOLOREDIT: {
             HDC hdc = reinterpret_cast<HDC>(wParam);
             SetTextColor(hdc, Theme::ColorRefText);
-            SetBkColor(hdc, RGB(26, 26, 26));
+            SetBkColor(hdc, Theme::ColorRefInputFocus);
             return reinterpret_cast<LRESULT>(self->m_editBgBrush);
         }
         case WM_MOUSEMOVE: {

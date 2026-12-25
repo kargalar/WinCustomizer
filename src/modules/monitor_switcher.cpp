@@ -4,6 +4,7 @@
 #include "ui/media_flyout.h"
 #include "ui/monitor_preset_editor.h"
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <map>
 #include <set>
@@ -52,7 +53,67 @@ struct TargetInfoResolved {
     LONG posY = 0;
     UINT32 width = 0;
     UINT32 height = 0;
+    UINT32 refreshRateNum = 0;
+    UINT32 refreshRateDen = 0;
+    std::vector<UINT32> supportedRefreshRates;
 };
+
+bool QuerySourceGdiDeviceName(LUID adapterId, UINT32 sourceId, std::wstring& outName) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+    srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    srcName.header.size = sizeof(srcName);
+    srcName.header.adapterId = adapterId;
+    srcName.header.id = sourceId;
+    if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS && srcName.viewGdiDeviceName[0]) {
+        outName = srcName.viewGdiDeviceName;
+        return true;
+    }
+    return false;
+}
+
+std::vector<UINT32> QuerySupportedRefreshRates(const std::wstring& gdiDeviceName, UINT32 width, UINT32 height) {
+    std::set<UINT32> rates;
+    DEVMODEW curDm{};
+    curDm.dmSize = sizeof(curDm);
+    if (!EnumDisplaySettingsExW(gdiDeviceName.c_str(), ENUM_CURRENT_SETTINGS, &curDm, 0)) {
+        return {};
+    }
+    DWORD targetW = width > 0 ? width : curDm.dmPelsWidth;
+    DWORD targetH = height > 0 ? height : curDm.dmPelsHeight;
+    DWORD targetBpp = curDm.dmBitsPerPel;
+    DWORD targetOrient = curDm.dmDisplayOrientation;
+
+    DEVMODEW cand{};
+    cand.dmSize = sizeof(cand);
+    for (DWORD i = 0; EnumDisplaySettingsExW(gdiDeviceName.c_str(), i, &cand, 0); ++i) {
+        if (cand.dmPelsWidth == targetW && cand.dmPelsHeight == targetH &&
+            cand.dmBitsPerPel == targetBpp && cand.dmDisplayOrientation == targetOrient &&
+            cand.dmDisplayFrequency > 1) {
+            rates.insert(cand.dmDisplayFrequency);
+        }
+        cand.dmSize = sizeof(cand);
+    }
+    return std::vector<UINT32>(rates.begin(), rates.end());
+}
+
+void ExtractPathRefreshRate(const DISPLAYCONFIG_PATH_INFO& p,
+                            const std::vector<DISPLAYCONFIG_MODE_INFO>& modes,
+                            UINT32& outNum, UINT32& outDen) {
+    if (p.targetInfo.refreshRate.Denominator != 0 && p.targetInfo.refreshRate.Numerator != 0) {
+        outNum = p.targetInfo.refreshRate.Numerator;
+        outDen = p.targetInfo.refreshRate.Denominator;
+        return;
+    }
+    UINT32 tmIdx = p.targetInfo.modeInfoIdx;
+    if (tmIdx != DISPLAYCONFIG_PATH_MODE_IDX_INVALID && tmIdx < modes.size() &&
+        modes[tmIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET) {
+        const auto& vsf = modes[tmIdx].targetMode.targetVideoSignalInfo.vSyncFreq;
+        if (vsf.Denominator != 0 && vsf.Numerator != 0) {
+            outNum = vsf.Numerator;
+            outDen = vsf.Denominator;
+        }
+    }
+}
 
 std::wstring QueryTargetStableIdAndName(LUID adapterId, UINT32 targetId, int fallbackIndex, std::wstring& outName) {
     DISPLAYCONFIG_TARGET_DEVICE_NAME targetName{};
@@ -141,6 +202,21 @@ std::vector<TargetInfoResolved> ResolveConnectedTargets(const std::vector<DISPLA
                     it->second.isPrimary = true;
                 }
             }
+            ExtractPathRefreshRate(p, modes, it->second.refreshRateNum, it->second.refreshRateDen);
+
+            std::wstring gdiName;
+            if (QuerySourceGdiDeviceName(p.sourceInfo.adapterId, p.sourceInfo.id, gdiName)) {
+                it->second.supportedRefreshRates = QuerySupportedRefreshRates(gdiName, it->second.width, it->second.height);
+                if (it->second.refreshRateNum == 0 || it->second.refreshRateDen == 0) {
+                    DEVMODEW curDm{};
+                    curDm.dmSize = sizeof(curDm);
+                    if (EnumDisplaySettingsExW(gdiName.c_str(), ENUM_CURRENT_SETTINGS, &curDm, 0) &&
+                        curDm.dmDisplayFrequency > 1) {
+                        it->second.refreshRateNum = curDm.dmDisplayFrequency;
+                        it->second.refreshRateDen = 1;
+                    }
+                }
+            }
         }
     }
 
@@ -173,6 +249,9 @@ UINT ParseVkToken(const std::wstring& tok) {
     if (u.size() >= 2 && u[0] == L'F') {
         int n = _wtoi(u.c_str() + 1);
         if (n >= 1 && n <= 24) return static_cast<UINT>(VK_F1 + n - 1);
+    }
+    if (u.rfind(L"NUMPAD", 0) == 0 && u.size() == 7 && u[6] >= L'0' && u[6] <= L'9') {
+        return static_cast<UINT>(VK_NUMPAD0 + (u[6] - L'0'));
     }
     if (u.rfind(L"NUM", 0) == 0 && u.size() == 4 && u[3] >= L'0' && u[3] <= L'9') {
         return static_cast<UINT>(VK_NUMPAD0 + (u[3] - L'0'));
@@ -271,6 +350,8 @@ void MonitorPresetManager::Load() {
             e.posY = static_cast<LONG>(GetPrivateProfileIntW(sec.c_str(), (pfx + L"PosY").c_str(), 0, path.c_str()));
             e.width = static_cast<UINT32>(GetPrivateProfileIntW(sec.c_str(), (pfx + L"Width").c_str(), 0, path.c_str()));
             e.height = static_cast<UINT32>(GetPrivateProfileIntW(sec.c_str(), (pfx + L"Height").c_str(), 0, path.c_str()));
+            e.refreshRateNum = static_cast<UINT32>(GetPrivateProfileIntW(sec.c_str(), (pfx + L"RefreshNum").c_str(), 0, path.c_str()));
+            e.refreshRateDen = static_cast<UINT32>(GetPrivateProfileIntW(sec.c_str(), (pfx + L"RefreshDen").c_str(), 0, path.c_str()));
             p.monitors.push_back(std::move(e));
         }
 
@@ -308,6 +389,8 @@ void MonitorPresetManager::Save() const {
             WritePrivateProfileStringW(sec.c_str(), (pfx + L"PosY").c_str(), std::to_wstring(e.posY).c_str(), path.c_str());
             WritePrivateProfileStringW(sec.c_str(), (pfx + L"Width").c_str(), std::to_wstring(e.width).c_str(), path.c_str());
             WritePrivateProfileStringW(sec.c_str(), (pfx + L"Height").c_str(), std::to_wstring(e.height).c_str(), path.c_str());
+            WritePrivateProfileStringW(sec.c_str(), (pfx + L"RefreshNum").c_str(), std::to_wstring(e.refreshRateNum).c_str(), path.c_str());
+            WritePrivateProfileStringW(sec.c_str(), (pfx + L"RefreshDen").c_str(), std::to_wstring(e.refreshRateDen).c_str(), path.c_str());
         }
     }
 }
@@ -330,6 +413,9 @@ std::vector<DetectedMonitor> MonitorPresetManager::EnumerateMonitors() const {
         dm.posY = t.posY;
         dm.width = t.width;
         dm.height = t.height;
+        dm.refreshRateNum = t.refreshRateNum;
+        dm.refreshRateDen = t.refreshRateDen;
+        dm.supportedRefreshRates = t.supportedRefreshRates;
         out.push_back(std::move(dm));
     }
     return out;
@@ -432,6 +518,9 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
         path.flags = DISPLAYCONFIG_PATH_ACTIVE;
         path.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        path.targetInfo.refreshRate.Numerator = 0;
+        path.targetInfo.refreshRate.Denominator = 0;
+        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
         applyPaths.push_back(path);
 
         if (m.entry.width == 0 || m.entry.height == 0) {
@@ -448,7 +537,7 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
 
     LONG res = ERROR_GEN_FAILURE;
 
-    // Attempt 1: Preserve exact resolution & relative positions when all enabled monitors have geometry
+    // Attempt 1: Preserve exact resolution, relative positions, and refresh rate when all enabled monitors have geometry
     if (allHaveGeometry && applyPaths.size() == toEnable.size()) {
         std::vector<DISPLAYCONFIG_PATH_INFO> geomPaths = applyPaths;
         std::vector<DISPLAYCONFIG_MODE_INFO> geomModes;
@@ -456,6 +545,7 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
 
         LONG originX = toEnable[0].entry.posX;
         LONG originY = toEnable[0].entry.posY;
+        bool anyRefreshSpecified = false;
 
         for (size_t i = 0; i < geomPaths.size(); ++i) {
             DISPLAYCONFIG_MODE_INFO sm{};
@@ -469,12 +559,28 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
             sm.sourceMode.position.y = toEnable[i].entry.posY - originY;
 
             geomPaths[i].sourceInfo.modeInfoIdx = static_cast<UINT32>(geomModes.size());
+            if (toEnable[i].entry.refreshRateNum > 0 && toEnable[i].entry.refreshRateDen > 0) {
+                geomPaths[i].targetInfo.refreshRate.Numerator = toEnable[i].entry.refreshRateNum;
+                geomPaths[i].targetInfo.refreshRate.Denominator = toEnable[i].entry.refreshRateDen;
+                anyRefreshSpecified = true;
+            }
             geomModes.push_back(sm);
         }
 
         res = SetDisplayConfig(static_cast<UINT32>(geomPaths.size()), geomPaths.data(),
                                static_cast<UINT32>(geomModes.size()), geomModes.data(),
                                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+
+        // Attempt 1b: If driver rejected exact refresh rational, apply geometry first and enforce Hz via ChangeDisplaySettingsEx
+        if (res != ERROR_SUCCESS && anyRefreshSpecified) {
+            for (auto& gp : geomPaths) {
+                gp.targetInfo.refreshRate.Numerator = 0;
+                gp.targetInfo.refreshRate.Denominator = 0;
+            }
+            res = SetDisplayConfig(static_cast<UINT32>(geomPaths.size()), geomPaths.data(),
+                                   static_cast<UINT32>(geomModes.size()), geomModes.data(),
+                                   SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+        }
     }
 
     // Attempt 2: Let Windows auto-select optimal modes for the exact set of active paths
@@ -513,6 +619,94 @@ bool MonitorPresetManager::ApplyEntries(const std::vector<MonitorPresetEntry>& e
                                      static_cast<UINT32>(activeModes.size()), activeModes.data(),
                                      SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE);
                 }
+            }
+        }
+    }
+
+    // Stage 2: Verify and enforce saved refresh rates on active monitors via ChangeDisplaySettingsExW
+    if (res == ERROR_SUCCESS) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> activePaths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> activeModes;
+        if (QueryAllDisplayPaths(activePaths, activeModes, QDC_ONLY_ACTIVE_PATHS)) {
+            bool anyHzStaged = false;
+            for (const auto& m : toEnable) {
+                if (m.entry.refreshRateNum == 0 || m.entry.refreshRateDen == 0) continue;
+                double desiredHz = static_cast<double>(m.entry.refreshRateNum) /
+                                   static_cast<double>(m.entry.refreshRateDen);
+
+                const DISPLAYCONFIG_PATH_INFO* activePath = nullptr;
+                for (const auto& p : activePaths) {
+                    if (LuidToU64(p.targetInfo.adapterId) == m.target.key.adapter &&
+                        p.targetInfo.id == m.target.targetId) {
+                        activePath = &p;
+                        break;
+                    }
+                }
+                if (!activePath) continue;
+
+                UINT32 curNum = 0, curDen = 0;
+                ExtractPathRefreshRate(*activePath, activeModes, curNum, curDen);
+                double actualHz = (curDen > 0) ? (static_cast<double>(curNum) / static_cast<double>(curDen)) : 0.0;
+                if (actualHz > 0.0 && std::abs(actualHz - desiredHz) <= 0.5) {
+                    continue;
+                }
+
+                std::wstring gdiName;
+                if (!QuerySourceGdiDeviceName(activePath->sourceInfo.adapterId, activePath->sourceInfo.id, gdiName)) {
+                    continue;
+                }
+
+                DEVMODEW curDm{};
+                curDm.dmSize = sizeof(curDm);
+                if (!EnumDisplaySettingsExW(gdiName.c_str(), ENUM_CURRENT_SETTINGS, &curDm, 0)) {
+                    continue;
+                }
+
+                DEVMODEW bestDm{};
+                bool foundBest = false;
+                double bestDiff = 1e9;
+                bool bestFlagsMatch = false;
+                bool bestFixedOutMatch = false;
+
+                DEVMODEW cand{};
+                cand.dmSize = sizeof(cand);
+                for (DWORD idx = 0; EnumDisplaySettingsExW(gdiName.c_str(), idx, &cand, 0); ++idx) {
+                    if (cand.dmPelsWidth == curDm.dmPelsWidth &&
+                        cand.dmPelsHeight == curDm.dmPelsHeight &&
+                        cand.dmBitsPerPel == curDm.dmBitsPerPel &&
+                        cand.dmDisplayOrientation == curDm.dmDisplayOrientation &&
+                        cand.dmDisplayFrequency > 1) {
+                        double diff = std::abs(static_cast<double>(cand.dmDisplayFrequency) - desiredHz);
+                        if (diff <= 2.0) {
+                            bool flagsMatch = (cand.dmDisplayFlags == curDm.dmDisplayFlags);
+                            bool fixedOutMatch = (cand.dmDisplayFixedOutput == curDm.dmDisplayFixedOutput);
+                            if (!foundBest ||
+                                diff < bestDiff - 1e-6 ||
+                                (std::abs(diff - bestDiff) <= 1e-6 && flagsMatch && !bestFlagsMatch) ||
+                                (std::abs(diff - bestDiff) <= 1e-6 && flagsMatch == bestFlagsMatch && fixedOutMatch && !bestFixedOutMatch)) {
+                                bestDm = cand;
+                                foundBest = true;
+                                bestDiff = diff;
+                                bestFlagsMatch = flagsMatch;
+                                bestFixedOutMatch = fixedOutMatch;
+                            }
+                        }
+                    }
+                    cand.dmSize = sizeof(cand);
+                }
+
+                if (foundBest && bestDm.dmDisplayFrequency != curDm.dmDisplayFrequency) {
+                    bestDm.dmPosition = curDm.dmPosition;
+                    bestDm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                                      DM_DISPLAYORIENTATION | DM_DISPLAYFREQUENCY | DM_DISPLAYFLAGS;
+                    if (ChangeDisplaySettingsExW(gdiName.c_str(), &bestDm, nullptr,
+                                                 CDS_UPDATEREGISTRY | CDS_NORESET, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                        anyHzStaged = true;
+                    }
+                }
+            }
+            if (anyHzStaged) {
+                ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
             }
         }
     }

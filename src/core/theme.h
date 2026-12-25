@@ -12,8 +12,12 @@ inline constexpr D2D1_COLOR_F BgElevated   = {0.102f, 0.102f, 0.102f, 1.0f}; // 
 inline constexpr D2D1_COLOR_F BgHover      = {0.145f, 0.145f, 0.145f, 1.0f}; // #252525
 inline constexpr D2D1_COLOR_F BgSelected   = {0.176f, 0.176f, 0.176f, 1.0f}; // #2D2D2D
 inline constexpr D2D1_COLOR_F BgMenu       = {0.067f, 0.067f, 0.067f, 0.98f};// #111111
+inline constexpr D2D1_COLOR_F BgInput      = {0.090f, 0.090f, 0.090f, 1.0f}; // #171717
+inline constexpr D2D1_COLOR_F BgInputHover = {0.114f, 0.114f, 0.114f, 1.0f}; // #1D1D1D
+inline constexpr D2D1_COLOR_F BgInputFocus = {0.063f, 0.063f, 0.063f, 1.0f}; // #101010
 
 inline constexpr D2D1_COLOR_F BorderSubtle = {0.157f, 0.157f, 0.157f, 1.0f}; // #282828
+inline constexpr D2D1_COLOR_F BorderHover  = {0.267f, 0.267f, 0.267f, 1.0f}; // #444444
 
 // Dynamic Accent Color (Default: Crisp Pure White on Neutral Black/Gray)
 inline D2D1_COLOR_F Accent       = {0.961f, 0.961f, 0.961f, 1.0f}; // #F5F5F5
@@ -53,6 +57,7 @@ inline void SetAccentColor(COLORREF rgb) {
 inline constexpr D2D1_COLOR_F Success      = {0.063f, 0.725f, 0.506f, 1.0f}; // #10B981
 inline constexpr D2D1_COLOR_F SuccessSoft  = {0.063f, 0.725f, 0.506f, 0.16f};
 inline constexpr D2D1_COLOR_F Warning      = {0.961f, 0.620f, 0.043f, 1.0f}; // #F59E0B
+inline constexpr D2D1_COLOR_F WarningSoft  = {0.961f, 0.620f, 0.043f, 0.16f};
 inline constexpr D2D1_COLOR_F Danger       = {0.937f, 0.267f, 0.267f, 1.0f}; // #EF4444
 inline constexpr D2D1_COLOR_F DangerSoft   = {0.937f, 0.267f, 0.267f, 0.18f};
 
@@ -67,10 +72,13 @@ inline constexpr D2D1_COLOR_F AudioColor   = {0.957f, 0.447f, 0.714f, 1.0f}; // 
 inline constexpr D2D1_COLOR_F ArchiveColor = {0.984f, 0.573f, 0.235f, 1.0f}; // Orange
 inline constexpr D2D1_COLOR_F ExeColor     = {0.204f, 0.827f, 0.600f, 1.0f}; // Mint
 
-inline constexpr COLORREF ColorRefBase     = RGB(9, 9, 9);
-inline constexpr COLORREF ColorRefSurface  = RGB(18, 18, 18);
-inline constexpr COLORREF ColorRefBorder   = RGB(40, 40, 40);
-inline constexpr COLORREF ColorRefText     = RGB(245, 245, 245);
+inline constexpr COLORREF ColorRefBase       = RGB(9, 9, 9);
+inline constexpr COLORREF ColorRefSurface    = RGB(18, 18, 18);
+inline constexpr COLORREF ColorRefInput      = RGB(23, 23, 23);
+inline constexpr COLORREF ColorRefInputHover = RGB(29, 29, 29);
+inline constexpr COLORREF ColorRefInputFocus = RGB(16, 16, 16);
+inline constexpr COLORREF ColorRefBorder     = RGB(40, 40, 40);
+inline constexpr COLORREF ColorRefText       = RGB(245, 245, 245);
 
 // Apply Windows 11 Dark Titlebar, Rounded Corners, and Border Color
 inline void ApplyDarkWindowChrome(HWND hwnd, bool isPopup = false) {

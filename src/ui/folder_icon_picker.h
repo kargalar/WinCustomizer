@@ -48,6 +48,7 @@ private:
     HWND m_searchEdit = nullptr;
     HFONT m_searchFont = nullptr;
     HBRUSH m_searchBgBrush = nullptr;
+    HBRUSH m_searchBgFocusBrush = nullptr;
     D2DRenderer m_d2d;
 
     std::wstring m_folderPath;

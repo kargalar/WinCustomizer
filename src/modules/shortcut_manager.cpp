@@ -58,6 +58,7 @@ UINT NameToVk(const std::wstring& token) {
     if (t == L"mousex2" || t == L"xbutton2" || t == L"x2" || t == L"xmb2") return VK_XBUTTON2;
     if (t == L"wheelup" || t == L"mousewheelup" || t == L"tekerlekyukari" || t == L"tekerlekyukarı") return VK_MOUSE_WHEEL_UP;
     if (t == L"wheeldown" || t == L"mousewheeldown" || t == L"tekerlekasagi" || t == L"tekerlekaşağı") return VK_MOUSE_WHEEL_DOWN;
+    if (t == L"wheel" || t == L"mousewheel" || t == L"tekerlek") return VK_MOUSE_WHEEL_ANY;
     if (t == L"oemopenbrackets" || t == L"oem_4" || t == L"oem4" || t == L"[") return VK_OEM_4;
     if (t == L"oemclosebrackets" || t == L"oem_6" || t == L"oem6" || t == L"]") return VK_OEM_6;
     if (t == L"oem1" || t == L"oem_1" || t == L"oemsemicolon" || t == L";") return VK_OEM_1;
@@ -252,33 +253,320 @@ const wchar_t* ShortcutManager::ActionName(ShortcutActionType t) {
     }
 }
 
-void ShortcutManager::ParseHotkeyString(ShortcutRule& r) {
-    r.modCtrl = r.modAlt = r.modShift = r.modWin = false;
-    r.vk = 0;
-    if (r.isTextTrigger) return;
+void ShortcutManager::ParseTrigger(ShortcutTrigger& t) {
+    t.modCtrl = t.modAlt = t.modShift = t.modWin = false;
+    t.vk = 0;
+    if (t.isTextTrigger) return;
 
-    std::wstringstream ss(r.trigger);
+    std::wstringstream ss(t.trigger);
     std::wstring part;
     while (std::getline(ss, part, L'+')) {
         std::wstring low = ToLowerW(TrimW(part));
-        if (low == L"ctrl" || low == L"control") r.modCtrl = true;
-        else if (low == L"alt") r.modAlt = true;
-        else if (low == L"shift") r.modShift = true;
-        else if (low == L"win" || low == L"windows") r.modWin = true;
-        else r.vk = NameToVk(low);
+        if (low == L"ctrl" || low == L"control") t.modCtrl = true;
+        else if (low == L"alt") t.modAlt = true;
+        else if (low == L"shift") t.modShift = true;
+        else if (low == L"win" || low == L"windows") t.modWin = true;
+        else t.vk = NameToVk(low);
+    }
+}
+
+void ShortcutManager::ParseRuleTriggers(ShortcutRule& r) {
+    for (auto& t : r.triggers) {
+        ParseTrigger(t);
     }
 }
 
 void ShortcutManager::ParseAutomationHotkey(AutomationRule& a) {
-    ShortcutRule tmp;
-    tmp.isTextTrigger = false;
-    tmp.trigger = a.trigger;
-    ParseHotkeyString(tmp);
-    a.modCtrl = tmp.modCtrl;
-    a.modAlt = tmp.modAlt;
-    a.modShift = tmp.modShift;
-    a.modWin = tmp.modWin;
-    a.vk = tmp.vk;
+    a.parsedTriggers.clear();
+    std::wstring cur;
+    auto flush = [&]() {
+        std::wstring trimmed = TrimW(cur);
+        cur.clear();
+        if (trimmed.empty()) return;
+        ShortcutTrigger t;
+        t.isTextTrigger = false;
+        t.trigger = trimmed;
+        ParseTrigger(t);
+        if (t.vk != 0) a.parsedTriggers.push_back(std::move(t));
+    };
+    for (wchar_t c : a.trigger) {
+        if (c == L',' || c == L';') flush();
+        else cur.push_back(c);
+    }
+    flush();
+}
+
+namespace {
+
+bool TriggersConflict(const ShortcutTrigger& a, const ShortcutTrigger& b) {
+    if (a.isTextTrigger != b.isTextTrigger) return false;
+    if (a.isTextTrigger) {
+        std::wstring ta = ToLowerW(TrimW(a.trigger));
+        std::wstring tb = ToLowerW(TrimW(b.trigger));
+        return !ta.empty() && !tb.empty() && ta == tb;
+    }
+    if (a.vk == 0 || b.vk == 0) return false;
+    if (a.modCtrl != b.modCtrl || a.modAlt != b.modAlt || a.modShift != b.modShift || a.modWin != b.modWin) {
+        return false;
+    }
+    if (a.vk == b.vk) return true;
+    if (a.vk == VK_MOUSE_WHEEL_ANY && (b.vk == VK_MOUSE_WHEEL_UP || b.vk == VK_MOUSE_WHEEL_DOWN)) return true;
+    if (b.vk == VK_MOUSE_WHEEL_ANY && (a.vk == VK_MOUSE_WHEEL_UP || a.vk == VK_MOUSE_WHEEL_DOWN)) return true;
+    return false;
+}
+
+std::wstring DescribeRule(const ShortcutRule& r, bool isText) {
+    std::wstring label = isText ? L"Metin Kısayolu: " : L"Kısayol: ";
+    label += ShortcutManager::ActionName(r.action);
+    if (!r.payload.empty()) {
+        std::wstring p = r.payload;
+        if (p.size() > 28) p = p.substr(0, 27) + L"…";
+        label += L" (" + p + L")";
+    }
+    return label;
+}
+
+} // namespace
+
+std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const ShortcutTrigger& trigger, ShortcutBindingRef exclude) const {
+    std::vector<ShortcutConflict> out;
+    ShortcutTrigger needle = trigger;
+    if (!needle.isTextTrigger && needle.vk == 0 && !needle.trigger.empty()) {
+        ParseTrigger(needle);
+    }
+    if (needle.isTextTrigger) {
+        if (TrimW(needle.trigger).empty()) return out;
+    } else {
+        if (needle.vk == 0) return out;
+    }
+
+    auto isExcluded = [&](ShortcutSourceKind kind, int idx, int subIdx) -> bool {
+        if (exclude.kind == ShortcutSourceKind::None || exclude.kind != kind) return false;
+        if (exclude.index >= 0 && exclude.index != idx) return false;
+        if (exclude.subIndex >= 0 && exclude.subIndex != subIdx) return false;
+        return true;
+    };
+
+    const auto& cfg = AppConfig::Instance();
+
+    // 1. ShortcutManager rules (enabled rules when shortcutsEnabled is active)
+    if (cfg.shortcutsEnabled) {
+        for (size_t i = 0; i < m_rules.size(); ++i) {
+            const auto& r = m_rules[i];
+            if (!r.enabled) continue;
+            for (size_t ti = 0; ti < r.triggers.size(); ++ti) {
+                if (isExcluded(ShortcutSourceKind::ShortcutRule, static_cast<int>(i), static_cast<int>(ti))) continue;
+                const auto& t = r.triggers[ti];
+                if (TriggersConflict(needle, t)) {
+                    out.push_back({ShortcutSourceKind::ShortcutRule, static_cast<int>(i), static_cast<int>(ti),
+                                   t.trigger, DescribeRule(r, t.isTextTrigger)});
+                }
+            }
+        }
+    }
+
+    if (needle.isTextTrigger) {
+        return out;
+    }
+
+    // 2. Automations (enabled automations when shortcutsEnabled is active)
+    if (cfg.shortcutsEnabled) {
+        for (size_t i = 0; i < m_automations.size(); ++i) {
+            const auto& a = m_automations[i];
+            if (!a.enabled) continue;
+            for (size_t ti = 0; ti < a.parsedTriggers.size(); ++ti) {
+                if (isExcluded(ShortcutSourceKind::Automation, static_cast<int>(i), static_cast<int>(ti))) continue;
+                const auto& t = a.parsedTriggers[ti];
+                if (TriggersConflict(needle, t)) {
+                    out.push_back({ShortcutSourceKind::Automation, static_cast<int>(i), static_cast<int>(ti),
+                                   t.trigger, L"Otomasyon: " + a.name});
+                }
+            }
+        }
+    }
+
+    // 3. Monitor Presets
+    if (cfg.monitorSwitcherEnabled) {
+        const auto& presets = MonitorPresetManager::Instance().Presets();
+        for (size_t i = 0; i < presets.size(); ++i) {
+            if (isExcluded(ShortcutSourceKind::MonitorPreset, static_cast<int>(i), -1)) continue;
+            const auto& p = presets[i];
+            if (p.vk == 0) continue;
+            ShortcutTrigger pt;
+            pt.isTextTrigger = false;
+            pt.trigger = p.hotkey;
+            pt.modCtrl = p.modCtrl;
+            pt.modAlt = p.modAlt;
+            pt.modShift = p.modShift;
+            pt.modWin = p.modWin;
+            pt.vk = p.vk;
+            if (TriggersConflict(needle, pt)) {
+                out.push_back({ShortcutSourceKind::MonitorPreset, static_cast<int>(i), -1,
+                               p.hotkey, L"Monitör Preseti: " + p.name});
+            }
+        }
+    }
+
+    // 4. Window Manager configurable Opacity wheel shortcut
+    if (cfg.windowManagerEnabled && cfg.altSnapEnabled && !cfg.wmOpacityShortcut.empty() &&
+        !isExcluded(ShortcutSourceKind::WindowOpacity, 0, -1)) {
+        ShortcutTrigger opTrig;
+        opTrig.isTextTrigger = false;
+        opTrig.trigger = cfg.wmOpacityShortcut;
+        ParseTrigger(opTrig);
+        if (opTrig.vk == 0 && (opTrig.modCtrl || opTrig.modAlt || opTrig.modShift || opTrig.modWin)) {
+            opTrig.vk = VK_MOUSE_WHEEL_ANY;
+        }
+        if (TriggersConflict(needle, opTrig)) {
+            out.push_back({ShortcutSourceKind::WindowOpacity, 0, -1,
+                           cfg.wmOpacityShortcut, L"Pencere Yöneticisi: Saydamlık Kısayolu"});
+        }
+    }
+
+    // 5. Built-in application shortcuts
+    auto checkBuiltIn = [&](bool active, bool c, bool a, bool s, bool w, UINT vk,
+                            const wchar_t* trigStr, const wchar_t* desc) {
+        if (!active) return;
+        ShortcutTrigger bt;
+        bt.isTextTrigger = false;
+        bt.trigger = trigStr;
+        bt.modCtrl = c;
+        bt.modAlt = a;
+        bt.modShift = s;
+        bt.modWin = w;
+        bt.vk = vk;
+        if (TriggersConflict(needle, bt)) {
+            out.push_back({ShortcutSourceKind::BuiltIn, -1, -1, trigStr, desc});
+        }
+    };
+
+    // Window Manager built-ins
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.wmAlwaysOnTopEnabled,
+                 false, true, false, false, 'F', L"Alt+F", L"Pencere Yöneticisi: Her Zaman Üstte");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
+                 false, true, false, false, VK_LBUTTON, L"Alt+LMB", L"Pencere Yöneticisi: Pencere Taşıma (AltSnap)");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
+                 false, true, false, false, VK_RBUTTON, L"Alt+RMB", L"Pencere Yöneticisi: Boyutlandırma (AltSnap)");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
+                 false, true, false, false, VK_MBUTTON, L"Alt+MMB", L"Pencere Yöneticisi: Tam Ekran (AltSnap)");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
+                 false, true, true, false, VK_MBUTTON, L"Alt+Shift+MMB", L"Pencere Yöneticisi: Pencere Menüsü (AltSnap)");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.altSnapEnabled,
+                 false, true, true, false, VK_MOUSE_WHEEL_ANY, L"Alt+Shift+Wheel", L"Pencere Yöneticisi: Pencereyi Katla (AltSnap)");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 true, true, false, true, VK_LEFT, L"Win+Ctrl+Alt+Left", L"Pencere Yöneticisi: Bölgeye Taşı");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 true, true, false, true, VK_RIGHT, L"Win+Ctrl+Alt+Right", L"Pencere Yöneticisi: Bölgeye Taşı");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 true, true, false, true, VK_UP, L"Win+Ctrl+Alt+Up", L"Pencere Yöneticisi: Bölgeye Taşı");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 true, true, false, true, VK_DOWN, L"Win+Ctrl+Alt+Down", L"Pencere Yöneticisi: Bölgeye Taşı");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 false, false, false, true, VK_PRIOR, L"Win+PageUp", L"Pencere Yöneticisi: Bölge Pencere Değiştir");
+    checkBuiltIn(cfg.windowManagerEnabled && cfg.zonesEnabled,
+                 false, false, false, true, VK_NEXT, L"Win+PageDown", L"Pencere Yöneticisi: Bölge Pencere Değiştir");
+
+    // Monitor Switcher built-ins
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '1', L"Ctrl+Alt+1", L"Monitör Değiştirici: Yalnızca PC");
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '2', L"Ctrl+Alt+2", L"Monitör Değiştirici: Yinele");
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '3', L"Ctrl+Alt+3", L"Monitör Değiştirici: Genişlet");
+    checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '4', L"Ctrl+Alt+4", L"Monitör Değiştirici: Yalnızca 2. Ekran");
+
+    // Screen Text Capture (OCR) configurable shortcut
+    if (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty() &&
+        !isExcluded(ShortcutSourceKind::TextCapture, 0, -1)) {
+        ShortcutTrigger ocrTrig;
+        ocrTrig.isTextTrigger = false;
+        ocrTrig.trigger = cfg.textCaptureShortcut;
+        ParseTrigger(ocrTrig);
+        if (ocrTrig.vk != 0 && TriggersConflict(needle, ocrTrig)) {
+            out.push_back({ShortcutSourceKind::TextCapture, 0, -1,
+                           cfg.textCaptureShortcut, L"Ekran Metin Yakalama (OCR)"});
+        }
+    }
+
+    // Custom Clipboard History configurable shortcut
+    if (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty() &&
+        !isExcluded(ShortcutSourceKind::Clipboard, 0, -1)) {
+        ShortcutTrigger clipTrig;
+        clipTrig.isTextTrigger = false;
+        clipTrig.trigger = cfg.clipboardShortcut;
+        ParseTrigger(clipTrig);
+        if (clipTrig.vk != 0 && TriggersConflict(needle, clipTrig)) {
+            out.push_back({ShortcutSourceKind::Clipboard, 0, -1,
+                           cfg.clipboardShortcut, L"Özel Pano Geçmişi"});
+        }
+    }
+
+    // HookManager built-ins
+    checkBuiltIn(cfg.explorerEnabled && cfg.interceptWinE, false, false, false, true, 'E', L"Win+E", L"Özel Dosya Gezgini");
+    checkBuiltIn(cfg.notificationsEnabled && cfg.notificationsInterceptWinN, false, false, false, true, 'N', L"Win+N", L"Bildirim Merkezi");
+
+    return out;
+}
+
+std::vector<ShortcutConflict> ShortcutManager::FindConflictsForHotkeyString(const std::wstring& hotkeyStr, ShortcutBindingRef exclude) const {
+    std::vector<ShortcutConflict> out;
+    std::wstring cur;
+    auto flush = [&]() {
+        std::wstring trimmed = TrimW(cur);
+        cur.clear();
+        if (trimmed.empty()) return;
+        ShortcutTrigger t;
+        t.isTextTrigger = false;
+        t.trigger = trimmed;
+        ParseTrigger(t);
+        auto found = FindConflictsForTrigger(t, exclude);
+        for (auto& c : found) out.push_back(std::move(c));
+    };
+    for (wchar_t ch : hotkeyStr) {
+        if (ch == L',' || ch == L';') flush();
+        else cur.push_back(ch);
+    }
+    flush();
+    return out;
+}
+
+std::vector<ShortcutConflict> ShortcutManager::FindRuleConflicts(size_t ruleIndex) const {
+    std::vector<ShortcutConflict> out;
+    if (ruleIndex >= m_rules.size()) return out;
+    const auto& r = m_rules[ruleIndex];
+    if (!r.enabled || !AppConfig::Instance().shortcutsEnabled) return out;
+    for (size_t ti = 0; ti < r.triggers.size(); ++ti) {
+        auto found = FindConflictsForTrigger(r.triggers[ti],
+                                             {ShortcutSourceKind::ShortcutRule, static_cast<int>(ruleIndex), static_cast<int>(ti)});
+        for (auto& c : found) out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::vector<ShortcutConflict> ShortcutManager::FindAutomationConflicts(size_t autoIndex) const {
+    std::vector<ShortcutConflict> out;
+    if (autoIndex >= m_automations.size()) return out;
+    const auto& a = m_automations[autoIndex];
+    if (!a.enabled || !AppConfig::Instance().shortcutsEnabled) return out;
+    for (size_t ti = 0; ti < a.parsedTriggers.size(); ++ti) {
+        auto found = FindConflictsForTrigger(a.parsedTriggers[ti],
+                                             {ShortcutSourceKind::Automation, static_cast<int>(autoIndex), static_cast<int>(ti)});
+        for (auto& c : found) out.push_back(std::move(c));
+    }
+    return out;
+}
+
+std::wstring ShortcutManager::FormatConflictSummary(const std::vector<ShortcutConflict>& conflicts, size_t maxShown) {
+    if (conflicts.empty()) return L"";
+    std::wstring res;
+    size_t shown = 0;
+    for (const auto& c : conflicts) {
+        if (shown >= maxShown) break;
+        if (!res.empty()) res += L", ";
+        res += c.label;
+        ++shown;
+    }
+    if (conflicts.size() > shown) {
+        res += L" (+" + std::to_wstring(conflicts.size() - shown) + L")";
+    }
+    return res;
 }
 
 void ShortcutManager::Initialize(HWND hostHwnd) {
@@ -296,22 +584,26 @@ void ShortcutManager::Load() {
     auto upsertRule = [&](bool isText, const wchar_t* trig, ShortcutActionType act, const wchar_t* pay) {
         std::wstring lowTrig = ToLowerW(trig);
         for (auto& existing : m_rules) {
-            if (existing.isTextTrigger == isText && ToLowerW(existing.trigger) == lowTrig) {
-                existing.enabled = true;
-                existing.trigger = trig;
-                existing.action = act;
-                existing.payload = pay;
-                ParseHotkeyString(existing);
-                return;
+            for (auto& t : existing.triggers) {
+                if (t.isTextTrigger == isText && ToLowerW(t.trigger) == lowTrig) {
+                    existing.enabled = true;
+                    t.trigger = trig;
+                    existing.action = act;
+                    existing.payload = pay;
+                    ParseTrigger(t);
+                    return;
+                }
             }
         }
         ShortcutRule r;
         r.enabled = true;
-        r.isTextTrigger = isText;
-        r.trigger = trig;
         r.action = act;
         r.payload = pay;
-        ParseHotkeyString(r);
+        ShortcutTrigger t;
+        t.isTextTrigger = isText;
+        t.trigger = trig;
+        ParseTrigger(t);
+        r.triggers.push_back(std::move(t));
         m_rules.push_back(std::move(r));
     };
 
@@ -372,27 +664,54 @@ void ShortcutManager::Load() {
 
     for (int i = 0; i < count; ++i) {
         std::wstring sec = L"Rule" + std::to_wstring(i);
-        wchar_t trig[128] = {}, pay[1024] = {};
-        GetPrivateProfileStringW(sec.c_str(), L"Trigger", L"", trig, 128, path.c_str());
+        wchar_t pay[1024] = {};
         GetPrivateProfileStringW(sec.c_str(), L"Payload", L"", pay, 1024, path.c_str());
-        if (!trig[0]) continue;
+
         ShortcutRule r;
         r.enabled = GetPrivateProfileIntW(sec.c_str(), L"Enabled", 1, path.c_str()) != 0;
-        r.isTextTrigger = GetPrivateProfileIntW(sec.c_str(), L"IsText", 0, path.c_str()) != 0;
-        r.trigger = trig;
         r.payload = pay;
         int act = GetPrivateProfileIntW(sec.c_str(), L"Action", 0, path.c_str());
         r.action = static_cast<ShortcutActionType>(std::clamp(act, 0, static_cast<int>(ShortcutActionType::COUNT) - 1));
-        ParseHotkeyString(r);
-        if (r.modWin && r.vk == VK_RBUTTON) hasWinRmb = true;
-        if (r.modWin && r.vk == VK_LBUTTON) hasWinLmb = true;
-        if (!r.modCtrl && r.modAlt && !r.modShift && !r.modWin && r.vk == VK_MOUSE_WHEEL_UP) hasAltWheelUp = true;
-        if (!r.modCtrl && r.modAlt && !r.modShift && !r.modWin && r.vk == VK_MOUSE_WHEEL_DOWN) hasAltWheelDown = true;
-        if (r.modCtrl && r.modAlt && r.modShift && !r.modWin && r.vk == VK_MOUSE_WHEEL_UP) hasBrightWheelUp = true;
-        if (r.modCtrl && r.modAlt && r.modShift && !r.modWin && r.vk == VK_MOUSE_WHEEL_DOWN) hasBrightWheelDown = true;
-        if (r.modCtrl && !r.modAlt && !r.modShift && !r.modWin && r.vk == VK_SPACE) hasCtrlSpace = true;
-        if (r.modCtrl && !r.modAlt && !r.modShift && !r.modWin && r.vk == 'N') hasCtrlN = true;
-        if (r.modCtrl && !r.modAlt && r.modShift && !r.modWin && r.vk == 'N') hasCtrlShiftN = true;
+
+        int trigCount = GetPrivateProfileIntW(sec.c_str(), L"TriggerCount", 0, path.c_str());
+        if (trigCount > 0) {
+            for (int ti = 0; ti < trigCount; ++ti) {
+                wchar_t trig[128] = {};
+                std::wstring tk = L"Trigger" + std::to_wstring(ti);
+                std::wstring ik = L"IsText" + std::to_wstring(ti);
+                GetPrivateProfileStringW(sec.c_str(), tk.c_str(), L"", trig, 128, path.c_str());
+                if (!trig[0]) continue;
+                ShortcutTrigger t;
+                t.isTextTrigger = GetPrivateProfileIntW(sec.c_str(), ik.c_str(), 0, path.c_str()) != 0;
+                t.trigger = trig;
+                ParseTrigger(t);
+                r.triggers.push_back(std::move(t));
+            }
+        } else {
+            wchar_t trig[128] = {};
+            GetPrivateProfileStringW(sec.c_str(), L"Trigger", L"", trig, 128, path.c_str());
+            if (trig[0]) {
+                ShortcutTrigger t;
+                t.isTextTrigger = GetPrivateProfileIntW(sec.c_str(), L"IsText", 0, path.c_str()) != 0;
+                t.trigger = trig;
+                ParseTrigger(t);
+                r.triggers.push_back(std::move(t));
+            }
+        }
+        if (r.triggers.empty()) continue;
+
+        for (const auto& t : r.triggers) {
+            if (t.isTextTrigger) continue;
+            if (t.modWin && t.vk == VK_RBUTTON) hasWinRmb = true;
+            if (t.modWin && t.vk == VK_LBUTTON) hasWinLmb = true;
+            if (!t.modCtrl && t.modAlt && !t.modShift && !t.modWin && t.vk == VK_MOUSE_WHEEL_UP) hasAltWheelUp = true;
+            if (!t.modCtrl && t.modAlt && !t.modShift && !t.modWin && t.vk == VK_MOUSE_WHEEL_DOWN) hasAltWheelDown = true;
+            if (t.modCtrl && t.modAlt && t.modShift && !t.modWin && t.vk == VK_MOUSE_WHEEL_UP) hasBrightWheelUp = true;
+            if (t.modCtrl && t.modAlt && t.modShift && !t.modWin && t.vk == VK_MOUSE_WHEEL_DOWN) hasBrightWheelDown = true;
+            if (t.modCtrl && !t.modAlt && !t.modShift && !t.modWin && t.vk == VK_SPACE) hasCtrlSpace = true;
+            if (t.modCtrl && !t.modAlt && !t.modShift && !t.modWin && t.vk == 'N') hasCtrlN = true;
+            if (t.modCtrl && !t.modAlt && t.modShift && !t.modWin && t.vk == 'N') hasCtrlShiftN = true;
+        }
         m_rules.push_back(std::move(r));
     }
 
@@ -400,8 +719,14 @@ void ShortcutManager::Load() {
     bool addedDefaults = false;
     auto ensureRule = [&](bool exists, const wchar_t* trig, ShortcutActionType act) {
         if (exists) return;
-        ShortcutRule r; r.enabled = true; r.isTextTrigger = false; r.trigger = trig;
-        r.action = act; ParseHotkeyString(r);
+        ShortcutRule r;
+        r.enabled = true;
+        r.action = act;
+        ShortcutTrigger t;
+        t.isTextTrigger = false;
+        t.trigger = trig;
+        ParseTrigger(t);
+        r.triggers.push_back(std::move(t));
         m_rules.push_back(std::move(r));
         addedDefaults = true;
     };
@@ -442,12 +767,20 @@ void ShortcutManager::Save() const {
     out += L"DefaultsVersion=5\r\n";
     out += L"Count=" + std::to_wstring(m_rules.size()) + L"\r\n";
     for (size_t i = 0; i < m_rules.size(); ++i) {
+        const auto& r = m_rules[i];
         out += L"[Rule" + std::to_wstring(i) + L"]\r\n";
-        out += L"Enabled=" + std::wstring(m_rules[i].enabled ? L"1" : L"0") + L"\r\n";
-        out += L"IsText=" + std::wstring(m_rules[i].isTextTrigger ? L"1" : L"0") + L"\r\n";
-        out += L"Trigger=" + m_rules[i].trigger + L"\r\n";
-        out += L"Action=" + std::to_wstring(static_cast<int>(m_rules[i].action)) + L"\r\n";
-        out += L"Payload=" + m_rules[i].payload + L"\r\n";
+        out += L"Enabled=" + std::wstring(r.enabled ? L"1" : L"0") + L"\r\n";
+        out += L"Action=" + std::to_wstring(static_cast<int>(r.action)) + L"\r\n";
+        out += L"Payload=" + r.payload + L"\r\n";
+        out += L"TriggerCount=" + std::to_wstring(r.triggers.size()) + L"\r\n";
+        if (!r.triggers.empty()) {
+            out += L"IsText=" + std::wstring(r.triggers[0].isTextTrigger ? L"1" : L"0") + L"\r\n";
+            out += L"Trigger=" + r.triggers[0].trigger + L"\r\n";
+        }
+        for (size_t ti = 0; ti < r.triggers.size(); ++ti) {
+            out += L"IsText" + std::to_wstring(ti) + L"=" + std::wstring(r.triggers[ti].isTextTrigger ? L"1" : L"0") + L"\r\n";
+            out += L"Trigger" + std::to_wstring(ti) + L"=" + r.triggers[ti].trigger + L"\r\n";
+        }
     }
 
     HANDLE hFile = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -463,9 +796,17 @@ void ShortcutManager::Save() const {
     WritePrivateProfileStringW(nullptr, nullptr, nullptr, path.c_str());
 }
 
-void ShortcutManager::AddRule(ShortcutRule rule) {
-    ParseHotkeyString(rule);
+size_t ShortcutManager::AddRule(ShortcutRule rule) {
+    ParseRuleTriggers(rule);
     m_rules.push_back(std::move(rule));
+    Save();
+    return m_rules.size() - 1;
+}
+
+void ShortcutManager::UpdateRule(size_t index, ShortcutRule rule) {
+    if (index >= m_rules.size()) return;
+    ParseRuleTriggers(rule);
+    m_rules[index] = std::move(rule);
     Save();
 }
 
@@ -822,10 +1163,37 @@ void ShortcutManager::ExecuteAutomationScript(const std::wstring& script, const 
 }
 
 bool ShortcutManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUCT& info) {
-    if (m_sendingSynthetic || (info.flags & LLKHF_INJECTED)) return false;
-    if (wParam != WM_KEYDOWN && wParam != WM_SYSKEYDOWN) return false;
+    if (m_sendingSynthetic) return false;
 
     const auto& cfg = AppConfig::Instance();
+    bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+    bool isUp   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+    // Intercept hardware (and Fn-utility injected) Volume keys so Windows' native OSD
+    // never appears and our custom MediaFlyout always handles and displays volume.
+    if (cfg.mediaFlyoutEnabled && m_hostHwnd) {
+        if (info.vkCode == VK_VOLUME_UP || info.vkCode == VK_VOLUME_DOWN || info.vkCode == VK_VOLUME_MUTE) {
+            bool* swallowed = (info.vkCode == VK_VOLUME_UP)   ? &m_swallowedVolUp
+                            : (info.vkCode == VK_VOLUME_DOWN) ? &m_swallowedVolDown
+                                                              : &m_swallowedVolMute;
+            if (isDown) {
+                // Prevent auto-repeat from rapidly toggling mute while held
+                if (info.vkCode != VK_VOLUME_MUTE || !*swallowed) {
+                    PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, 0xF100, static_cast<LPARAM>(info.vkCode));
+                }
+                *swallowed = true;
+                return true;
+            }
+            if (isUp && *swallowed) {
+                *swallowed = false;
+                return true;
+            }
+        }
+    }
+
+    if (info.flags & LLKHF_INJECTED) return false;
+    if (!isDown) return false;
+
     bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
     bool alt   = ((info.flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -839,12 +1207,8 @@ bool ShortcutManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUC
         }
     }
 
-    // 2. Media Flyout HUD trigger on hardware Volume / Media keys
+    // 2. Media Flyout HUD trigger on hardware Media keys
     if (cfg.mediaFlyoutEnabled && m_hostHwnd) {
-        if (info.vkCode == VK_VOLUME_UP || info.vkCode == VK_VOLUME_DOWN || info.vkCode == VK_VOLUME_MUTE) {
-            PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, 0xF100, 0);
-            return false; // Let Windows actually change the volume, then show our flyout!
-        }
         if (info.vkCode == VK_MEDIA_PLAY_PAUSE || info.vkCode == VK_MEDIA_NEXT_TRACK || info.vkCode == VK_MEDIA_PREV_TRACK) {
             PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, 0xF101, 0);
             return false;
@@ -856,20 +1220,26 @@ bool ShortcutManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUC
     // 3. Hotkey rules
     for (size_t i = 0; i < m_rules.size(); ++i) {
         const auto& r = m_rules[i];
-        if (!r.enabled || r.isTextTrigger || r.vk == 0) continue;
-        if (info.vkCode == r.vk && ctrl == r.modCtrl && alt == r.modAlt && shift == r.modShift && win == r.modWin) {
-            if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), 0);
-            return true;
+        if (!r.enabled) continue;
+        for (const auto& t : r.triggers) {
+            if (t.isTextTrigger || t.vk == 0) continue;
+            if (info.vkCode == t.vk && ctrl == t.modCtrl && alt == t.modAlt && shift == t.modShift && win == t.modWin) {
+                if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), 0);
+                return true;
+            }
         }
     }
 
     // 3b. Automation hotkey rules
     for (size_t i = 0; i < m_automations.size(); ++i) {
         const auto& a = m_automations[i];
-        if (!a.enabled || a.vk == 0) continue;
-        if (info.vkCode == a.vk && ctrl == a.modCtrl && alt == a.modAlt && shift == a.modShift && win == a.modWin) {
-            if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(0xA000 + i), 0);
-            return true;
+        if (!a.enabled) continue;
+        for (const auto& t : a.parsedTriggers) {
+            if (t.vk == 0) continue;
+            if (info.vkCode == t.vk && ctrl == t.modCtrl && alt == t.modAlt && shift == t.modShift && win == t.modWin) {
+                if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(0xA000 + i), 0);
+                return true;
+            }
         }
     }
 
@@ -884,14 +1254,17 @@ bool ShortcutManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUC
                 std::wstring lowBuf = ToLowerW(m_typedBuffer);
                 for (size_t i = 0; i < m_rules.size(); ++i) {
                     const auto& r = m_rules[i];
-                    if (!r.enabled || !r.isTextTrigger || r.trigger.empty()) continue;
-                    std::wstring lowTrig = ToLowerW(r.trigger);
-                    if (lowBuf.size() >= lowTrig.size() &&
-                        lowBuf.compare(lowBuf.size() - lowTrig.size(), lowTrig.size(), lowTrig) == 0) {
-                        int bsCount = static_cast<int>(lowTrig.size());
-                        m_typedBuffer.clear();
-                        if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), static_cast<LPARAM>(bsCount));
-                        return true; // Consume the triggering Space/Tab!
+                    if (!r.enabled) continue;
+                    for (const auto& t : r.triggers) {
+                        if (!t.isTextTrigger || t.trigger.empty()) continue;
+                        std::wstring lowTrig = ToLowerW(t.trigger);
+                        if (lowBuf.size() >= lowTrig.size() &&
+                            lowBuf.compare(lowBuf.size() - lowTrig.size(), lowTrig.size(), lowTrig) == 0) {
+                            int bsCount = static_cast<int>(lowTrig.size());
+                            m_typedBuffer.clear();
+                            if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), static_cast<LPARAM>(bsCount));
+                            return true; // Consume the triggering Space/Tab!
+                        }
                     }
                 }
             }
@@ -965,28 +1338,34 @@ bool ShortcutManager::HandleLowLevelMouse(WPARAM wParam, const MSLLHOOKSTRUCT& i
 
     for (size_t i = 0; i < m_rules.size(); ++i) {
         const auto& r = m_rules[i];
-        if (!r.enabled || r.isTextTrigger || r.vk != btnVk) continue;
-        if (ctrl == r.modCtrl && alt == r.modAlt && shift == r.modShift && win == r.modWin) {
-            if (btnVk == VK_LBUTTON) m_swallowedLMB = true;
-            else if (btnVk == VK_RBUTTON) m_swallowedRMB = true;
-            else if (btnVk == VK_MBUTTON) m_swallowedMMB = true;
-            else if (btnVk == VK_XBUTTON1) m_swallowedX1 = true;
-            else if (btnVk == VK_XBUTTON2) m_swallowedX2 = true;
-            if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), 0);
-            return true;
+        if (!r.enabled) continue;
+        for (const auto& t : r.triggers) {
+            if (t.isTextTrigger || t.vk != btnVk) continue;
+            if (ctrl == t.modCtrl && alt == t.modAlt && shift == t.modShift && win == t.modWin) {
+                if (btnVk == VK_LBUTTON) m_swallowedLMB = true;
+                else if (btnVk == VK_RBUTTON) m_swallowedRMB = true;
+                else if (btnVk == VK_MBUTTON) m_swallowedMMB = true;
+                else if (btnVk == VK_XBUTTON1) m_swallowedX1 = true;
+                else if (btnVk == VK_XBUTTON2) m_swallowedX2 = true;
+                if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(i), 0);
+                return true;
+            }
         }
     }
     for (size_t i = 0; i < m_automations.size(); ++i) {
         const auto& a = m_automations[i];
-        if (!a.enabled || a.vk != btnVk) continue;
-        if (ctrl == a.modCtrl && alt == a.modAlt && shift == a.modShift && win == a.modWin) {
-            if (btnVk == VK_LBUTTON) m_swallowedLMB = true;
-            else if (btnVk == VK_RBUTTON) m_swallowedRMB = true;
-            else if (btnVk == VK_MBUTTON) m_swallowedMMB = true;
-            else if (btnVk == VK_XBUTTON1) m_swallowedX1 = true;
-            else if (btnVk == VK_XBUTTON2) m_swallowedX2 = true;
-            if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(0xA000 + i), 0);
-            return true;
+        if (!a.enabled) continue;
+        for (const auto& t : a.parsedTriggers) {
+            if (t.vk != btnVk) continue;
+            if (ctrl == t.modCtrl && alt == t.modAlt && shift == t.modShift && win == t.modWin) {
+                if (btnVk == VK_LBUTTON) m_swallowedLMB = true;
+                else if (btnVk == VK_RBUTTON) m_swallowedRMB = true;
+                else if (btnVk == VK_MBUTTON) m_swallowedMMB = true;
+                else if (btnVk == VK_XBUTTON1) m_swallowedX1 = true;
+                else if (btnVk == VK_XBUTTON2) m_swallowedX2 = true;
+                if (m_hostHwnd) PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, static_cast<WPARAM>(0xA000 + i), 0);
+                return true;
+            }
         }
     }
     return false;
@@ -1055,10 +1434,10 @@ void ShortcutManager::SendUnicodeText(const std::wstring& text) {
 }
 
 void ShortcutManager::SendKeyCombo(const std::wstring& combo) {
-    ShortcutRule tmp;
+    ShortcutTrigger tmp;
     tmp.isTextTrigger = false;
     tmp.trigger = combo;
-    ParseHotkeyString(tmp);
+    ParseTrigger(tmp);
     if (tmp.vk == 0) return;
 
     ReleaseHeldModifiers();
@@ -1093,7 +1472,13 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         return;
     }
     if (index == 0xF100) {
-        Sleep(30);
+        if (backspacesToSend == VK_VOLUME_UP) {
+            SystemMedia::AdjustVolume(+2);
+        } else if (backspacesToSend == VK_VOLUME_DOWN) {
+            SystemMedia::AdjustVolume(-2);
+        } else if (backspacesToSend == VK_VOLUME_MUTE) {
+            SystemMedia::ToggleMute();
+        }
         MediaFlyout::Instance().ShowVolume();
         return;
     }

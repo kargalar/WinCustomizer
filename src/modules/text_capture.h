@@ -1,4 +1,5 @@
 #pragma once
+#include "modules/shortcut_manager.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -29,6 +30,10 @@ public:
     void CancelCapture();
     bool IsActive() const { return m_active; }
 
+    void ReloadShortcut();
+    bool MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const;
+    bool MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const;
+
     // Called on host UI thread when WM_APP_OCR_DONE arrives
     void HandleOcrDone(OcrResultPayload* payload);
 
@@ -43,6 +48,7 @@ private:
     bool CaptureVirtualScreen();
     void ReleaseBitmaps();
     void CreateOverlayWindow();
+    HCURSOR EnsureCaptureCursor();
     void PaintOverlay(HDC hdc);
     void CommitSelection(RECT selRect);
     void RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int height, std::wstring langTag);
@@ -78,6 +84,11 @@ private:
 
     HFONT m_hintFont = nullptr;
     HFONT m_dimFont = nullptr;
+    HCURSOR m_captureCursor = nullptr;
+    bool m_ownsCaptureCursor = false;
+
+    ShortcutTrigger m_shortcutTrigger{};
+    bool m_shortcutValid = false;
 
     bool m_langsLoaded = false;
     std::vector<OcrLanguageInfo> m_languages;

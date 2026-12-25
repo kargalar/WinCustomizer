@@ -2,6 +2,7 @@
 #include "core/d2d_renderer.h"
 #include "hooks/shell_inspector.h"
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -16,6 +17,9 @@ struct DarkMenuItem {
     bool enabled = true;
     std::function<void()> action;
     std::function<void()> rightClickAction;
+    std::vector<DarkMenuItem> subItems;
+
+    bool HasSubMenu() const { return !subItems.empty(); }
 
     static DarkMenuItem Separator() {
         DarkMenuItem item;
@@ -27,6 +31,7 @@ struct DarkMenuItem {
 class DarkContextMenu {
 public:
     static DarkContextMenu& Instance();
+    ~DarkContextMenu();
 
     void Show(POINT screenPt, std::vector<DarkMenuItem> items);
     void Hide();
@@ -48,6 +53,11 @@ public:
 private:
     DarkContextMenu() = default;
     void EnsureWindow();
+    void ShowInternal(POINT screenPt, std::vector<DarkMenuItem> items, bool activate, const RECT* parentItemScreenRect = nullptr);
+    void OpenSubMenu(int index, bool focusSubMenu);
+    void CloseSubMenu();
+    DarkContextMenu* GetRoot();
+    bool ContainsHwnd(HWND hwnd) const;
     void Paint();
     int HitTest(float dipX, float dipY) const;
     void ExecuteItem(int index);
@@ -59,5 +69,8 @@ private:
     std::vector<DarkMenuItem> m_items;
     std::vector<D2D1_RECT_F> m_itemRects;
     int m_hoverIndex = -1;
+    int m_openSubIndex = -1;
     bool m_trackingMouse = false;
+    DarkContextMenu* m_parentMenu = nullptr;
+    std::unique_ptr<DarkContextMenu> m_subMenu;
 };

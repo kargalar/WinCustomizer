@@ -1,9 +1,12 @@
 #include "ui/monitor_preset_editor.h"
+#include "ui/context_menu.h"
 #include "ui/input_dialog.h"
 #include "ui/media_flyout.h"
+#include "modules/shortcut_manager.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr float kMonRowH    = 46.0f;
@@ -13,6 +16,11 @@ bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+UINT32 RoundedHz(UINT32 num, UINT32 den) {
+    if (num == 0 || den == 0) return 0;
+    return static_cast<UINT32>(std::lround(static_cast<double>(num) / static_cast<double>(den)));
+}
+
 std::wstring BuildPresetSummary(const MonitorPreset& p) {
     int activeCount = 0;
     std::wstring names;
@@ -20,6 +28,8 @@ std::wstring BuildPresetSummary(const MonitorPreset& p) {
         if (!m.enabled) continue;
         if (!names.empty()) names += L", ";
         names += m.friendlyName.empty() ? L"Monitör" : m.friendlyName;
+        UINT32 hz = RoundedHz(m.refreshRateNum, m.refreshRateDen);
+        if (hz > 0) names += L" (" + std::to_wstring(hz) + L"Hz)";
         if (m.isPrimary) names += L" ★";
         ++activeCount;
     }
@@ -74,6 +84,8 @@ void MonitorPresetEditor::RefreshMonitors() {
         e.posY = d.posY;
         e.width = d.width;
         e.height = d.height;
+        e.refreshRateNum = d.refreshRateNum;
+        e.refreshRateDen = d.refreshRateDen;
         m_draft.push_back(std::move(e));
     }
 }
@@ -112,9 +124,9 @@ void MonitorPresetEditor::SaveDraftAsPreset() {
     }
 
     std::wstring hotkey;
-    DarkInputDialog::Show(m_hwnd, L"Preset Kısayolu (İsteğe Bağlı)",
-                          L"Global kısayol girin (ör: Ctrl+Alt+F1, Ctrl+Shift+1) veya boş bırakın:",
-                          L"", hotkey);
+    DarkInputDialog::CaptureHotkey(m_hwnd, L"Preset Kısayolu (İsteğe Bağlı)",
+                                   L"Global kısayol tuşuna basın veya boş bırakıp Tamam'a basın:",
+                                   L"", hotkey, false, false, true);
 
     MonitorPreset preset;
     preset.name = name;
@@ -191,20 +203,38 @@ void MonitorPresetEditor::Paint() {
                               m.enabled ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
 
             // Name & geometry subtitle
+            UINT32 hz = RoundedHz(m.refreshRateNum, m.refreshRateDen);
+            const auto& availHz = (i < static_cast<int>(m_detected.size()))
+                                      ? m_detected[i].supportedRefreshRates
+                                      : std::vector<UINT32>{};
+            bool showHzBtn = m.enabled && (hz > 0 || !availHz.empty());
+            bool canPickHz = m.enabled && !availHz.empty();
+            float textRight = showHzBtn ? (rowR.right - 250.0f) : (rowR.right - 165.0f);
+
             std::wstring title = std::to_wstring(i + 1) + L". " + m.friendlyName;
             std::wstring sub;
             if (m.width > 0 && m.height > 0) {
-                sub = std::to_wstring(m.width) + L"×" + std::to_wstring(m.height) +
-                      L"  •  (" + std::to_wstring(m.posX) + L", " + std::to_wstring(m.posY) + L")";
+                sub = std::to_wstring(m.width) + L"×" + std::to_wstring(m.height);
+                if (hz > 0) sub += L" @ " + std::to_wstring(hz) + L" Hz";
+                sub += L"  •  (" + std::to_wstring(m.posX) + L", " + std::to_wstring(m.posY) + L")";
             } else {
                 sub = m.enabled ? L"Otomatik çözünürlük" : L"Pasif ekran";
             }
             if (m.enabled && m.isPrimary) sub += L"  •  Birincil";
 
-            m_d2d.DrawTextStr(title, D2D1::RectF(rowR.left + 44.0f, rowR.top + 3.0f, rowR.right - 165.0f, rowR.top + 22.0f),
+            m_d2d.DrawTextStr(title, D2D1::RectF(rowR.left + 44.0f, rowR.top + 3.0f, textRight, rowR.top + 22.0f),
                               m_d2d.FontBody(), m.enabled ? Theme::TextPrimary : Theme::TextMuted);
-            m_d2d.DrawTextStr(sub, D2D1::RectF(rowR.left + 44.0f, rowR.top + 22.0f, rowR.right - 165.0f, rowR.bottom - 2.0f),
+            m_d2d.DrawTextStr(sub, D2D1::RectF(rowR.left + 44.0f, rowR.top + 22.0f, textRight, rowR.bottom - 2.0f),
                               m_d2d.FontSmall(), Theme::TextSecondary);
+
+            // Refresh rate selector pill
+            if (showHzBtn) {
+                D2D1_RECT_F hzBtn = D2D1::RectF(rowR.right - 242.0f, rowR.top + 8.0f, rowR.right - 164.0f, rowR.bottom - 8.0f);
+                bool hzHov = canPickHz ? addZone(12, i, hzBtn) : false;
+                std::wstring hzLabel = (hz > 0) ? (std::to_wstring(hz) + L" Hz") : L"Hz Seç";
+                if (canPickHz) hzLabel += L" ▾";
+                m_d2d.DrawButton(hzBtn, hzLabel, false, hzHov, !canPickHz);
+            }
 
             // Primary selector pill
             D2D1_RECT_F priBtn = D2D1::RectF(rowR.right - 156.0f, rowR.top + 8.0f, rowR.right - 66.0f, rowR.bottom - 8.0f);
@@ -262,20 +292,36 @@ void MonitorPresetEditor::Paint() {
             D2D1_RECT_F rowR = D2D1::RectF(m_presetListRect.left + 2.0f, ry + 2.0f, m_presetListRect.right - 10.0f, ry + kPresetRowH - 4.0f);
             if (rowR.bottom < m_presetListRect.top || rowR.top > m_presetListRect.bottom) continue;
 
-            m_d2d.FillRoundRect(rowR, 8.0f, Theme::BgElevated);
-            m_d2d.StrokeRoundRect(rowR, 8.0f, Theme::BorderSubtle, 1.0f);
-
             const auto& p = presets[i];
+            std::vector<ShortcutConflict> pConflicts;
+            if (!p.hotkey.empty()) {
+                pConflicts = ShortcutManager::Instance().FindConflictsForHotkeyString(
+                    p.hotkey, {ShortcutSourceKind::MonitorPreset, i, -1});
+            }
+            bool hasConflict = !pConflicts.empty();
+
+            m_d2d.FillRoundRect(rowR, 8.0f, Theme::BgElevated);
+            m_d2d.StrokeRoundRect(rowR, 8.0f, hasConflict ? Theme::Warning : Theme::BorderSubtle, hasConflict ? 1.5f : 1.0f);
+
             m_d2d.DrawTextStr(p.name, D2D1::RectF(rowR.left + 12.0f, rowR.top + 5.0f, rowR.right - 250.0f, rowR.top + 25.0f),
                               m_d2d.FontBody(), Theme::TextPrimary);
-            m_d2d.DrawTextStr(BuildPresetSummary(p), D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f),
-                              m_d2d.FontSmall(), Theme::TextSecondary);
+            if (hasConflict) {
+                std::wstring warnSub = L"⚠ Çakışıyor: " + ShortcutManager::FormatConflictSummary(pConflicts, 1);
+                m_d2d.DrawTextStr(warnSub, D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f),
+                                  m_d2d.FontSmall(), Theme::Warning);
+            } else {
+                m_d2d.DrawTextStr(BuildPresetSummary(p), D2D1::RectF(rowR.left + 12.0f, rowR.top + 25.0f, rowR.right - 250.0f, rowR.bottom - 4.0f),
+                                  m_d2d.FontSmall(), Theme::TextSecondary);
+            }
 
             // Hotkey button
             D2D1_RECT_F hkBtn = D2D1::RectF(rowR.right - 242.0f, rowR.top + 10.0f, rowR.right - 122.0f, rowR.bottom - 10.0f);
             bool hkHov = addZone(21, i, hkBtn);
-            std::wstring hkLabel = p.hotkey.empty() ? L"Kısayol Ata" : p.hotkey;
+            std::wstring hkLabel = p.hotkey.empty() ? L"Kısayol Ata" : (hasConflict ? (L"⚠ " + p.hotkey) : p.hotkey);
             m_d2d.DrawButton(hkBtn, hkLabel, false, hkHov);
+            if (hasConflict) {
+                m_d2d.StrokeRoundRect(hkBtn, 6.0f, Theme::Warning, 1.2f);
+            }
 
             // Apply button
             D2D1_RECT_F apBtn = D2D1::RectF(rowR.right - 114.0f, rowR.top + 10.0f, rowR.right - 44.0f, rowR.bottom - 10.0f);
@@ -351,6 +397,32 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
                 InvalidateRect(m_hwnd, nullptr, FALSE);
             }
             return;
+        case 12: // Pick monitor refresh rate (Hz)
+            if (z.index >= 0 && z.index < static_cast<int>(m_draft.size()) &&
+                z.index < static_cast<int>(m_detected.size()) && m_draft[z.index].enabled) {
+                const auto& rates = m_detected[z.index].supportedRefreshRates;
+                if (!rates.empty()) {
+                    UINT32 curHz = RoundedHz(m_draft[z.index].refreshRateNum, m_draft[z.index].refreshRateDen);
+                    int monIdx = z.index;
+                    std::vector<DarkMenuItem> items;
+                    for (UINT32 rate : rates) {
+                        bool isCur = (rate == curHz);
+                        items.push_back({std::to_wstring(rate) + L" Hz", L"", isCur ? L"\uE73E" : L"",
+                                         false, isCur, false, true, [this, monIdx, rate]() {
+                                             if (monIdx >= 0 && monIdx < static_cast<int>(m_draft.size())) {
+                                                 m_draft[monIdx].refreshRateNum = rate;
+                                                 m_draft[monIdx].refreshRateDen = 1;
+                                                 InvalidateRect(m_hwnd, nullptr, FALSE);
+                                             }
+                                         }});
+                    }
+                    float scale = WinUtils::GetDpiScale(m_hwnd);
+                    POINT pt{static_cast<LONG>(z.rect.left * scale), static_cast<LONG>(z.rect.bottom * scale + 2.0f)};
+                    ClientToScreen(m_hwnd, &pt);
+                    DarkContextMenu::Instance().Show(pt, std::move(items));
+                }
+            }
+            return;
         case 20: // Apply saved preset
             if (z.index >= 0) {
                 MonitorPresetManager::Instance().ApplyPreset(static_cast<size_t>(z.index), true);
@@ -362,9 +434,10 @@ void MonitorPresetEditor::HandleClick(float x, float y) {
             if (z.index >= 0 && z.index < static_cast<int>(MonitorPresetManager::Instance().Presets().size())) {
                 const auto& p = MonitorPresetManager::Instance().Presets()[z.index];
                 std::wstring newHk;
-                if (DarkInputDialog::Show(m_hwnd, L"Preset Kısayolu Ata",
-                                          L"\"" + p.name + L"\" için kısayol girin (ör: Ctrl+Alt+F1). Kaldırmak için boş bırakın:",
-                                          p.hotkey, newHk)) {
+                if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Preset Kısayolu Ata",
+                                                   L"\"" + p.name + L"\" için kısayol tuşuna basın (Temizle ile kaldırın):",
+                                                   p.hotkey, newHk, false, false,
+                                                   true, {ShortcutSourceKind::MonitorPreset, z.index, -1})) {
                     MonitorPresetManager::Instance().SetPresetHotkey(static_cast<size_t>(z.index), newHk);
                     InvalidateRect(m_hwnd, nullptr, FALSE);
                 }

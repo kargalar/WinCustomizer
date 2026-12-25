@@ -2,6 +2,7 @@
 #include "core/d2d_renderer.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
+#include "core/config.h"
 #include <algorithm>
 #include <climits>
 #include <string>
@@ -125,13 +126,21 @@ void ZoneOverlay::RenderLayered() {
                 static_cast<float>(rc.bottom - m_workArea.top) - 3.0f);
         };
 
+        const auto& zcfg = AppConfig::Instance();
+        const float zr = GetRValue(zcfg.zoneColor) / 255.0f;
+        const float zg = GetGValue(zcfg.zoneColor) / 255.0f;
+        const float zb = GetBValue(zcfg.zoneColor) / 255.0f;
+        const float zop = std::clamp(zcfg.zoneOpacity, 0, 100) / 100.0f;
+        const float zlum = 0.299f * zr + 0.587f * zg + 0.114f * zb;
+        const D2D1_COLOR_F zText = zlum > 0.55f ? D2D1_COLOR_F{0.035f, 0.035f, 0.035f, 1.0f} : D2D1_COLOR_F{0.96f, 0.96f, 0.96f, 1.0f};
+
         // Inactive zone cards
         for (int i = 0; i < static_cast<int>(m_zones.size()); ++i) {
             if (m_activeZones.count(i) > 0) continue;
             D2D1_RECT_F r = toLocalRect(m_zones[i]);
 
-            D2D1_COLOR_F bg = {Theme::BgSurface.r, Theme::BgSurface.g, Theme::BgSurface.b, 0.62f};
-            D2D1_COLOR_F bd = {Theme::BorderSubtle.r, Theme::BorderSubtle.g, Theme::BorderSubtle.b, 0.90f};
+            D2D1_COLOR_F bg = {Theme::BgSurface.r * 0.7f + zr * 0.3f, Theme::BgSurface.g * 0.7f + zg * 0.3f, Theme::BgSurface.b * 0.7f + zb * 0.3f, zop * 0.88f};
+            D2D1_COLOR_F bd = {zr, zg, zb, std::min(1.0f, zop * 0.9f + 0.1f)};
             m_brush->SetColor(bg);
             m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
             m_brush->SetColor(bd);
@@ -169,28 +178,26 @@ void ZoneOverlay::RenderLayered() {
             if (merged.left < merged.right && merged.top < merged.bottom) {
                 D2D1_RECT_F r = toLocalRect(merged);
                 D2D1_COLOR_F fill = {
-                    Theme::BgElevated.r * 0.50f + Theme::Accent.r * 0.50f,
-                    Theme::BgElevated.g * 0.50f + Theme::Accent.g * 0.50f,
-                    Theme::BgElevated.b * 0.50f + Theme::Accent.b * 0.50f,
-                    0.78f
+                    Theme::BgElevated.r * 0.40f + zr * 0.60f,
+                    Theme::BgElevated.g * 0.40f + zg * 0.60f,
+                    Theme::BgElevated.b * 0.40f + zb * 0.60f,
+                    std::min(1.0f, zop + 0.10f)
                 };
                 m_brush->SetColor(fill);
                 m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get());
 
-                m_brush->SetColor(Theme::AccentHover);
+                m_brush->SetColor({zr, zg, zb, 1.0f});
                 m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(r, 14.0f, 14.0f), m_brush.Get(), 3.5f);
 
                 float cx = (r.left + r.right) * 0.5f;
                 float cy = (r.top + r.bottom) * 0.5f;
                 float pillW = std::max(56.0f, static_cast<float>(label.size()) * 16.0f + 28.0f);
                 D2D1_RECT_F badge = D2D1::RectF(cx - pillW * 0.5f, cy - 28.0f, cx + pillW * 0.5f, cy + 28.0f);
-                m_brush->SetColor(Theme::Accent);
+                m_brush->SetColor({zr, zg, zb, 1.0f});
                 m_dcRt->FillRoundedRectangle(D2D1::RoundedRect(badge, 14.0f, 14.0f), m_brush.Get());
-                m_brush->SetColor(Theme::AccentHover);
-                m_dcRt->DrawRoundedRectangle(D2D1::RoundedRect(badge, 14.0f, 14.0f), m_brush.Get(), 2.0f);
 
                 if (m_fontNum) {
-                    m_brush->SetColor(Theme::AccentText);
+                    m_brush->SetColor(zText);
                     m_dcRt->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()), m_fontNum.Get(), badge, m_brush.Get());
                 }
             }

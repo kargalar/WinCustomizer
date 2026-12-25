@@ -8,6 +8,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(WinCustomizer WIN32
     src/main.cpp
     src/core/config.cpp
+    src/core/context_menu_config.cpp
+    src/core/context_menu_config.cpp
     src/core/explorer_store.cpp
     src/core/system_media.cpp
     src/core/win_utils.cpp
@@ -19,15 +21,19 @@ add_executable(WinCustomizer WIN32
     src/modules/file_locksmith.cpp
     src/modules/shortcut_manager.cpp
     src/modules/text_capture.cpp
+    src/modules/notification_manager.cpp
     src/ui/input_dialog.cpp
     src/ui/file_dialog.cpp
     src/ui/folder_icon_picker.cpp
     src/ui/context_menu.cpp
+    src/ui/context_menu_editor.cpp
     src/ui/file_explorer.cpp
     src/ui/start_menu.cpp
     src/ui/clipboard_history.cpp
     src/ui/zone_overlay.cpp
     src/ui/media_flyout.cpp
+    src/ui/notification_toast.cpp
+    src/ui/notification_center.cpp
     src/ui/monitor_preset_editor.cpp
     src/ui/shortcut_editor.cpp
     src/ui/custom_taskbar.cpp

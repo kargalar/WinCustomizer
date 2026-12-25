@@ -21,6 +21,9 @@ struct DetectedMonitor {
     LONG posY = 0;
     UINT32 width = 0;
     UINT32 height = 0;
+    UINT32 refreshRateNum = 0;
+    UINT32 refreshRateDen = 0;
+    std::vector<UINT32> supportedRefreshRates;
 };
 
 struct MonitorPresetEntry {
@@ -32,6 +35,8 @@ struct MonitorPresetEntry {
     LONG posY = 0;
     UINT32 width = 0;
     UINT32 height = 0;
+    UINT32 refreshRateNum = 0;
+    UINT32 refreshRateDen = 0;
 };
 
 struct MonitorPreset {

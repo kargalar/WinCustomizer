@@ -24,6 +24,182 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+// Unique event context GUID so our own Core Audio volume/mute writes are
+// distinguishable from external changes (headsets, vendor drivers, mixer, etc.).
+constexpr GUID kSelfVolumeEventCtx = {
+    0xd8e4a351, 0x6b9c, 0x4e1a, {0x9f, 0x2d, 0x7c, 0x8b, 0x5a, 0x12, 0x34, 0x56}
+};
+
+class VolumeMonitor {
+public:
+    static VolumeMonitor& Instance() {
+        static VolumeMonitor inst;
+        return inst;
+    }
+
+    void Start(HWND hostHwnd) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_hostHwnd.store(hostHwnd);
+        if (!m_enumerator) {
+            if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                        IID_PPV_ARGS(&m_enumerator))) || !m_enumerator) {
+                return;
+            }
+            m_deviceClient.Attach(new DeviceClient(*this));
+            m_enumerator->RegisterEndpointNotificationCallback(m_deviceClient.Get());
+        }
+        BindDefaultEndpointLocked();
+    }
+
+    void Rebind() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        BindDefaultEndpointLocked();
+    }
+
+    void Stop() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_hostHwnd.store(nullptr);
+        UnbindEndpointLocked();
+        if (m_enumerator && m_deviceClient) {
+            m_enumerator->UnregisterEndpointNotificationCallback(m_deviceClient.Get());
+        }
+        m_deviceClient.Reset();
+        m_enumerator.Reset();
+    }
+
+private:
+    void UnbindEndpointLocked() {
+        if (m_endpointVol && m_volCallback) {
+            m_endpointVol->UnregisterControlChangeNotify(m_volCallback.Get());
+        }
+        m_volCallback.Reset();
+        m_endpointVol.Reset();
+    }
+
+    void BindDefaultEndpointLocked() {
+        UnbindEndpointLocked();
+        if (!m_enumerator) return;
+
+        ComPtr<IMMDevice> device;
+        if (FAILED(m_enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+            return;
+        }
+        ComPtr<IAudioEndpointVolume> vol;
+        if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                    reinterpret_cast<void**>(vol.GetAddressOf()))) || !vol) {
+            return;
+        }
+
+        float scalar = 0.0f;
+        BOOL muted = FALSE;
+        if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) {
+            m_lastPct.store(std::clamp(static_cast<int>(scalar * 100.0f + 0.5f), 0, 100));
+        }
+        if (SUCCEEDED(vol->GetMute(&muted))) {
+            m_lastMuted.store(muted != FALSE ? 1 : 0);
+        }
+
+        m_volCallback.Attach(new VolCallback(*this));
+        if (SUCCEEDED(vol->RegisterControlChangeNotify(m_volCallback.Get()))) {
+            m_endpointVol = std::move(vol);
+        } else {
+            m_volCallback.Reset();
+        }
+    }
+
+    void OnVolumeNotify(PAUDIO_VOLUME_NOTIFICATION_DATA pNotify) {
+        if (!pNotify) return;
+        int pct = std::clamp(static_cast<int>(pNotify->fMasterVolume * 100.0f + 0.5f), 0, 100);
+        int muted = pNotify->bMuted != FALSE ? 1 : 0;
+
+        int prevPct = m_lastPct.exchange(pct);
+        int prevMuted = m_lastMuted.exchange(muted);
+
+        if (IsEqualGUID(pNotify->guidEventContext, kSelfVolumeEventCtx)) return;
+        if (pct == prevPct && muted == prevMuted) return;
+
+        if (HWND hwnd = m_hostHwnd.load()) {
+            PostMessageW(hwnd, WM_APP_VOLUME_CHANGED, static_cast<WPARAM>(pct), static_cast<LPARAM>(muted));
+        }
+    }
+
+    void OnDefaultDeviceChanged(EDataFlow flow, ERole role) {
+        if (flow != eRender || role != eConsole) return;
+        if (HWND hwnd = m_hostHwnd.load()) {
+            PostMessageW(hwnd, WM_APP_AUDIO_DEVICE_CHANGED, 0, 0);
+        }
+    }
+
+    class VolCallback final : public IAudioEndpointVolumeCallback {
+    public:
+        explicit VolCallback(VolumeMonitor& owner) : m_owner(owner) {}
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            ULONG r = --m_ref;
+            if (r == 0) delete this;
+            return r;
+        }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioEndpointVolumeCallback)) {
+                *ppv = static_cast<IAudioEndpointVolumeCallback*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        HRESULT STDMETHODCALLTYPE OnNotify(PAUDIO_VOLUME_NOTIFICATION_DATA pNotify) override {
+            m_owner.OnVolumeNotify(pNotify);
+            return S_OK;
+        }
+    private:
+        VolumeMonitor& m_owner;
+        std::atomic<ULONG> m_ref{1};
+    };
+
+    class DeviceClient final : public IMMNotificationClient {
+    public:
+        explicit DeviceClient(VolumeMonitor& owner) : m_owner(owner) {}
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            ULONG r = --m_ref;
+            if (r == 0) delete this;
+            return r;
+        }
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+            if (!ppv) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+                *ppv = static_cast<IMMNotificationClient*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+            m_owner.OnDefaultDeviceChanged(flow, role);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+    private:
+        VolumeMonitor& m_owner;
+        std::atomic<ULONG> m_ref{1};
+    };
+
+    std::mutex m_mtx;
+    std::atomic<HWND> m_hostHwnd{nullptr};
+    std::atomic<int> m_lastPct{-1};
+    std::atomic<int> m_lastMuted{-1};
+    ComPtr<IMMDeviceEnumerator> m_enumerator;
+    ComPtr<IMMNotificationClient> m_deviceClient;
+    ComPtr<IAudioEndpointVolume> m_endpointVol;
+    ComPtr<IAudioEndpointVolumeCallback> m_volCallback;
+};
+
 bool WithMasterVolume(auto&& fn) {
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
@@ -616,8 +792,8 @@ int GetVolumePercent() {
 bool SetVolumePercent(int percent) {
     percent = std::clamp(percent, 0, 100);
     return WithMasterVolume([&](IAudioEndpointVolume* v) {
-        v->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.0f, nullptr);
-        if (percent > 0) v->SetMute(FALSE, nullptr);
+        v->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.0f, &kSelfVolumeEventCtx);
+        if (percent > 0) v->SetMute(FALSE, &kSelfVolumeEventCtx);
     });
 }
 
@@ -640,9 +816,21 @@ bool ToggleMute() {
         BOOL cur = FALSE;
         v->GetMute(&cur);
         newState = (cur == FALSE);
-        v->SetMute(newState ? TRUE : FALSE, nullptr);
+        v->SetMute(newState ? TRUE : FALSE, &kSelfVolumeEventCtx);
     });
     return newState;
+}
+
+void StartVolumeMonitor(HWND hostHwnd) {
+    VolumeMonitor::Instance().Start(hostHwnd);
+}
+
+void RebindVolumeMonitor() {
+    VolumeMonitor::Instance().Rebind();
+}
+
+void StopVolumeMonitor() {
+    VolumeMonitor::Instance().Stop();
 }
 
 int GetBrightnessPercent() {
@@ -725,6 +913,7 @@ std::wstring GetActiveMediaTitle() {
 }
 
 void Shutdown() {
+    VolumeMonitor::Instance().Stop();
     SmtcWorker::Instance().Shutdown();
 }
 

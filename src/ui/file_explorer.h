@@ -77,15 +77,14 @@ public:
 
 private:
     void LoadDrivesAndQuickAccess();
-    void NavigateTab(int tabIdx, const std::wstring& path, bool pushHistory = true);
-    void ReloadTabEntries(int tabIdx);
-    void StartAsyncFolderSizes(int tabIdx);
+    void Navigate(const std::wstring& path, bool pushHistory = true);
+    void ReloadEntries();
+    void StartAsyncFolderSizes();
     void ApplyPendingFolderSizes();
-    void StartAsyncMediaMeta(int tabIdx);
+    void StartAsyncMediaMeta();
     void ApplyPendingMediaMeta();
-    void ApplyFilterAndSort(ExplorerTab& tab);
-    void OpenNewTab(const std::wstring& path);
-    void CloseTab(int tabIdx);
+    void ApplyFilterAndSort();
+    void EnsureItemVisible(int visibleIdx);
 
     bool IsInQuickAccess(const std::wstring& path) const;
     void AddToQuickAccess(const std::wstring& path);
@@ -103,15 +102,21 @@ private:
     int HitTestItemIndex(float x, float y) const;
     int HitTestColumnDivider(float x, float y) const;
     bool HitTestSidebarDivider(float x, float y) const;
+    bool IsPointOnToolbarControl(float x, float y) const;
     void HandleClick(float x, float y, bool isDouble, bool ctrl, bool shift);
     void HandleRightClick(float x, float y, POINT screenPt);
     void HandleKeyDown(WPARAM vk);
+    void HandleChar(wchar_t ch);
     void OpenSelectedItems();
     void GoUp();
     std::vector<std::wstring> GetSelectedPaths() const;
 
+    // Marquee selection helpers
+    void UpdateMarqueeSelection(bool ctrlHeld);
+    void EndMarqueeSelection();
+
     // Drag & Drop helpers
-    enum class DropTargetKind { None, PinQuickAccess, QuickAccessFolder, Drive, FolderItem, Breadcrumb, Tab };
+    enum class DropTargetKind { None, PinQuickAccess, QuickAccessFolder, Drive, FolderItem, Breadcrumb };
     void UpdateDragTarget(float x, float y);
     void CompleteDrag(float x, float y);
     void CancelDrag();
@@ -132,8 +137,7 @@ private:
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
     std::map<int, ComPtr<ID2D1Bitmap>> m_sysIconCache;
 
-    std::vector<ExplorerTab> m_tabs;
-    int m_activeTab = 0;
+    ExplorerTab m_tab;
 
     std::vector<QuickAccessItem> m_quickAccess;
     std::vector<FolderIconStyle> m_quickIcons;
@@ -142,6 +146,20 @@ private:
 
     ExplorerColumn m_sortCol = ExplorerColumn::Name;
     bool m_sortAsc = true;
+
+    // Keyboard type-ahead search state
+    std::wstring m_typeAheadQuery;
+    ULONGLONG m_typeAheadLastTick = 0;
+
+    // Marquee (rubber-band) drag selection state
+    bool m_isMarquee = false;
+    bool m_marqueeAdditive = false;
+    float m_marqueeStartX = 0.0f;
+    float m_marqueeStartContentY = 0.0f;
+    float m_marqueeCurX = 0.0f;
+    float m_marqueeCurY = 0.0f;
+    float m_marqueeRawY = 0.0f;
+    std::vector<uint8_t> m_marqueeBaseSelected;
 
     struct FolderSizeResult {
         uint64_t gen = 0;
@@ -180,23 +198,19 @@ private:
     int m_quickDropInsertIdx = -1;
     float m_quickDragStartY = 0.0f;
 
-    int m_hoverTab = -1;
-    int m_hoverTabClose = -1;
     int m_hoverSidebar = -1;
     int m_hoverQuickRemove = -1;
     bool m_hoverQuickAdd = false;
     int m_hoverItem = -1;
     int m_hoverToolbarBtn = -1;
+    int m_hoverWinBtn = -1;
     int m_hoverBreadcrumb = -1;
-    bool m_hoverNewTab = false;
     bool m_trackingMouse = false;
 
     struct BreadcrumbSeg { std::wstring label; std::wstring fullPath; D2D1_RECT_F rect; };
     std::vector<BreadcrumbSeg> m_breadcrumbs;
-    std::vector<D2D1_RECT_F> m_tabRects;
-    std::vector<D2D1_RECT_F> m_tabCloseRects;
-    D2D1_RECT_F m_newTabRect{};
     D2D1_RECT_F m_toolbarBtns[8]{};
+    D2D1_RECT_F m_winBtns[3]{}; // 0=Minimize, 1=Maximize/Restore, 2=Close
     D2D1_RECT_F m_addressRect{};
     D2D1_RECT_F m_searchRect{};
     D2D1_RECT_F m_quickHeaderRect{};

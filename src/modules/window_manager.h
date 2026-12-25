@@ -86,6 +86,7 @@ private:
     void UpdateDragTick();
     void EndDrag(bool cancel);
     void ApplyMagneticSnap(HWND target, RECT& rc, const RECT& workArea) const;
+    void ApplyResizeSnap(HWND target, RECT& rc, const RECT& workArea) const;
 
     // Window actions
     void ShowWindowActionMenu(HWND hwnd, POINT screenPt);

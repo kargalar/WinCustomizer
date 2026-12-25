@@ -52,6 +52,8 @@ public:
     // Modern UI controls
     void DrawToggleSwitch(const D2D1_RECT_F& r, bool checked, bool hovered);
     void DrawButton(const D2D1_RECT_F& r, const std::wstring& label, bool primary, bool hovered, bool disabled = false);
+    void DrawTextField(const D2D1_RECT_F& r, bool focused, bool hovered = false,
+                       float radius = 7.0f, const wchar_t* leadingIcon = nullptr);
     void DrawFolderGlyph(float x, float y, float size, const D2D1_COLOR_F& color);
     void DrawFileGlyph(float x, float y, float size, const D2D1_COLOR_F& color);
 

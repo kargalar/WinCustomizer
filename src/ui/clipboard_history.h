@@ -1,5 +1,6 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "modules/shortcut_manager.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -34,6 +35,10 @@ public:
     void Shutdown();
     void ApplyConfig();
     void RefreshTheme();
+
+    void ReloadShortcut();
+    bool MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const;
+    bool MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const;
 
     void OnClipboardUpdate();
 
@@ -82,9 +87,12 @@ private:
     HWND m_searchEdit = nullptr;
     HFONT m_searchFont = nullptr;
     HBRUSH m_searchBgBrush = nullptr;
+    HBRUSH m_searchBgFocusBrush = nullptr;
     HWND m_prevForeground = nullptr;
     bool m_listening = false;
     bool m_suppressDeactivate = false;
+    ShortcutTrigger m_shortcutTrigger{};
+    bool m_shortcutValid = false;
     DWORD m_lastSelfSeq = 0;
     uint64_t m_nextId = 1;
 

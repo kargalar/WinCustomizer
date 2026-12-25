@@ -4,6 +4,9 @@
 #include <vector>
 #include <windows.h>
 
+constexpr UINT WM_APP_VOLUME_CHANGED       = WM_APP + 130;
+constexpr UINT WM_APP_AUDIO_DEVICE_CHANGED = WM_APP + 131;
+
 namespace SystemMedia {
 
 struct ActiveMediaInfo {
@@ -22,6 +25,9 @@ bool SetVolumePercent(int percent);
 int AdjustVolume(int deltaPercent);
 bool IsMuted();
 bool ToggleMute();
+void StartVolumeMonitor(HWND hostHwnd);
+void RebindVolumeMonitor();
+void StopVolumeMonitor();
 
 // Monitor Brightness (Laptop LCD IOCTL + External DDC/CI Dxva2)
 int GetBrightnessPercent();

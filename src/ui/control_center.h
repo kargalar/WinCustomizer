@@ -1,6 +1,8 @@
 #pragma once
 #include "core/d2d_renderer.h"
 #include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -21,8 +23,12 @@ public:
 private:
     ControlCenter() = default;
     void EnsureWindow();
+    void UpdateEmbeddedPanels();
     void Paint();
     void HandleClick(float x, float y);
+    void HandleRightClick(float x, float y, POINT screenPt);
+    void OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D2D1_RECT_F& btnRect);
+    void OpenTrayAppGroupPicker(const std::wstring& appKey, const std::wstring& currentGroup, const D2D1_RECT_F& btnRect);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -37,8 +43,14 @@ private:
     int m_hoverZoneId = -1;
     bool m_trackingMouse = false;
     double m_memMB = 0.0;
+    int m_activeTab = 0;
     float m_scrollY = 0.0f;
-    float m_contentHeight = 820.0f;
+    float m_contentHeight = 520.0f;
+    float m_sidebarScrollY = 0.0f;
+    float m_sidebarContentHeight = 520.0f;
+    int m_tbActionZone = 1; // 0=Left, 1=Right
+    std::vector<std::wstring> m_trayGroupNamesCache;
+    std::vector<std::pair<std::wstring, std::wstring>> m_trayAppKeysCache;
 
     std::function<void()> m_onOpenExplorer;
     std::function<void()> m_onOpenStartMenu;

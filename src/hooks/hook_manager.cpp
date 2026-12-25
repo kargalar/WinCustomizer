@@ -1,9 +1,12 @@
 #include "hooks/hook_manager.h"
 #include "hooks/shell_inspector.h"
 #include "modules/monitor_switcher.h"
+#include "modules/notification_manager.h"
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
 #include "modules/window_manager.h"
+#include "ui/clipboard_history.h"
+#include "ui/input_dialog.h"
 #include "core/config.h"
 
 HookManager& HookManager::Instance() {
@@ -29,10 +32,14 @@ void HookManager::Shutdown() {
 
 void HookManager::ApplyConfig() {
     const auto& cfg = AppConfig::Instance();
+    TextCapture::Instance().ReloadShortcut();
+    ClipboardHistory::Instance().ReloadShortcut();
 
     bool needMouse = (cfg.contextMenuEnabled && (cfg.contextMenuDesktop || cfg.contextMenuExplorer)) ||
                      (cfg.windowManagerEnabled && cfg.altSnapEnabled) ||
-                     cfg.shortcutsEnabled;
+                     cfg.shortcutsEnabled ||
+                     (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty()) ||
+                     (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty());
     if (needMouse && !m_mouseHook) {
         m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandleW(nullptr), 0);
     } else if (!needMouse && m_mouseHook) {
@@ -42,7 +49,8 @@ void HookManager::ApplyConfig() {
 
     bool needKeyboard = (cfg.explorerEnabled && cfg.interceptWinE) ||
                         (cfg.startMenuEnabled && cfg.interceptWinKey) ||
-                        (cfg.clipboardEnabled && cfg.interceptWinV) ||
+                        (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty()) ||
+                        (cfg.notificationsEnabled && cfg.notificationsInterceptWinN) ||
                         cfg.windowManagerEnabled ||
                         cfg.shortcutsEnabled ||
                         cfg.monitorSwitcherEnabled ||
@@ -73,13 +81,41 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         auto& self = Instance();
         auto* info = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
 
-        // Let the Screen Text Capture overlay receive all mouse events unobstructed
-        if (TextCapture::Instance().IsActive()) {
+        // Let the Screen Text Capture overlay or Hotkey Capture dialog receive all mouse events unobstructed
+        if (TextCapture::Instance().IsActive() || DarkInputDialog::IsCapturingHotkey()) {
             return CallNextHookEx(self.m_mouseHook, nCode, wParam, lParam);
         }
 
         // Unified WindowManager (AltSnap + Zones) gets priority when Alt-dragging / Alt-clicking
         if (WindowManager::Instance().HandleLowLevelMouse(wParam, *info)) {
+            return 1;
+        }
+
+        // Configurable Screen Text Capture (OCR) mouse shortcut
+        if (TextCapture::Instance().MatchesMouseShortcut(wParam, *info, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            if (!TextCapture::Instance().IsActive()) {
+                PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_CAPTURE, 0, 0);
+            }
+            return 1;
+        }
+
+        // Configurable Custom Clipboard History mouse shortcut
+        if (ClipboardHistory::Instance().MatchesMouseShortcut(wParam, *info, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_CLIPBOARD, 0, 0);
             return 1;
         }
 
@@ -132,8 +168,8 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     if (nCode == HC_ACTION) {
         auto& self = Instance();
         auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-        // Ignore our own injected dummy key (0xFF)
-        if (kb->vkCode == 0xFF) {
+        // Ignore our own injected dummy key (0xFF) or let hotkey capture dialog handle keys exclusively
+        if (kb->vkCode == 0xFF || DarkInputDialog::IsCapturingHotkey()) {
             return CallNextHookEx(self.m_keyboardHook, nCode, wParam, lParam);
         }
 
@@ -162,17 +198,32 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
         bool isUp   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         const auto& cfg = AppConfig::Instance();
 
-        // Alt+Q -> Screen Text Capture (OCR)
-        if (isDown && kb->vkCode == 'Q' && cfg.textCaptureEnabled && self.m_msgHwnd) {
-            bool altHeld   = ((kb->flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-            bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-            bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-            if (altHeld && !ctrlHeld && !shiftHeld && !self.m_winKeyDown) {
-                if (!TextCapture::Instance().IsActive()) {
-                    PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_CAPTURE, 0, 0);
-                }
-                return 1; // Swallow Alt+Q
+        // Configurable Screen Text Capture (OCR) shortcut
+        if (TextCapture::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
             }
+            if (!TextCapture::Instance().IsActive()) {
+                PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_CAPTURE, 0, 0);
+            }
+            return 1; // Swallow shortcut
+        }
+
+        // Configurable Custom Clipboard History shortcut
+        if (ClipboardHistory::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_CLIPBOARD, 0, 0);
+            return 1; // Consume shortcut so native Windows Clipboard History doesn't open
         }
 
         if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
@@ -210,14 +261,14 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
                 SendInput(1, &dummy, sizeof(INPUT));
                 return 1; // Consume Win+E so Windows Explorer doesn't launch
             }
-            if (kb->vkCode == 'V' && cfg.clipboardEnabled && cfg.interceptWinV && self.m_msgHwnd) {
-                PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_CLIPBOARD, 0, 0);
+            if (kb->vkCode == 'N' && cfg.notificationsEnabled && cfg.notificationsInterceptWinN && self.m_msgHwnd) {
+                PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_NOTIFICATIONS, 0, 0);
                 INPUT dummy{};
                 dummy.type = INPUT_KEYBOARD;
                 dummy.ki.wVk = 0xFF;
                 dummy.ki.dwFlags = KEYEVENTF_KEYUP;
                 SendInput(1, &dummy, sizeof(INPUT));
-                return 1; // Consume Win+V so native Windows Clipboard History doesn't open
+                return 1; // Consume Win+N so native Windows Notification Center doesn't open
             }
         }
     }

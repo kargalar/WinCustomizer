@@ -64,12 +64,34 @@ void AppConfig::Load() {
     ctxShowProperties    = ReadBool(L"ContextMenu", L"ShowProperties", true, path);
     ctxShowControlCenter = ReadBool(L"ContextMenu", L"ShowControlCenter", true, path);
     ctxShowNativeMenu    = ReadBool(L"ContextMenu", L"ShowNativeMenu", true, path);
+    ctxShowToggleHidden  = ReadBool(L"ContextMenu", L"ShowToggleHidden", true, path);
+    ctxShowToggleExt     = ReadBool(L"ContextMenu", L"ShowToggleExt", true, path);
+    ctxShowToggleDesktop = ReadBool(L"ContextMenu", L"ShowToggleDesktop", true, path);
+    ctxShowRestartExp    = ReadBool(L"ContextMenu", L"ShowRestartExplorer", true, path);
+
+    ctxItemGroups.clear();
+    if (!ReadBool(L"ContextMenuGroups", L"Initialized", false, path)) {
+        ResetCtxItemGroupsToDefault();
+    } else {
+        static const wchar_t* kAllCtxIds[] = {
+            L"open", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
+            L"pin_start", L"new_folder", L"new_text", L"cut", L"copy", L"paste",
+            L"copy_path", L"rename", L"delete", L"refresh", L"properties",
+            L"control_center", L"native_menu", L"toggle_hidden", L"toggle_extensions",
+            L"toggle_desktop_icons", L"restart_explorer"
+        };
+        for (const wchar_t* id : kAllCtxIds) {
+            wchar_t gbuf[128] = {};
+            GetPrivateProfileStringW(L"ContextMenuGroups", id, L"", gbuf, 128, path.c_str());
+            if (gbuf[0]) ctxItemGroups[id] = gbuf;
+        }
+    }
 
     startMenuEnabled     = ReadBool(L"StartMenu", L"Enabled", true, path);
     interceptWinKey      = ReadBool(L"StartMenu", L"InterceptWinKey", true, path);
-    startMenuWidth       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Width", 580, path.c_str())), 420, 1200);
-    startMenuHeight      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Height", 600, path.c_str())), 360, 1000);
-    startMenuColumns     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Columns", 4, path.c_str())), 2, 10);
+    startMenuWidth       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Width", 580, path.c_str())), 420, 2400);
+    startMenuHeight      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Height", 600, path.c_str())), 360, 2000);
+    startMenuColumns     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Columns", 4, path.c_str())), 2, 20);
     startMenuCardHeight  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"CardHeight", 84, path.c_str())), 60, 140);
     startMenuIconSize    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"IconSize", 34, path.c_str())), 20, 64);
     startMenuPinGap      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"PinGap", 10, path.c_str())), 4, 24);
@@ -93,6 +115,8 @@ void AppConfig::Load() {
     zoneColumns          = GetPrivateProfileIntW(L"WindowManager", L"ZoneColumns", 3, path.c_str());
     zoneRows             = GetPrivateProfileIntW(L"WindowManager", L"ZoneRows", 2, path.c_str());
     zoneGap              = GetPrivateProfileIntW(L"WindowManager", L"ZoneGap", 8, path.c_str());
+    zoneColor            = static_cast<COLORREF>(GetPrivateProfileIntW(L"WindowManager", L"ZoneColor", RGB(120, 160, 255), path.c_str()));
+    zoneOpacity          = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"WindowManager", L"ZoneOpacity", 70, path.c_str())), 0, 100);
     wmAlwaysOnTopEnabled = ReadBool(L"WindowManager", L"AlwaysOnTopEnabled", true, path);
     wmTopmostBorderColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"WindowManager", L"TopmostBorderColor", RGB(255, 160, 0), path.c_str()));
     {
@@ -110,13 +134,35 @@ void AppConfig::Load() {
         wchar_t langBuf[64] = {};
         GetPrivateProfileStringW(L"TextCapture", L"Language", L"", langBuf, 64, path.c_str());
         textCaptureLanguage = langBuf;
+        wchar_t scBuf[128] = {};
+        GetPrivateProfileStringW(L"TextCapture", L"Shortcut", L"Alt+Q", scBuf, 128, path.c_str());
+        textCaptureShortcut = scBuf;
     }
 
     clipboardEnabled       = ReadBool(L"Clipboard", L"Enabled", true, path);
     interceptWinV          = ReadBool(L"Clipboard", L"InterceptWinV", true, path);
+    {
+        wchar_t scBuf[128] = {};
+        GetPrivateProfileStringW(L"Clipboard", L"Shortcut", L"__DEFAULT__", scBuf, 128, path.c_str());
+        if (wcscmp(scBuf, L"__DEFAULT__") == 0) {
+            clipboardShortcut = interceptWinV ? L"Win+V" : L"";
+        } else {
+            clipboardShortcut = scBuf;
+        }
+        interceptWinV = !clipboardShortcut.empty();
+    }
     clipboardAutoPaste     = ReadBool(L"Clipboard", L"AutoPaste", true, path);
     clipboardCaptureImages = ReadBool(L"Clipboard", L"CaptureImages", true, path);
     clipboardMaxItems      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Clipboard", L"MaxItems", 50, path.c_str())), 10, 200);
+
+    notificationsEnabled        = ReadBool(L"Notifications", L"Enabled", true, path);
+    notificationsSuppressNative = ReadBool(L"Notifications", L"SuppressNative", true, path);
+    notificationsInterceptWinN  = ReadBool(L"Notifications", L"InterceptWinN", true, path);
+    notificationsDoNotDisturb   = ReadBool(L"Notifications", L"DoNotDisturb", false, path);
+    notificationsPosition       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"Position", 0, path.c_str())), 0, 3);
+    notificationsDurationSec    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"DurationSec", 5, path.c_str())), 2, 15);
+    notificationsMaxVisible     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"MaxVisible", 4, path.c_str())), 1, 8);
+    notificationsMaxHistory     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"MaxHistory", 100, path.c_str())), 20, 300);
 
     taskbarEnabled          = ReadBool(L"Taskbar", L"Enabled", false, path);
     taskbarHeight           = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"Height", 46, path.c_str())), 36, 60);
@@ -134,8 +180,59 @@ void AppConfig::Load() {
     taskbarShowRam          = ReadBool(L"Taskbar", L"ShowRam", false, path);
     taskbarShowGpu          = ReadBool(L"Taskbar", L"ShowGpu", false, path);
     taskbarShowNet          = ReadBool(L"Taskbar", L"ShowNet", false, path);
+    taskbarAutoHide         = ReadBool(L"Taskbar", L"AutoHide", false, path);
     taskbarRightWheelAction = GetPrivateProfileIntW(L"Taskbar", L"RightWheelAction", 0, path.c_str());
     taskbarRightClickAction = GetPrivateProfileIntW(L"Taskbar", L"RightClickAction", 0, path.c_str());
+
+    if (!ReadBool(L"TaskbarActions", L"Initialized", false, path)) {
+        ResetTaskbarActionsToDefault();
+        // Migrate legacy RightWheelAction & RightClickAction preferences
+        int rz = static_cast<int>(TaskbarZone::Right);
+        switch (taskbarRightWheelAction) {
+        case 0:
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action   = TaskbarActionType::VolumeUp;
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action = TaskbarActionType::VolumeDown;
+            break;
+        case 1:
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action   = TaskbarActionType::BrightnessUp;
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action = TaskbarActionType::BrightnessDown;
+            break;
+        case 2:
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action   = TaskbarActionType::MediaNext;
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action = TaskbarActionType::MediaPrev;
+            break;
+        default:
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action   = TaskbarActionType::None;
+            taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action = TaskbarActionType::None;
+            break;
+        }
+        switch (taskbarRightClickAction) {
+        case 0: taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action = TaskbarActionType::ShowMediaFlyout; break;
+        case 1: taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action = TaskbarActionType::OpenControlCenter; break;
+        case 2: taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action = TaskbarActionType::ShowMonitorMenu; break;
+        case 3: taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action = TaskbarActionType::ShowDesktop; break;
+        default: taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action = TaskbarActionType::None; break;
+        }
+    } else {
+        static const wchar_t* kZoneKeys[2] = {L"Left", L"Right"};
+        static const wchar_t* kGestKeys[6] = {L"LClick", L"RClick", L"MClick", L"DblClick", L"WheelUp", L"WheelDown"};
+        for (int z = 0; z < static_cast<int>(TaskbarZone::COUNT); ++z) {
+            for (int g = 0; g < static_cast<int>(TaskbarGesture::COUNT); ++g) {
+                std::wstring key = std::wstring(kZoneKeys[z]) + L"_" + kGestKeys[g];
+                int defAct = (g == static_cast<int>(TaskbarGesture::RightClick))
+                                 ? static_cast<int>(TaskbarActionType::DefaultMenu)
+                                 : static_cast<int>(TaskbarActionType::None);
+                int rawAct = GetPrivateProfileIntW(L"TaskbarActions", key.c_str(), defAct, path.c_str());
+                rawAct = std::clamp(rawAct, 0, static_cast<int>(TaskbarActionType::COUNT) - 1);
+                taskbarActions[z][g].action = static_cast<TaskbarActionType>(rawAct);
+
+                wchar_t pbuf[512] = {};
+                std::wstring pkey = key + L"_Payload";
+                GetPrivateProfileStringW(L"TaskbarActions", pkey.c_str(), L"", pbuf, 512, path.c_str());
+                taskbarActions[z][g].payload = pbuf;
+            }
+        }
+    }
 
     startWithWindows     = ReadBool(L"System", L"StartWithWindows", false, path);
     startMinimizedToTray = ReadBool(L"System", L"StartMinimized", false, path);
@@ -178,6 +275,26 @@ void AppConfig::Save() const {
     WriteBool(L"ContextMenu", L"ShowProperties", ctxShowProperties, path);
     WriteBool(L"ContextMenu", L"ShowControlCenter", ctxShowControlCenter, path);
     WriteBool(L"ContextMenu", L"ShowNativeMenu", ctxShowNativeMenu, path);
+    WriteBool(L"ContextMenu", L"ShowToggleHidden", ctxShowToggleHidden, path);
+    WriteBool(L"ContextMenu", L"ShowToggleExt", ctxShowToggleExt, path);
+    WriteBool(L"ContextMenu", L"ShowToggleDesktop", ctxShowToggleDesktop, path);
+    WriteBool(L"ContextMenu", L"ShowRestartExplorer", ctxShowRestartExp, path);
+
+    WriteBool(L"ContextMenuGroups", L"Initialized", true, path);
+    {
+        static const wchar_t* kAllCtxIds[] = {
+            L"open", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
+            L"pin_start", L"new_folder", L"new_text", L"cut", L"copy", L"paste",
+            L"copy_path", L"rename", L"delete", L"refresh", L"properties",
+            L"control_center", L"native_menu", L"toggle_hidden", L"toggle_extensions",
+            L"toggle_desktop_icons", L"restart_explorer"
+        };
+        for (const wchar_t* id : kAllCtxIds) {
+            auto it = ctxItemGroups.find(id);
+            const wchar_t* val = (it != ctxItemGroups.end()) ? it->second.c_str() : L"";
+            WritePrivateProfileStringW(L"ContextMenuGroups", id, val, path.c_str());
+        }
+    }
 
     WriteBool(L"StartMenu", L"Enabled", startMenuEnabled, path);
     WriteBool(L"StartMenu", L"InterceptWinKey", interceptWinKey, path);
@@ -207,6 +324,8 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"WindowManager", L"ZoneColumns", std::to_wstring(zoneColumns).c_str(), path.c_str());
     WritePrivateProfileStringW(L"WindowManager", L"ZoneRows", std::to_wstring(zoneRows).c_str(), path.c_str());
     WritePrivateProfileStringW(L"WindowManager", L"ZoneGap", std::to_wstring(zoneGap).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"WindowManager", L"ZoneColor", std::to_wstring(static_cast<unsigned long>(zoneColor)).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"WindowManager", L"ZoneOpacity", std::to_wstring(zoneOpacity).c_str(), path.c_str());
     WriteBool(L"WindowManager", L"AlwaysOnTopEnabled", wmAlwaysOnTopEnabled, path);
     WritePrivateProfileStringW(L"WindowManager", L"TopmostBorderColor", std::to_wstring(static_cast<unsigned long>(wmTopmostBorderColor)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"WindowManager", L"OpacityShortcut", wmOpacityShortcut.c_str(), path.c_str());
@@ -217,12 +336,23 @@ void AppConfig::Save() const {
     WriteBool(L"TextCapture", L"Enabled", textCaptureEnabled, path);
     WriteBool(L"FileLocksmith", L"Enabled", fileLocksmithEnabled, path);
     WritePrivateProfileStringW(L"TextCapture", L"Language", textCaptureLanguage.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"TextCapture", L"Shortcut", textCaptureShortcut.c_str(), path.c_str());
 
     WriteBool(L"Clipboard", L"Enabled", clipboardEnabled, path);
-    WriteBool(L"Clipboard", L"InterceptWinV", interceptWinV, path);
+    WriteBool(L"Clipboard", L"InterceptWinV", !clipboardShortcut.empty(), path);
+    WritePrivateProfileStringW(L"Clipboard", L"Shortcut", clipboardShortcut.c_str(), path.c_str());
     WriteBool(L"Clipboard", L"AutoPaste", clipboardAutoPaste, path);
     WriteBool(L"Clipboard", L"CaptureImages", clipboardCaptureImages, path);
     WritePrivateProfileStringW(L"Clipboard", L"MaxItems", std::to_wstring(clipboardMaxItems).c_str(), path.c_str());
+
+    WriteBool(L"Notifications", L"Enabled", notificationsEnabled, path);
+    WriteBool(L"Notifications", L"SuppressNative", notificationsSuppressNative, path);
+    WriteBool(L"Notifications", L"InterceptWinN", notificationsInterceptWinN, path);
+    WriteBool(L"Notifications", L"DoNotDisturb", notificationsDoNotDisturb, path);
+    WritePrivateProfileStringW(L"Notifications", L"Position", std::to_wstring(notificationsPosition).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"DurationSec", std::to_wstring(notificationsDurationSec).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"MaxVisible", std::to_wstring(notificationsMaxVisible).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"MaxHistory", std::to_wstring(notificationsMaxHistory).c_str(), path.c_str());
 
     WriteBool(L"Taskbar", L"Enabled", taskbarEnabled, path);
     WritePrivateProfileStringW(L"Taskbar", L"Height", std::to_wstring(taskbarHeight).c_str(), path.c_str());
@@ -240,8 +370,26 @@ void AppConfig::Save() const {
     WriteBool(L"Taskbar", L"ShowRam", taskbarShowRam, path);
     WriteBool(L"Taskbar", L"ShowGpu", taskbarShowGpu, path);
     WriteBool(L"Taskbar", L"ShowNet", taskbarShowNet, path);
+    WriteBool(L"Taskbar", L"AutoHide", taskbarAutoHide, path);
     WritePrivateProfileStringW(L"Taskbar", L"RightWheelAction", std::to_wstring(taskbarRightWheelAction).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"RightClickAction", std::to_wstring(taskbarRightClickAction).c_str(), path.c_str());
+
+    WriteBool(L"TaskbarActions", L"Initialized", true, path);
+    {
+        static const wchar_t* kZoneKeys[2] = {L"Left", L"Right"};
+        static const wchar_t* kGestKeys[6] = {L"LClick", L"RClick", L"MClick", L"DblClick", L"WheelUp", L"WheelDown"};
+        for (int z = 0; z < static_cast<int>(TaskbarZone::COUNT); ++z) {
+            for (int g = 0; g < static_cast<int>(TaskbarGesture::COUNT); ++g) {
+                std::wstring key = std::wstring(kZoneKeys[z]) + L"_" + kGestKeys[g];
+                WritePrivateProfileStringW(L"TaskbarActions", key.c_str(),
+                                           std::to_wstring(static_cast<int>(taskbarActions[z][g].action)).c_str(),
+                                           path.c_str());
+                std::wstring pkey = key + L"_Payload";
+                WritePrivateProfileStringW(L"TaskbarActions", pkey.c_str(),
+                                           taskbarActions[z][g].payload.c_str(), path.c_str());
+            }
+        }
+    }
 
     WriteBool(L"System", L"StartWithWindows", startWithWindows, path);
     WriteBool(L"System", L"StartMinimized", startMinimizedToTray, path);
@@ -249,4 +397,53 @@ void AppConfig::Save() const {
 
     WritePrivateProfileStringW(L"Theme", L"AccentColor", std::to_wstring(static_cast<unsigned long>(accentColor)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Explorer", L"LastPath", lastExplorerPath.c_str(), path.c_str());
+}
+
+std::wstring AppConfig::GetCtxItemGroup(const std::wstring& itemId) const {
+    auto it = ctxItemGroups.find(itemId);
+    return (it != ctxItemGroups.end()) ? it->second : L"";
+}
+
+void AppConfig::SetCtxItemGroup(const std::wstring& itemId, const std::wstring& groupName) {
+    if (groupName.empty()) {
+        ctxItemGroups.erase(itemId);
+    } else {
+        ctxItemGroups[itemId] = groupName;
+    }
+}
+
+void AppConfig::ResetCtxItemGroupsToDefault() {
+    ctxItemGroups.clear();
+    ctxItemGroups[L"toggle_hidden"]        = L"Gelişmiş";
+    ctxItemGroups[L"toggle_extensions"]    = L"Gelişmiş";
+    ctxItemGroups[L"toggle_desktop_icons"] = L"Gelişmiş";
+    ctxItemGroups[L"restart_explorer"]     = L"Gelişmiş";
+}
+
+std::vector<std::wstring> AppConfig::GetCtxGroupNames() const {
+    std::vector<std::wstring> groups;
+    groups.push_back(L"Gelişmiş");
+    for (const auto& [id, grp] : ctxItemGroups) {
+        if (grp.empty()) continue;
+        if (std::find(groups.begin(), groups.end(), grp) == groups.end()) {
+            groups.push_back(grp);
+        }
+    }
+    return groups;
+}
+
+void AppConfig::ResetTaskbarActionsToDefault() {
+    for (int z = 0; z < static_cast<int>(TaskbarZone::COUNT); ++z) {
+        for (int g = 0; g < static_cast<int>(TaskbarGesture::COUNT); ++g) {
+            taskbarActions[z][g].action = (g == static_cast<int>(TaskbarGesture::RightClick))
+                                              ? TaskbarActionType::DefaultMenu
+                                              : TaskbarActionType::None;
+            taskbarActions[z][g].payload.clear();
+        }
+    }
+    int rz = static_cast<int>(TaskbarZone::Right);
+    taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action   = TaskbarActionType::ToggleNotifications;
+    taskbarActions[rz][static_cast<int>(TaskbarGesture::MiddleClick)].action = TaskbarActionType::VolumeMute;
+    taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action     = TaskbarActionType::VolumeUp;
+    taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action   = TaskbarActionType::VolumeDown;
 }

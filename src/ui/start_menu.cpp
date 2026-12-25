@@ -1,10 +1,11 @@
-#include "ui/start_menu.h"
+﻿#include "ui/start_menu.h"
 #include "ui/context_menu.h"
 #include "ui/file_explorer.h"
 #include "core/config.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include <algorithm>
+#include <cmath>
 #include <commctrl.h>
 #include <commoncontrols.h>
 #include <cwctype>
@@ -214,7 +215,7 @@ void CustomStartMenu::EnsureWindow() {
     if (m_hwnd) {
         Theme::ApplyDarkWindowChrome(m_hwnd, true);
         m_d2d.Attach(m_hwnd);
-        m_searchBgBrush = CreateSolidBrush(Theme::ColorRefSurface);
+        m_searchBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
 
         float scale = WinUtils::GetDpiScale(m_hwnd);
         m_searchFont = CreateFontW(-WinUtils::Scale(14, scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -339,6 +340,7 @@ void CustomStartMenu::SyncSearchQueryFromEdit() {
     std::wstring txt(static_cast<size_t>(len), L'\0');
     GetWindowTextW(m_searchEdit, txt.data(), len + 1);
     if (txt != m_searchQuery) {
+        CancelPinDrag();
         m_searchQuery = std::move(txt);
         UpdateFilteredList();
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -396,6 +398,36 @@ void CustomStartMenu::UnpinApp(const std::wstring& target) {
     }), m_pins.end());
     SavePins();
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
+static bool CanOpenLocation(const std::wstring& t) {
+    if (t.empty() || t.rfind(L"builtin:", 0) == 0) return false;
+    return GetFileAttributesW(t.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static void OpenFileLocation(const std::wstring& target) {
+    std::wstring path = target;
+    std::wstring lower = path;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+    if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".lnk") {
+        IShellLinkW* link = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf)))) {
+                if (SUCCEEDED(pf->Load(path.c_str(), STGM_READ))) {
+                    wchar_t buf[MAX_PATH] = {};
+                    if (SUCCEEDED(link->GetPath(buf, MAX_PATH, nullptr, SLGP_RAWPATH)) && buf[0] &&
+                        GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
+                        path = buf;
+                    }
+                }
+                pf->Release();
+            }
+            link->Release();
+        }
+    }
+    std::wstring args = L"/select,\"" + path + L"\"";
+    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
 void CustomStartMenu::LaunchApp(const StartAppEntry& app) {
@@ -488,8 +520,9 @@ void CustomStartMenu::UpdateWindowBounds(bool showWindow) {
     // Position embedded search edit accurately for current DPI & width
     if (m_searchEdit) {
         int dipW = static_cast<int>(pxW / scale);
+        int ey = m_searchQuery.empty() ? -WinUtils::Scale(200, scale) : WinUtils::Scale(27, scale);
         MoveWindow(m_searchEdit,
-                   WinUtils::Scale(48, scale), WinUtils::Scale(25, scale),
+                   WinUtils::Scale(48, scale), ey,
                    WinUtils::Scale(std::max(120, dipW - 74), scale), WinUtils::Scale(22, scale), TRUE);
     }
 }
@@ -539,9 +572,84 @@ void CustomStartMenu::ApplyConfig() {
 }
 
 void CustomStartMenu::Hide() {
+    CancelPinDrag();
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
         WinUtils::TrimWorkingSet();
+    }
+}
+
+void CustomStartMenu::CancelPinDrag() {
+    bool wasActive = (m_dragPinCandidate >= 0 || m_isDraggingPin);
+    m_dragPinCandidate = -1;
+    m_dragPinIndex = -1;
+    m_dragTargetPin = -1;
+    m_isDraggingPin = false;
+    if (wasActive && m_hwnd && GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+}
+
+int CustomStartMenu::HitTestPinDropSlot(float x, float y) const {
+    int count = static_cast<int>(m_pins.size());
+    if (count <= 0) return -1;
+    float stepX = m_pinGridCardW + m_pinGridGap;
+    float stepY = m_pinGridCardH + m_pinGridGap;
+    if (stepX <= 0.0f || stepY <= 0.0f) return 0;
+
+    int col = static_cast<int>(std::floor((x - m_contentRect.left + m_pinGridGap * 0.5f) / stepX));
+    int row = static_cast<int>(std::floor((y - (m_contentRect.top - m_scrollY) + m_pinGridGap * 0.5f) / stepY));
+    int maxRow = (count - 1) / m_pinGridCols;
+    col = std::clamp(col, 0, m_pinGridCols - 1);
+    row = std::clamp(row, 0, maxRow);
+    int idx = row * m_pinGridCols + col;
+    return std::clamp(idx, 0, count - 1);
+}
+
+void CustomStartMenu::DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float iconSz, float maxIconDim,
+                                  float labelH, bool hov, bool remHov, bool isDragging) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    const auto& pin = m_pins[pinIdx];
+    float cardW = card.right - card.left;
+
+    if (isDragging) {
+        m_d2d.FillRoundRect(card, 10.0f, Theme::BgElevated);
+        m_d2d.StrokeRoundRect(card, 10.0f, Theme::BorderAccent, 1.5f);
+    } else if (hov) {
+        m_d2d.FillRoundRect(card, 10.0f, Theme::BgElevated);
+    }
+
+    float labelBottom = card.bottom - 5.0f;
+    float labelTop = labelBottom - labelH;
+    float iconCenterY = ((card.top + 6.0f) + (labelTop - 2.0f)) * 0.5f;
+    float halfIcon = iconSz * 0.5f;
+
+    // App/file icon (real Shell icon if available, otherwise clean glyph badge)
+    if (ID2D1Bitmap* bmp = GetAppIconBitmap(pin)) {
+        D2D1_RECT_F icR = D2D1::RectF(card.left + cardW * 0.5f - halfIcon, iconCenterY - halfIcon,
+                                      card.left + cardW * 0.5f + halfIcon, iconCenterY + halfIcon);
+        rt->DrawBitmap(bmp, icR, isDragging ? 0.95f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        float halfBadge = std::min(halfIcon + 1.0f, maxIconDim * 0.5f);
+        D2D1_RECT_F badge = D2D1::RectF(card.left + cardW * 0.5f - halfBadge, iconCenterY - halfBadge,
+                                        card.left + cardW * 0.5f + halfBadge, iconCenterY + halfBadge);
+        m_d2d.FillRoundRect(badge, 9.0f, Theme::AccentSoft);
+        m_d2d.DrawTextStr(pin.iconGlyph.empty() ? DefaultGlyphForTarget(pin.target) : pin.iconGlyph,
+                          badge, m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    // App label
+    m_d2d.DrawTextStr(pin.name, D2D1::RectF(card.left + 6.0f, labelTop, card.right - 6.0f, labelBottom),
+                      m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    // Hover remove (unpin) X
+    if (hov && !isDragging) {
+        D2D1_RECT_F remR = D2D1::RectF(card.right - 22.0f, card.top + 4.0f, card.right - 4.0f, card.top + 22.0f);
+        if (remHov) m_d2d.FillRoundRect(remR, 5.0f, Theme::DangerSoft);
+        m_d2d.DrawTextStr(L"×", remR, m_d2d.FontSmall(),
+                          remHov ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 }
 
@@ -575,27 +683,41 @@ void CustomStartMenu::Paint() {
     D2D1_SIZE_F sz = rt->GetSize();
     rt->Clear(Theme::BgBase);
 
-    // Outer subtle border & top accent strip
+    // Outer subtle border
     m_d2d.StrokeRoundRect(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), 10.0f, Theme::BorderSubtle, 1.0f);
-    float stripW = std::clamp(sz.width * 0.36f, 80.0f, 260.0f);
-    m_d2d.FillRoundRect(D2D1::RectF((sz.width - stripW) * 0.5f, 0.0f, (sz.width + stripW) * 0.5f, 3.0f), 1.5f, Theme::Accent);
 
     float pad = 18.0f;
 
     // 1. SEARCH BAR CONTAINER
-    m_searchBoxRect = D2D1::RectF(pad, 16.0f, sz.width - pad, 54.0f);
-    m_d2d.FillRoundRect(m_searchBoxRect, 10.0f, Theme::BgSurface);
-    m_d2d.StrokeRoundRect(m_searchBoxRect, 10.0f, Theme::BorderAccent, 1.2f);
-    m_d2d.DrawTextStr(L"\uE721", D2D1::RectF(m_searchBoxRect.left + 10.0f, m_searchBoxRect.top, m_searchBoxRect.left + 32.0f, m_searchBoxRect.bottom),
-                      m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+    // Hidden until the user starts typing; the edit stays focused off-screen to capture input.
+    const bool searchVisible = !m_searchQuery.empty();
+    if (m_searchEdit) {
+        float sc = WinUtils::GetDpiScale(m_hwnd);
+        int tx = WinUtils::Scale(48, sc);
+        int ty = searchVisible ? WinUtils::Scale(27, sc) : -WinUtils::Scale(200, sc);
+        int tw = WinUtils::Scale(static_cast<int>(std::max(120.0f, sz.width - 74.0f)), sc);
+        int th = WinUtils::Scale(22, sc);
+        RECT cur{};
+        GetWindowRect(m_searchEdit, &cur);
+        POINT tl{cur.left, cur.top};
+        ScreenToClient(m_hwnd, &tl);
+        if (tl.x != tx || tl.y != ty || (cur.right - cur.left) != tw)
+            MoveWindow(m_searchEdit, tx, ty, tw, th, TRUE);
+    }
+    if (searchVisible) {
+        m_searchBoxRect = D2D1::RectF(pad, pad, sz.width - pad, pad + 38.0f);
+        m_d2d.DrawTextField(m_searchBoxRect, true, false, 10.0f, L"\uE721");
+    } else {
+        m_searchBoxRect = D2D1::RectF(0, 0, 0, 0);
+    }
 
     // 2. HEADER TABS (Sabitlenenler / Tüm Uygulamalar / + Ekle)
     const auto& cfg = AppConfig::Instance();
-    float hy = 66.0f;
+    float hy = searchVisible ? (m_searchBoxRect.bottom + 12.0f) : pad;
     bool listMode = !m_searchQuery.empty() || m_showAllApps;
 
     for (int i = 0; i < 3; ++i) m_headerBtns[i] = D2D1::RectF(0, 0, 0, 0);
-    m_headerBtns[0] = D2D1::RectF(pad, hy, pad + 118.0f, hy + 28.0f);
+    if (cfg.startShowAllAppsBtn) m_headerBtns[0] = D2D1::RectF(pad, hy, pad + 118.0f, hy + 28.0f);
     if (cfg.startShowAllAppsBtn) {
         m_headerBtns[1] = D2D1::RectF(pad + 126.0f, hy, pad + 266.0f, hy + 28.0f);
     }
@@ -611,13 +733,14 @@ void CustomStartMenu::Paint() {
                           active ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    drawTabPill(0, L"Sabitlenenler", !listMode);
+    if (cfg.startShowAllAppsBtn) drawTabPill(0, L"Sabitlenenler", !listMode);
     if (cfg.startShowAllAppsBtn) drawTabPill(1, L"Tüm Uygulamalar", m_showAllApps && m_searchQuery.empty());
     if (cfg.startShowAddBtn) m_d2d.DrawButton(m_headerBtns[2], L"+ Ekle", false, m_hoverHeaderBtn == 2);
 
     // 3. MAIN CONTENT AREA
     float footerTop = sz.height - kFooterH;
-    m_contentRect = D2D1::RectF(pad, hy + 38.0f, sz.width - pad, footerTop - 10.0f);
+    const bool hasHeader = cfg.startShowAllAppsBtn || cfg.startShowAddBtn;
+    m_contentRect = D2D1::RectF(pad, hasHeader ? hy + 38.0f : (searchVisible ? hy : pad), sz.width - pad, footerTop - pad);
     rt->PushAxisAlignedClip(m_contentRect, D2D1_ANTIALIAS_MODE_ALIASED);
 
     m_pinRects.clear();
@@ -625,7 +748,7 @@ void CustomStartMenu::Paint() {
 
     if (!listMode) {
         // PINNED GRID (dynamically sized to width, columns, card height, icon size, and gap)
-        int pinCols = std::clamp(cfg.startMenuColumns, 2, 10);
+        int pinCols = std::clamp(cfg.startMenuColumns, 2, 20);
         float pinGap = std::clamp(static_cast<float>(cfg.startMenuPinGap), 4.0f, 24.0f);
         float pinCardH = std::clamp(static_cast<float>(cfg.startMenuCardHeight), 60.0f, 140.0f);
 
@@ -644,53 +767,63 @@ void CustomStartMenu::Paint() {
         float iconSz = std::clamp(static_cast<float>(cfg.startMenuIconSize), 18.0f, maxIconDim);
 
         float startX = m_contentRect.left;
+        m_pinGridCols = pinCols;
+        m_pinGridCardW = pinCardW;
+        m_pinGridCardH = pinCardH;
+        m_pinGridGap = pinGap;
 
-        for (int i = 0; i < static_cast<int>(m_pins.size()); ++i) {
-            int col = i % pinCols;
-            int row = i / pinCols;
+        auto slotRect = [&](int slot) {
+            int col = slot % pinCols;
+            int row = slot / pinCols;
             float cx = startX + col * (pinCardW + pinGap);
             float cy = m_contentRect.top + row * (pinCardH + pinGap) - m_scrollY;
-            D2D1_RECT_F card = D2D1::RectF(cx, cy, cx + pinCardW, cy + pinCardH);
-            m_pinRects.push_back(card);
+            return D2D1::RectF(cx, cy, cx + pinCardW, cy + pinCardH);
+        };
 
-            D2D1_RECT_F remR = D2D1::RectF(card.right - 22.0f, card.top + 4.0f, card.right - 4.0f, card.top + 22.0f);
-            m_pinRemoveRects.push_back(remR);
+        int pinCount = static_cast<int>(m_pins.size());
+        m_pinRects.resize(pinCount);
+        m_pinRemoveRects.resize(pinCount);
+        for (int i = 0; i < pinCount; ++i) {
+            D2D1_RECT_F card = slotRect(i);
+            m_pinRects[i] = card;
+            m_pinRemoveRects[i] = D2D1::RectF(card.right - 22.0f, card.top + 4.0f, card.right - 4.0f, card.top + 22.0f);
+        }
 
+        const bool dragging = m_isDraggingPin && m_dragPinIndex >= 0 && m_dragPinIndex < pinCount &&
+                              m_dragTargetPin >= 0 && m_dragTargetPin < pinCount;
+
+        if (dragging) {
+            D2D1_RECT_F targetR = slotRect(m_dragTargetPin);
+            if (targetR.bottom >= m_contentRect.top && targetR.top <= m_contentRect.bottom) {
+                m_d2d.FillRoundRect(targetR, 10.0f, Theme::AccentSoft);
+                m_d2d.StrokeRoundRect(targetR, 10.0f, Theme::BorderAccent, 1.5f);
+            }
+        }
+
+        for (int i = 0; i < pinCount; ++i) {
+            if (dragging && i == m_dragPinIndex) continue;
+
+            int visualSlot = i;
+            if (dragging) {
+                if (m_dragPinIndex < m_dragTargetPin) {
+                    if (i > m_dragPinIndex && i <= m_dragTargetPin) visualSlot = i - 1;
+                } else if (m_dragPinIndex > m_dragTargetPin) {
+                    if (i >= m_dragTargetPin && i < m_dragPinIndex) visualSlot = i + 1;
+                }
+            }
+
+            D2D1_RECT_F card = slotRect(visualSlot);
             if (card.bottom < m_contentRect.top || card.top > m_contentRect.bottom) continue;
 
-            bool hov = (i == m_hoverPin);
-            m_d2d.FillRoundRect(card, 10.0f, hov ? Theme::BgHover : Theme::BgSurface);
-            m_d2d.StrokeRoundRect(card, 10.0f, hov ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+            bool hov = !dragging && (i == m_hoverPin);
+            DrawPinCard(i, card, iconSz, maxIconDim, labelH, hov, hov && (i == m_hoverPinRemove), false);
+        }
 
-            float labelBottom = card.bottom - 5.0f;
-            float labelTop = labelBottom - labelH;
-            float iconCenterY = ((card.top + 6.0f) + (labelTop - 2.0f)) * 0.5f;
-            float halfIcon = iconSz * 0.5f;
-
-            // App/file icon (real Shell icon if available, otherwise clean glyph badge)
-            if (ID2D1Bitmap* bmp = GetAppIconBitmap(m_pins[i])) {
-                D2D1_RECT_F icR = D2D1::RectF(cx + pinCardW * 0.5f - halfIcon, iconCenterY - halfIcon,
-                                              cx + pinCardW * 0.5f + halfIcon, iconCenterY + halfIcon);
-                rt->DrawBitmap(bmp, icR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            } else {
-                float halfBadge = std::min(halfIcon + 1.0f, maxIconDim * 0.5f);
-                D2D1_RECT_F badge = D2D1::RectF(cx + pinCardW * 0.5f - halfBadge, iconCenterY - halfBadge,
-                                                cx + pinCardW * 0.5f + halfBadge, iconCenterY + halfBadge);
-                m_d2d.FillRoundRect(badge, 9.0f, Theme::AccentSoft);
-                m_d2d.DrawTextStr(m_pins[i].iconGlyph.empty() ? DefaultGlyphForTarget(m_pins[i].target) : m_pins[i].iconGlyph,
-                                  badge, m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
-
-            // App label
-            m_d2d.DrawTextStr(m_pins[i].name, D2D1::RectF(card.left + 6.0f, labelTop, card.right - 6.0f, labelBottom),
-                              m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-            // Hover remove (unpin) X
-            if (hov) {
-                if (i == m_hoverPinRemove) m_d2d.FillRoundRect(remR, 5.0f, Theme::DangerSoft);
-                m_d2d.DrawTextStr(L"×", remR, m_d2d.FontSmall(),
-                                  i == m_hoverPinRemove ? Theme::Danger : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
+        if (dragging) {
+            float dx = m_dragCurX + m_dragOffsetX;
+            float dy = m_dragCurY + m_dragOffsetY;
+            D2D1_RECT_F dragCard = D2D1::RectF(dx, dy, dx + pinCardW, dy + pinCardH);
+            DrawPinCard(m_dragPinIndex, dragCard, iconSz, maxIconDim, labelH, false, false, true);
         }
 
         if (maxScroll > 0.0f) {
@@ -784,7 +917,7 @@ void CustomStartMenu::Paint() {
     for (int i = 0; i < 4; ++i) m_footerBtns[i] = D2D1::RectF(0, 0, 0, 0);
     float fx = sz.width - pad;
 
-    auto drawFootBtn = [&](int idx, float width, const std::wstring& txt, bool danger = false) {
+    auto drawFootBtn = [&](int idx, float width, const std::wstring& icon, bool danger = false) {
         m_footerBtns[idx] = D2D1::RectF(fx - width, footerTop + 11.0f, fx, footerTop + 43.0f);
         fx -= (width + 8.0f);
         bool hov = (m_hoverFooterBtn == idx);
@@ -792,13 +925,13 @@ void CustomStartMenu::Paint() {
                                  : (hov ? Theme::BgHover : Theme::BgElevated);
         m_d2d.FillRoundRect(m_footerBtns[idx], 7.0f, bg);
         m_d2d.StrokeRoundRect(m_footerBtns[idx], 7.0f, danger ? Theme::Danger : Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(txt, m_footerBtns[idx], (idx == 0) ? m_d2d.FontIcon() : m_d2d.FontSmall(),
+        m_d2d.DrawTextStr(icon, m_footerBtns[idx], m_d2d.FontIcon(),
                           (danger && !hov) ? Theme::Danger : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
     };
 
-    if (cfg.startShowPowerBtn)    drawFootBtn(3, 76.0f, L"⏻ Güç", true);
-    if (cfg.startShowSleepBtn)    drawFootBtn(2, 68.0f, L"Uyku", false);
-    if (cfg.startShowLockBtn)     drawFootBtn(1, 74.0f, L"Kilitle", false);
+    if (cfg.startShowPowerBtn)    drawFootBtn(3, 36.0f, L"\uE7E8", true);
+    if (cfg.startShowSleepBtn)    drawFootBtn(2, 36.0f, L"\uE708", false);
+    if (cfg.startShowLockBtn)     drawFootBtn(1, 36.0f, L"\uE72E", false);
     if (cfg.startShowExplorerBtn) drawFootBtn(0, 36.0f, L"\uE8B7", false);
 
     if (cfg.startShowUser) {
@@ -826,6 +959,7 @@ void CustomStartMenu::HandleClick(float x, float y) {
 
     // Header tabs
     if (PtIn(m_headerBtns[0], x, y)) {
+        CancelPinDrag();
         m_showAllApps = false;
         m_searchQuery.clear();
         if (m_searchEdit) {
@@ -837,6 +971,7 @@ void CustomStartMenu::HandleClick(float x, float y) {
         return;
     }
     if (PtIn(m_headerBtns[1], x, y)) {
+        CancelPinDrag();
         m_showAllApps = true;
         m_searchQuery.clear();
         if (m_searchEdit) {
@@ -945,6 +1080,8 @@ void CustomStartMenu::HandleRightClick(float x, float y, POINT screenPt) {
             std::vector<DarkMenuItem> items;
             items.push_back({L"Aç", L"Enter", L"\uE8E5", false, true, false, true,
                              [this, app]() { LaunchApp(app); }});
+            items.push_back({L"Dosya Konumunu Aç", L"", L"\uE838", false, false, false, CanOpenLocation(app.target),
+                             [this, app]() { Hide(); OpenFileLocation(app.target); }});
             items.push_back({pinned ? L"Sabitlemeyi Kaldır" : L"Başlat Menüsüne Sabitle", L"",
                              pinned ? L"\uE77A" : L"\uE718", false, false, false, true,
                              [this, app, pinned]() {
@@ -1055,8 +1192,34 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     case WM_CTLCOLOREDIT: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
         SetTextColor(hdc, Theme::ColorRefText);
-        SetBkColor(hdc, Theme::ColorRefSurface);
+        SetBkColor(hdc, Theme::ColorRefInputFocus);
         return reinterpret_cast<LRESULT>(self->m_searchBgBrush);
+    }
+    case WM_LBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+
+        bool listMode = !self->m_searchQuery.empty() || self->m_showAllApps;
+        if (!listMode && PtIn(self->m_contentRect, x, y)) {
+            for (int i = 0; i < static_cast<int>(self->m_pinRects.size()); ++i) {
+                if (PtIn(self->m_pinRects[i], x, y) && !PtIn(self->m_pinRemoveRects[i], x, y)) {
+                    self->m_dragPinCandidate = i;
+                    self->m_dragPinIndex = i;
+                    self->m_dragTargetPin = i;
+                    self->m_isDraggingPin = false;
+                    self->m_dragStartX = x;
+                    self->m_dragStartY = y;
+                    self->m_dragCurX = x;
+                    self->m_dragCurY = y;
+                    self->m_dragOffsetX = self->m_pinRects[i].left - x;
+                    self->m_dragOffsetY = self->m_pinRects[i].top - y;
+                    SetCapture(hwnd);
+                    break;
+                }
+            }
+        }
+        return 0;
     }
     case WM_MOUSEMOVE: {
         if (!self->m_trackingMouse) {
@@ -1067,6 +1230,24 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
+
+        if (self->m_dragPinCandidate >= 0) {
+            self->m_dragCurX = x;
+            self->m_dragCurY = y;
+            if (!self->m_isDraggingPin) {
+                float dist = std::hypot(x - self->m_dragStartX, y - self->m_dragStartY);
+                if (dist >= 6.0f) {
+                    self->m_isDraggingPin = true;
+                    self->m_hoverPin = -1;
+                    self->m_hoverPinRemove = -1;
+                }
+            }
+            if (self->m_isDraggingPin) {
+                self->m_dragTargetPin = self->HitTestPinDropSlot(x, y);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
 
         int hHdr = -1, hFoot = -1, hPin = -1, hPinRem = -1, hRow = -1, hRowPin = -1;
         for (int i = 0; i < 3; ++i) if (PtIn(self->m_headerBtns[i], x, y)) { hHdr = i; break; }
@@ -1111,16 +1292,49 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
-        self->m_hoverHeaderBtn = self->m_hoverFooterBtn = self->m_hoverPin = self->m_hoverPinRemove = self->m_hoverListRow = self->m_hoverListPinBtn = -1;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!self->m_isDraggingPin) {
+            self->m_hoverHeaderBtn = self->m_hoverFooterBtn = self->m_hoverPin = self->m_hoverPinRemove = self->m_hoverListRow = self->m_hoverListPinBtn = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     case WM_LBUTTONUP: {
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_dragPinCandidate >= 0 || self->m_isDraggingPin) {
+            bool wasDragging = self->m_isDraggingPin;
+            int fromIdx = self->m_dragPinIndex;
+            int toIdx = self->m_dragTargetPin;
+            self->CancelPinDrag();
+            if (wasDragging) {
+                int count = static_cast<int>(self->m_pins.size());
+                if (fromIdx >= 0 && toIdx >= 0 && fromIdx != toIdx && fromIdx < count && toIdx < count) {
+                    StartAppEntry moved = std::move(self->m_pins[fromIdx]);
+                    self->m_pins.erase(self->m_pins.begin() + fromIdx);
+                    self->m_pins.insert(self->m_pins.begin() + toIdx, std::move(moved));
+                    self->SavePins();
+                }
+                self->m_hoverPin = (toIdx >= 0 && toIdx < count) ? toIdx : -1;
+                self->m_hoverPinRemove = -1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+        }
         self->HandleClick(x, y);
         return 0;
     }
+    case WM_RBUTTONDOWN:
+        if (self->m_isDraggingPin || self->m_dragPinCandidate >= 0) {
+            self->CancelPinDrag();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (self->m_isDraggingPin || self->m_dragPinCandidate >= 0) {
+            self->CancelPinDrag();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
     case WM_RBUTTONUP: {
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;

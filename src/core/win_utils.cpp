@@ -11,6 +11,8 @@
 #include <shlwapi.h>
 #include <sstream>
 #include <iomanip>
+#include <thread>
+#include <tlhelp32.h>
 
 namespace WinUtils {
 
@@ -650,6 +652,172 @@ bool RestartPC() {
 bool ShutdownPC() {
     EnableShutdownPrivilege();
     return ExitWindowsEx(EWX_SHUTDOWN | EWX_POWEROFF | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) != FALSE;
+}
+
+static HWND FindDesktopDefView() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman) {
+        HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView) return defView;
+    }
+    HWND found = nullptr;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        HWND defView = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (defView) {
+            *reinterpret_cast<HWND*>(lp) = defView;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+static void BroadcastExplorerRefresh() {
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                        reinterpret_cast<LPARAM>(L"ShellState"),
+                        SMTO_ABORTIFHUNG, 500, nullptr);
+    if (HWND defView = FindDesktopDefView()) {
+        PostMessageW(defView, WM_COMMAND, 0x7103, 0);
+    }
+    EnumWindows([](HWND hwnd, LPARAM) -> BOOL {
+        wchar_t cls[64] = {};
+        if (GetClassNameW(hwnd, cls, 64) && _wcsicmp(cls, L"CabinetWClass") == 0) {
+            PostMessageW(hwnd, WM_COMMAND, 0xA220, 0); // Refresh Explorer window
+        }
+        return TRUE;
+    }, 0);
+}
+
+bool RestartExplorer() {
+    std::thread([]() {
+        std::vector<HANDLE> procs;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pe.th32ProcessID);
+                        if (hProc) {
+                            TerminateProcess(hProc, 0);
+                            procs.push_back(hProc);
+                        }
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        if (!procs.empty()) {
+            WaitForMultipleObjects(static_cast<DWORD>(std::min<size_t>(procs.size(), MAXIMUM_WAIT_OBJECTS)),
+                                   procs.data(), TRUE, 2000);
+            for (HANDLE h : procs) CloseHandle(h);
+        }
+        Sleep(250);
+
+        // Relaunch explorer.exe only if Windows didn't already auto-restart it
+        bool running = false;
+        HANDLE snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap2 != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap2, &pe)) {
+                do {
+                    if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+                        running = true;
+                        break;
+                    }
+                } while (Process32NextW(snap2, &pe));
+            }
+            CloseHandle(snap2);
+        }
+        if (!running) {
+            wchar_t winDir[MAX_PATH] = {};
+            GetWindowsDirectoryW(winDir, MAX_PATH);
+            std::wstring exePath = std::wstring(winDir) + L"\\explorer.exe";
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exePath.c_str(), nullptr, nullptr, nullptr, FALSE,
+                               CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }).detach();
+    return true;
+}
+
+bool IsShowHiddenFilesEnabled() {
+    DWORD val = 2;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                     L"Hidden", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return val == 1;
+    }
+    return false;
+}
+
+bool SetShowHiddenFiles(bool show) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = show ? 1 : 2;
+    LONG res = RegSetValueExW(hKey, L"Hidden", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+    if (res == ERROR_SUCCESS) {
+        BroadcastExplorerRefresh();
+        return true;
+    }
+    return false;
+}
+
+bool IsShowFileExtensionsEnabled() {
+    DWORD val = 1;
+    DWORD sz = sizeof(val);
+    if (RegGetValueW(HKEY_CURRENT_USER,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                     L"HideFileExt", RRF_RT_REG_DWORD, nullptr, &val, &sz) == ERROR_SUCCESS) {
+        return val == 0;
+    }
+    return false;
+}
+
+bool SetShowFileExtensions(bool show) {
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD val = show ? 0 : 1;
+    LONG res = RegSetValueExW(hKey, L"HideFileExt", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hKey);
+    if (res == ERROR_SUCCESS) {
+        BroadcastExplorerRefresh();
+        return true;
+    }
+    return false;
+}
+
+bool IsDesktopIconsVisible() {
+    HWND defView = FindDesktopDefView();
+    if (!defView) return true;
+    HWND listView = FindWindowExW(defView, nullptr, L"SysListView32", nullptr);
+    if (!listView) return true;
+    return IsWindowVisible(listView) != FALSE;
+}
+
+bool ToggleDesktopIcons() {
+    HWND defView = FindDesktopDefView();
+    if (!defView) return false;
+    SendMessageW(defView, WM_COMMAND, 0x7402, 0);
+    return true;
 }
 
 bool PickCustomColor(HWND owner, COLORREF current, COLORREF& outColor) {

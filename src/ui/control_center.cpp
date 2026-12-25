@@ -1,9 +1,13 @@
 #include "ui/control_center.h"
 #include "ui/clipboard_history.h"
+#include "ui/context_menu.h"
+#include "ui/context_menu_editor.h"
 #include "ui/custom_taskbar.h"
 #include "ui/input_dialog.h"
 #include "ui/media_flyout.h"
 #include "ui/monitor_preset_editor.h"
+#include "ui/notification_center.h"
+#include "ui/notification_toast.h"
 #include "ui/shortcut_editor.h"
 #include "ui/start_menu.h"
 #include "core/config.h"
@@ -11,6 +15,7 @@
 #include "core/win_utils.h"
 #include "modules/file_locksmith.h"
 #include "modules/monitor_switcher.h"
+#include "modules/notification_manager.h"
 #include "modules/text_capture.h"
 #include "modules/window_manager.h"
 #include <algorithm>
@@ -34,8 +39,73 @@ constexpr COLORREF kSwatches[kSwatchCount] = {
     RGB(236, 72, 153)   // Pink
 };
 
+constexpr float kHeaderH = 68.0f;
+constexpr float kSidebarW = 216.0f;
+constexpr float kShortcutsTopH = 56.0f;
+constexpr float kCtxTopH = 88.0f;
+
+enum TabId {
+    TAB_THEME = 0,
+    TAB_START,
+    TAB_WM,
+    TAB_EXPLORER,
+    TAB_CTX,
+    TAB_TASKBAR,
+    TAB_SHORTCUTS,
+    TAB_CLIPBOARD,
+    TAB_OCR,
+    TAB_LOCKSMITH,
+    TAB_NOTIF,
+    TAB_MEDIA_MON,
+    TAB_SYSTEM,
+    TAB_COUNT
+};
+
+struct TabMeta {
+    TabId id;
+    const wchar_t* section; // non-null if a section header appears above this tab
+    const wchar_t* icon;
+    const wchar_t* label;
+    bool folderGlyph;
+    bool hasToggle;
+};
+
+constexpr TabMeta kTabs[TAB_COUNT] = {
+    {TAB_THEME,     L"GENEL",    L"\uE790", L"Tema & Renk",        false, false},
+    {TAB_SYSTEM,    nullptr,     L"\uE713", L"Sistem & Performans",false, false},
+    {TAB_START,     L"MODÜLLER", L"\uE80F", L"Başlat Menüsü",      false, true},
+    {TAB_WM,        nullptr,     L"\uF0E2", L"Pencere Yöneticisi", false, true},
+    {TAB_EXPLORER,  nullptr,     L"\uE8B7", L"Dosya Yöneticisi",   true,  true},
+    {TAB_CTX,       nullptr,     L"\uE700", L"Sağ Tık Menüsü",     false, true},
+    {TAB_TASKBAR,   nullptr,     L"\uE75B", L"Görev Çubuğu",       false, true},
+    {TAB_SHORTCUTS, nullptr,     L"\uE765", L"Kısayollar",         false, true},
+    {TAB_CLIPBOARD, nullptr,     L"\uE77F", L"Pano Geçmişi",       false, true},
+    {TAB_OCR,       nullptr,     L"\uE8C8", L"Ekran OCR",          false, true},
+    {TAB_LOCKSMITH, nullptr,     L"\uE72E", L"Kilit Bulucu",       false, true},
+    {TAB_NOTIF,     nullptr,     L"\uEA8F", L"Bildirimler",        false, true},
+    {TAB_MEDIA_MON, nullptr,     L"\uE7F4", L"Medya & Monitör",    false, true},
+};
+
+bool IsTabModuleEnabled(TabId id, const AppConfig& cfg) {
+    switch (id) {
+    case TAB_START:     return cfg.startMenuEnabled;
+    case TAB_WM:        return cfg.windowManagerEnabled;
+    case TAB_EXPLORER:  return cfg.explorerEnabled;
+    case TAB_CTX:       return cfg.contextMenuEnabled;
+    case TAB_TASKBAR:   return cfg.taskbarEnabled;
+    case TAB_SHORTCUTS: return cfg.shortcutsEnabled;
+    case TAB_CLIPBOARD: return cfg.clipboardEnabled;
+    case TAB_OCR:       return cfg.textCaptureEnabled;
+    case TAB_LOCKSMITH: return cfg.fileLocksmithEnabled;
+    case TAB_NOTIF:     return cfg.notificationsEnabled;
+    case TAB_MEDIA_MON: return cfg.mediaFlyoutEnabled || cfg.monitorSwitcherEnabled;
+    default:            return true;
+    }
+}
+
 enum ZoneId {
-    Z_SWATCH_BASE = 100, // 100..107
+    Z_TAB_BASE = 50, // 50..50+TAB_COUNT-1
+    Z_SWATCH_BASE = 100, // 100..109
     Z_COLOR_CUSTOM = 120,
 
     Z_START_MASTER = 200,
@@ -80,6 +150,9 @@ enum ZoneId {
     Z_WM_OPACITY_SC,
     Z_WM_ALWAYSONTOP,
     Z_WM_TOP_BORDER_COLOR,
+    Z_WM_ZONE_COLOR,
+    Z_WM_ZONE_OP_DEC,
+    Z_WM_ZONE_OP_INC,
 
     Z_EXPLORER_MASTER = 300,
     Z_EXPLORER_OPEN_NOW,
@@ -111,8 +184,7 @@ enum ZoneId {
     Z_TB_SHOW_RAM,
     Z_TB_SHOW_GPU,
     Z_TB_SHOW_NET,
-    Z_TB_WHEEL_NEXT,
-    Z_TB_CLICK_NEXT,
+    Z_TB_AUTOHIDE,
 
     Z_SC_MASTER = 450,
     Z_SC_OPEN_EDITOR,
@@ -120,6 +192,7 @@ enum ZoneId {
     Z_OCR_MASTER = 455,
     Z_OCR_CAPTURE_NOW,
     Z_OCR_LANG_NEXT,
+    Z_OCR_SHORTCUT,
 
     Z_LOCKSMITH_MASTER = 475,
     Z_LOCKSMITH_SCAN_FOLDER,
@@ -132,6 +205,18 @@ enum ZoneId {
     Z_CLIP_MAX_DEC,
     Z_CLIP_MAX_INC,
     Z_CLIP_CLEAR,
+
+    Z_NOTIF_MASTER = 520,
+    Z_NOTIF_OPEN_CENTER,
+    Z_NOTIF_TEST,
+    Z_NOTIF_SUPPRESS,
+    Z_NOTIF_WIN_N,
+    Z_NOTIF_DND,
+    Z_NOTIF_POS_NEXT,
+    Z_NOTIF_DUR_DEC,
+    Z_NOTIF_DUR_INC,
+    Z_NOTIF_MAX_DEC,
+    Z_NOTIF_MAX_INC,
 
     Z_MEDIA_MASTER = 460,
     Z_MEDIA_PREVIEW,
@@ -147,6 +232,7 @@ enum ZoneId {
     Z_SYS_NUMLOCK_NEXT,
     Z_SYS_TRIM_MEM,
 
+    Z_CTX_RESET_GROUPS = 598,
     Z_CTX_SHOW_ALL = 599,
     Z_CTX_ITEM_OPEN = 600,
     Z_CTX_ITEM_OPEN_EXPLORER,
@@ -165,7 +251,67 @@ enum ZoneId {
     Z_CTX_ITEM_REFRESH,
     Z_CTX_ITEM_PROPERTIES,
     Z_CTX_ITEM_CONTROL_CENTER,
-    Z_CTX_ITEM_NATIVE_MENU
+    Z_CTX_ITEM_NATIVE_MENU,
+    Z_CTX_ITEM_TOGGLE_HIDDEN,
+    Z_CTX_ITEM_TOGGLE_EXT,
+    Z_CTX_ITEM_TOGGLE_DESKTOP,
+    Z_CTX_ITEM_RESTART_EXP,
+
+    Z_TB_ACT_ZONE_0 = 700,
+    Z_TB_ACT_ZONE_1,
+    Z_TB_ACT_RESET,
+    Z_TB_ACT_PICK_0,
+    Z_TB_ACT_PICK_1,
+    Z_TB_ACT_PICK_2,
+    Z_TB_ACT_PICK_3,
+    Z_TB_ACT_PICK_4,
+    Z_TB_ACT_PICK_5,
+    Z_TB_ACT_CLEAR_0,
+    Z_TB_ACT_CLEAR_1,
+    Z_TB_ACT_CLEAR_2,
+    Z_TB_ACT_CLEAR_3,
+    Z_TB_ACT_CLEAR_4,
+    Z_TB_ACT_CLEAR_5,
+
+    Z_TB_GRP_ADD = 750,
+    Z_TB_GRP_UP_BASE = 800,
+    Z_TB_GRP_DOWN_BASE = 900,
+    Z_TB_GRP_RENAME_BASE = 1000,
+    Z_TB_GRP_DEL_BASE = 1100,
+    Z_TB_GRP_APP_BASE = 1200
+};
+
+struct CtxItemMeta {
+    const wchar_t* itemId;
+    const wchar_t* label;
+    int zoneId;
+    bool AppConfig::* flag;
+};
+
+constexpr int kCtxItemCount = 22;
+constexpr CtxItemMeta kCtxItems[kCtxItemCount] = {
+    {L"open",                 L"Aç",                      Z_CTX_ITEM_OPEN,           &AppConfig::ctxShowOpen},
+    {L"open_explorer",        L"Özel Explorer",           Z_CTX_ITEM_OPEN_EXPLORER,  &AppConfig::ctxShowOpenExplorer},
+    {L"terminal",             L"Terminalde Aç",           Z_CTX_ITEM_TERMINAL,       &AppConfig::ctxShowTerminal},
+    {L"folder_icon",          L"Klasör İkonu",            Z_CTX_ITEM_FOLDER_ICON,    &AppConfig::ctxShowFolderIcon},
+    {L"file_locksmith",       L"Kilit Bulucu",            Z_CTX_ITEM_FILE_LOCKSMITH, &AppConfig::ctxShowFileLocksmith},
+    {L"pin_start",            L"Başlat'a Sabitle",        Z_CTX_ITEM_PIN_START,      &AppConfig::ctxShowPinStart},
+    {L"new_folder",           L"Yeni Klasör",             Z_CTX_ITEM_NEW_FOLDER,     &AppConfig::ctxShowNewFolder},
+    {L"new_text",             L"Yeni Metin",              Z_CTX_ITEM_NEW_TEXT,       &AppConfig::ctxShowNewTextFile},
+    {L"cut",                  L"Kes",                     Z_CTX_ITEM_CUT,            &AppConfig::ctxShowCut},
+    {L"copy",                 L"Kopyala",                 Z_CTX_ITEM_COPY,           &AppConfig::ctxShowCopy},
+    {L"paste",                L"Yapıştır",                Z_CTX_ITEM_PASTE,          &AppConfig::ctxShowPaste},
+    {L"copy_path",            L"Yolu Kopyala",            Z_CTX_ITEM_COPY_PATH,      &AppConfig::ctxShowCopyPath},
+    {L"rename",               L"Yeniden Adlandır",        Z_CTX_ITEM_RENAME,         &AppConfig::ctxShowRename},
+    {L"delete",               L"Sil",                     Z_CTX_ITEM_DELETE,         &AppConfig::ctxShowDelete},
+    {L"refresh",              L"Yenile",                  Z_CTX_ITEM_REFRESH,        &AppConfig::ctxShowRefresh},
+    {L"properties",           L"Özellikler",              Z_CTX_ITEM_PROPERTIES,     &AppConfig::ctxShowProperties},
+    {L"control_center",       L"Kontrol Merkezi",         Z_CTX_ITEM_CONTROL_CENTER, &AppConfig::ctxShowControlCenter},
+    {L"native_menu",          L"Windows Menüsü",          Z_CTX_ITEM_NATIVE_MENU,    &AppConfig::ctxShowNativeMenu},
+    {L"toggle_hidden",        L"Gizli Dosyalar",          Z_CTX_ITEM_TOGGLE_HIDDEN,  &AppConfig::ctxShowToggleHidden},
+    {L"toggle_extensions",    L"Dosya Uzantıları",        Z_CTX_ITEM_TOGGLE_EXT,     &AppConfig::ctxShowToggleExt},
+    {L"toggle_desktop_icons", L"Masaüstü Simgeleri",      Z_CTX_ITEM_TOGGLE_DESKTOP, &AppConfig::ctxShowToggleDesktop},
+    {L"restart_explorer",     L"Explorer Yeniden Başlat", Z_CTX_ITEM_RESTART_EXP,    &AppConfig::ctxShowRestartExp}
 };
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
@@ -195,20 +341,53 @@ void ControlCenter::EnsureWindow() {
     wc.lpszClassName = L"WinCustomizer_ControlCenter";
     RegisterClassExW(&wc);
 
-    int w = 760;
-    int h = 700;
+    int w = 1060;
+    int h = 720;
     int sx = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
     int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
     m_hwnd = CreateWindowExW(
         0, L"WinCustomizer_ControlCenter", L"WinCustomizer — Kontrol Merkezi",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         sx, sy, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
 
     if (m_hwnd) {
         Theme::ApplyDarkWindowChrome(m_hwnd, false);
         m_d2d.Attach(m_hwnd);
+        ShortcutEditor::Instance().AttachToParent(m_hwnd);
+        ContextMenuEditor::Instance().AttachToParent(m_hwnd);
+    }
+}
+
+void ControlCenter::UpdateEmbeddedPanels() {
+    if (!m_hwnd || !IsWindow(m_hwnd)) return;
+    RECT rc{};
+    GetClientRect(m_hwnd, &rc);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    int x = WinUtils::Scale(static_cast<int>(kSidebarW), scale);
+    int w = std::max(0, static_cast<int>(rc.right - rc.left) - x);
+
+    if (m_activeTab == static_cast<int>(TAB_SHORTCUTS)) {
+        int y = WinUtils::Scale(static_cast<int>(kHeaderH + kShortcutsTopH), scale);
+        int h = std::max(0, static_cast<int>(rc.bottom - rc.top) - y);
+        ShortcutEditor::Instance().SetBounds(x, y, w, h);
+        if (!ShortcutEditor::Instance().IsVisible()) {
+            ShortcutEditor::Instance().Show();
+        }
+    } else {
+        ShortcutEditor::Instance().Hide();
+    }
+
+    if (m_activeTab == static_cast<int>(TAB_CTX)) {
+        int y = WinUtils::Scale(static_cast<int>(kHeaderH + kCtxTopH), scale);
+        int h = std::max(0, static_cast<int>(rc.bottom - rc.top) - y);
+        ContextMenuEditor::Instance().SetBounds(x, y, w, h);
+        if (!ContextMenuEditor::Instance().IsVisible()) {
+            ContextMenuEditor::Instance().Show();
+        }
+    } else {
+        ContextMenuEditor::Instance().Hide();
     }
 }
 
@@ -219,11 +398,14 @@ void ControlCenter::Show() {
     SetTimer(m_hwnd, kTimerMemRefresh, 2000, nullptr);
     if (IsIconic(m_hwnd)) ShowWindow(m_hwnd, SW_RESTORE);
     else ShowWindow(m_hwnd, SW_SHOW);
+    UpdateEmbeddedPanels();
     SetForegroundWindow(m_hwnd);
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
 void ControlCenter::HideAndTrim() {
+    ShortcutEditor::Instance().Hide();
+    ContextMenuEditor::Instance().Hide();
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerMemRefresh);
         ShowWindow(m_hwnd, SW_HIDE);
@@ -240,28 +422,33 @@ void ControlCenter::Paint() {
 
     const auto& cfg = AppConfig::Instance();
     float pad = 22.0f;
-    float w = sz.width - pad * 2.0f - 8.0f;
+    float headerH = kHeaderH;
+    float sidebarW = kSidebarW;
+    float contentX = sidebarW;
+    float contentW = std::max(320.0f, sz.width - sidebarW);
+    float w = contentW - pad * 2.0f - 8.0f;
 
-    float headerH = 74.0f;
     float viewH = sz.height - headerH;
     float maxScroll = std::max(0.0f, m_contentHeight - viewH);
     m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
+    float maxSideScroll = std::max(0.0f, m_sidebarContentHeight - viewH);
+    m_sidebarScrollY = std::clamp(m_sidebarScrollY, 0.0f, maxSideScroll);
 
     // FIXED HEADER
     {
-        float y = 16.0f;
-        D2D1_RECT_F badge = D2D1::RectF(pad, y + 4.0f, pad + 38.0f, y + 42.0f);
+        float y = 13.0f;
+        D2D1_RECT_F badge = D2D1::RectF(pad, y + 3.0f, pad + 36.0f, y + 39.0f);
         m_d2d.FillRoundRect(badge, 10.0f, Theme::Accent);
         m_d2d.DrawTextStr(L"\uE713", badge, m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        m_d2d.DrawTextStr(L"WinCustomizer", D2D1::RectF(pad + 50.0f, y, pad + 340.0f, y + 28.0f),
+        m_d2d.DrawTextStr(L"WinCustomizer", D2D1::RectF(pad + 48.0f, y, pad + 340.0f, y + 25.0f),
                           m_d2d.FontTitle(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(L"Modüler Windows Özelleştirme Paketi", D2D1::RectF(pad + 50.0f, y + 26.0f, pad + 360.0f, y + 46.0f),
+        m_d2d.DrawTextStr(L"Modüler Windows Özelleştirme Paketi", D2D1::RectF(pad + 48.0f, y + 24.0f, pad + 360.0f, y + 43.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
         std::wostringstream oss;
         oss << std::fixed << std::setprecision(1) << m_memMB << L" MB RAM";
-        D2D1_RECT_F ramPill = D2D1::RectF(sz.width - pad - 122.0f, y + 9.0f, sz.width - pad, y + 36.0f);
+        D2D1_RECT_F ramPill = D2D1::RectF(sz.width - pad - 122.0f, y + 8.0f, sz.width - pad, y + 35.0f);
         m_d2d.FillRoundRect(ramPill, 13.0f, Theme::SuccessSoft);
         m_d2d.StrokeRoundRect(ramPill, 13.0f, Theme::Success, 1.0f);
         m_d2d.DrawTextStr(oss.str(), ramPill, m_d2d.FontMono(), Theme::Success, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -269,11 +456,74 @@ void ControlCenter::Paint() {
         m_d2d.DrawLine(0.0f, headerH - 1.0f, sz.width, headerH - 1.0f, Theme::BorderSubtle, 1.0f);
     }
 
-    // SCROLLABLE BODY
-    D2D1_RECT_F bodyClip = D2D1::RectF(0.0f, headerH, sz.width, sz.height);
+    // LEFT SIDEBAR (MODULE TABS)
+    {
+        auto* sideBrush = m_d2d.Brush(Theme::BgSurface);
+        rt->FillRectangle(D2D1::RectF(0.0f, headerH, sidebarW, sz.height), sideBrush);
+        m_d2d.DrawLine(sidebarW - 1.0f, headerH, sidebarW - 1.0f, sz.height, Theme::BorderSubtle, 1.0f);
+
+        D2D1_RECT_F sideClip = D2D1::RectF(0.0f, headerH, sidebarW - 1.0f, sz.height);
+        rt->PushAxisAlignedClip(sideClip, D2D1_ANTIALIAS_MODE_ALIASED);
+
+        float sy = headerH + 10.0f - m_sidebarScrollY;
+        for (int i = 0; i < TAB_COUNT; ++i) {
+            const auto& tab = kTabs[i];
+            if (tab.section) {
+                if (i > 0) sy += 10.0f;
+                m_d2d.DrawTextStr(tab.section, D2D1::RectF(18.0f, sy, sidebarW - 16.0f, sy + 18.0f),
+                                  m_d2d.FontSmall(), Theme::TextMuted);
+                sy += 22.0f;
+            }
+
+            D2D1_RECT_F tr = D2D1::RectF(10.0f, sy, sidebarW - 12.0f, sy + 34.0f);
+            bool active = (m_activeTab == static_cast<int>(tab.id));
+            bool hov = (m_hoverZoneId == Z_TAB_BASE + i);
+
+            if (active) {
+                m_d2d.FillRoundRect(tr, 8.0f, Theme::AccentSoft);
+                D2D1_RECT_F bar = D2D1::RectF(tr.left, tr.top + 8.0f, tr.left + 3.0f, tr.bottom - 8.0f);
+                m_d2d.FillRoundRect(bar, 1.5f, Theme::Accent);
+            } else if (hov) {
+                m_d2d.FillRoundRect(tr, 8.0f, Theme::BgHover);
+            }
+
+            D2D1_COLOR_F iconCol = active ? Theme::AccentHover : Theme::TextSecondary;
+            if (tab.folderGlyph) {
+                m_d2d.DrawFolderGlyph(tr.left + 12.0f, tr.top + 9.0f, 16.0f, active ? Theme::FolderColor : Theme::TextSecondary);
+            } else {
+                m_d2d.DrawTextStr(tab.icon, D2D1::RectF(tr.left + 8.0f, tr.top, tr.left + 32.0f, tr.bottom),
+                                  m_d2d.FontIcon(), iconCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            m_d2d.DrawTextStr(tab.label, D2D1::RectF(tr.left + 36.0f, tr.top, tr.right - 22.0f, tr.bottom),
+                              m_d2d.FontBody(), active ? Theme::TextPrimary : (hov ? Theme::TextPrimary : Theme::TextSecondary));
+
+            if (tab.hasToggle) {
+                bool on = IsTabModuleEnabled(tab.id, cfg);
+                D2D1_RECT_F dot = D2D1::RectF(tr.right - 14.0f, tr.top + 14.0f, tr.right - 8.0f, tr.top + 20.0f);
+                m_d2d.FillRoundRect(dot, 3.0f, on ? Theme::Success : Theme::TextMuted);
+            }
+
+            m_zones.push_back({Z_TAB_BASE + i, tr});
+            sy += 37.0f;
+        }
+
+        m_sidebarContentHeight = (sy + 14.0f) - (headerH - m_sidebarScrollY);
+        if (maxSideScroll > 0.0f) {
+            float thumbH = std::max(28.0f, (viewH / m_sidebarContentHeight) * viewH);
+            float thumbY = headerH + (m_sidebarScrollY / maxSideScroll) * (viewH - thumbH);
+            m_d2d.FillRoundRect(D2D1::RectF(sidebarW - 6.0f, thumbY, sidebarW - 2.0f, thumbY + thumbH), 2.0f, Theme::BorderSubtle);
+        }
+
+        rt->PopAxisAlignedClip();
+    }
+
+    // SCROLLABLE RIGHT CONTENT AREA (ACTIVE TAB PAGE)
+    D2D1_RECT_F bodyClip = D2D1::RectF(contentX, headerH, sz.width, sz.height);
     rt->PushAxisAlignedClip(bodyClip, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    float y = headerH + 14.0f - m_scrollY;
+    float leftX = contentX + pad;
+    float y = headerH + 18.0f - m_scrollY;
 
     auto drawSubToggleRow = [&](float rx, float ry, float rw, const std::wstring& label, bool checked, int zoneId, bool enabled) {
         D2D1_RECT_F rowR = D2D1::RectF(rx, ry, rx + rw, ry + 32.0f);
@@ -287,7 +537,11 @@ void ControlCenter::Paint() {
         if (enabled) m_zones.push_back({zoneId, rowR});
     };
 
-    // CARD 0: Theme & Main Accent Color
+    // Temporarily shadow pad to leftX so all existing card layouts render cleanly inside the right panel
+    pad = leftX;
+
+    switch (static_cast<TabId>(m_activeTab)) {
+    case TAB_THEME:
     {
         float cardH = 104.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
@@ -335,8 +589,9 @@ void ControlCenter::Paint() {
                           m_d2d.FontMono(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         y += cardH + 14.0f;
-    }
+    } break;
 
+    case TAB_START:
     // CARD 1: Custom Start Menu
     {
         float cardH = 334.0f;
@@ -446,19 +701,20 @@ void ControlCenter::Paint() {
         }
 
         y += cardH + 14.0f;
-    }
+    } break;
 
+    case TAB_WM:
     // CARD 1B: Unified Window Manager (FancyZones + AltSnap)
     {
         bool showCustomGrid = (cfg.zoneLayout == 4);
-        float cardH = showCustomGrid ? 468.0f : 430.0f;
+        float cardH = showCustomGrid ? 606.0f : 568.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.windowManagerEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
         m_d2d.DrawTextStr(L"\uF0E2", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Pencere Yöneticisi (FancyZones + AltSnap)",
+        m_d2d.DrawTextStr(L"Pencere Yöneticisi",
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 80.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
         m_d2d.DrawTextStr(L"Tek birleşik motor: Alt+Sürükle/Boyutlandır, mıknatıslı kenarlar ve bölmeli bölgeler",
@@ -548,21 +804,117 @@ void ControlCenter::Paint() {
 
         float opY = sy + 254.0f;
         bool opEn = cfg.windowManagerEnabled && cfg.altSnapEnabled;
-        m_d2d.DrawTextStr(L"Pencere saydamlık kısayolu (Tekerlek):",
+        std::vector<ShortcutConflict> opConflicts;
+        if (opEn && !cfg.wmOpacityShortcut.empty()) {
+            ShortcutTrigger opTrig;
+            opTrig.isTextTrigger = false;
+            opTrig.trigger = cfg.wmOpacityShortcut;
+            ShortcutManager::ParseTrigger(opTrig);
+            if (opTrig.vk == 0 && (opTrig.modCtrl || opTrig.modAlt || opTrig.modShift || opTrig.modWin)) {
+                opTrig.vk = VK_MOUSE_WHEEL_ANY;
+            }
+            opConflicts = ShortcutManager::Instance().FindConflictsForTrigger(
+                opTrig, {ShortcutSourceKind::WindowOpacity, 0, -1});
+        }
+        bool opConflict = !opConflicts.empty();
+        std::wstring opTitle = opConflict
+            ? (L"Pencere saydamlık kısayolu — ⚠ " + ShortcutManager::FormatConflictSummary(opConflicts, 1))
+            : L"Pencere saydamlık kısayolu (Tekerlek):";
+        m_d2d.DrawTextStr(opTitle,
                           D2D1::RectF(card.left + 22.0f, opY, card.right - 220.0f, opY + 28.0f),
-                          m_d2d.FontBody(), opEn ? Theme::TextPrimary : Theme::TextMuted);
+                          opConflict ? m_d2d.FontSmall() : m_d2d.FontBody(),
+                          opConflict ? Theme::Warning : (opEn ? Theme::TextPrimary : Theme::TextMuted));
         D2D1_RECT_F opBtn = D2D1::RectF(card.right - 210.0f, opY + 1.0f, card.right - 14.0f, opY + 27.0f);
-        std::wstring opLabel = cfg.wmOpacityShortcut.empty() ? L"Atanmamış (Boş)" : cfg.wmOpacityShortcut;
+        std::wstring opLabel = cfg.wmOpacityShortcut.empty()
+                                   ? L"Atanmamış (Boş)"
+                                   : (opConflict ? (L"⚠ " + cfg.wmOpacityShortcut) : cfg.wmOpacityShortcut);
         m_d2d.DrawButton(opBtn, opLabel, false, opEn && m_hoverZoneId == Z_WM_OPACITY_SC, !opEn);
+        if (opConflict) {
+            m_d2d.StrokeRoundRect(opBtn, 6.0f, Theme::Warning, 1.2f);
+        }
         if (opEn) m_zones.push_back({Z_WM_OPACITY_SC, opBtn});
 
+        // Zone color + opacity row
+        float zcY = opY + 34.0f;
+        bool zcEn = cfg.windowManagerEnabled && cfg.zonesEnabled;
+        m_d2d.DrawTextStr(L"Bölge rengi ve saydamlığı:",
+                          D2D1::RectF(card.left + 22.0f, zcY, card.left + 230.0f, zcY + 30.0f),
+                          m_d2d.FontBody(), zcEn ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F zSwatch = D2D1::RectF(card.left + 236.0f, zcY + 4.0f, card.left + 258.0f, zcY + 26.0f);
+        m_d2d.FillRoundRect(zSwatch, 5.0f, ToD2D(cfg.zoneColor));
+        m_d2d.StrokeRoundRect(zSwatch, 5.0f, Theme::BorderSubtle, 1.0f);
+        D2D1_RECT_F zPick = D2D1::RectF(card.left + 266.0f, zcY + 2.0f, card.left + 366.0f, zcY + 28.0f);
+        m_d2d.DrawButton(zPick, L"Renk Seç", false, zcEn && m_hoverZoneId == Z_WM_ZONE_COLOR, !zcEn);
+        D2D1_RECT_F zOpDec = D2D1::RectF(card.right - 154.0f, zcY + 2.0f, card.right - 128.0f, zcY + 28.0f);
+        D2D1_RECT_F zOpInc = D2D1::RectF(card.right - 40.0f, zcY + 2.0f, card.right - 14.0f, zcY + 28.0f);
+        m_d2d.DrawButton(zOpDec, L"−", false, zcEn && m_hoverZoneId == Z_WM_ZONE_OP_DEC, !zcEn);
+        m_d2d.DrawTextStr(std::to_wstring(cfg.zoneOpacity) + L"%", D2D1::RectF(zOpDec.right, zcY, zOpInc.left, zcY + 30.0f),
+                          m_d2d.FontMono(), zcEn ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawButton(zOpInc, L"+", false, zcEn && m_hoverZoneId == Z_WM_ZONE_OP_INC, !zcEn);
+        if (zcEn) {
+            m_zones.push_back({Z_WM_ZONE_COLOR, zSwatch});
+            m_zones.push_back({Z_WM_ZONE_COLOR, zPick});
+            m_zones.push_back({Z_WM_ZONE_OP_DEC, zOpDec});
+            m_zones.push_back({Z_WM_ZONE_OP_INC, zOpInc});
+        }
+
+        // Live zone layout preview
+        {
+            D2D1_RECT_F pv = D2D1::RectF(card.left + 22.0f, opY + 72.0f, card.right - 22.0f, opY + 172.0f);
+            m_d2d.FillRoundRect(pv, 8.0f, Theme::BgBase);
+            m_d2d.StrokeRoundRect(pv, 8.0f, Theme::BorderSubtle, 1.0f);
+
+            int cols = 3, rows = 1;
+            bool priority = (cfg.zoneLayout == 3);
+            if (cfg.zoneLayout == 0) { cols = 2; rows = 1; }
+            else if (cfg.zoneLayout == 1) { cols = 3; rows = 1; }
+            else if (cfg.zoneLayout == 2) { cols = 2; rows = 2; }
+            else if (cfg.zoneLayout == 4) { cols = std::clamp(cfg.zoneColumns, 1, 6); rows = std::clamp(cfg.zoneRows, 1, 4); }
+
+            float g = std::max(2.0f, cfg.zoneGap * 0.5f);
+            float ax = pv.left + 6.0f + g * 0.5f, ay = pv.top + 6.0f + g * 0.5f;
+            float aw = (pv.right - pv.left) - 12.0f - g, ah = (pv.bottom - pv.top) - 12.0f - g;
+            float zr = GetRValue(cfg.zoneColor) / 255.0f, zg = GetGValue(cfg.zoneColor) / 255.0f, zb = GetBValue(cfg.zoneColor) / 255.0f;
+            float zop = cfg.zoneOpacity / 100.0f;
+            float lum = 0.299f * zr + 0.587f * zg + 0.114f * zb;
+            D2D1_COLOR_F txtCol = lum > 0.55f ? D2D1_COLOR_F{0.035f, 0.035f, 0.035f, 1.0f} : D2D1_COLOR_F{0.96f, 0.96f, 0.96f, 1.0f};
+
+            std::vector<D2D1_RECT_F> rects;
+            if (priority) {
+                float usable = aw - g * 2.0f;
+                float ws = usable * 0.25f, wm = usable - ws * 2.0f;
+                float x = ax;
+                rects.push_back(D2D1::RectF(x, ay, x + ws, ay + ah)); x += ws + g;
+                rects.push_back(D2D1::RectF(x, ay, x + wm, ay + ah)); x += wm + g;
+                rects.push_back(D2D1::RectF(x, ay, x + ws, ay + ah));
+            } else {
+                float cw = (aw - g * (cols - 1)) / cols, ch = (ah - g * (rows - 1)) / rows;
+                for (int r = 0; r < rows; ++r)
+                    for (int c = 0; c < cols; ++c)
+                        rects.push_back(D2D1::RectF(ax + c * (cw + g), ay + r * (ch + g), ax + c * (cw + g) + cw, ay + r * (ch + g) + ch));
+            }
+            for (size_t i = 0; i < rects.size(); ++i) {
+                bool active = (i == (rects.size() > 1 ? 1u : 0u));
+                D2D1_COLOR_F fill = active
+                    ? D2D1_COLOR_F{Theme::BgElevated.r * 0.4f + zr * 0.6f, Theme::BgElevated.g * 0.4f + zg * 0.6f, Theme::BgElevated.b * 0.4f + zb * 0.6f, std::min(1.0f, zop + 0.10f)}
+                    : D2D1_COLOR_F{Theme::BgSurface.r * 0.7f + zr * 0.3f, Theme::BgSurface.g * 0.7f + zg * 0.3f, Theme::BgSurface.b * 0.7f + zb * 0.3f, zop * 0.88f};
+                D2D1_COLOR_F bd = {zr, zg, zb, active ? 1.0f : std::min(1.0f, zop * 0.9f + 0.1f)};
+                m_d2d.FillRoundRect(rects[i], 5.0f, fill);
+                m_d2d.StrokeRoundRect(rects[i], 5.0f, bd, active ? 2.0f : 1.0f);
+                m_d2d.DrawTextStr(std::to_wstring(i + 1), rects[i], m_d2d.FontSmall(),
+                                  active ? txtCol : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+        }
+
+        opY += 138.0f;
         m_d2d.DrawTextStr(L"Alt+Sol(Bölgeye Taşı) • Alt+Sağ(Boyutlandır) • Alt+Orta(Tam Ekran) • Alt+F(Üstte Tut) • Alt+Shift+Orta(Menü)",
                           D2D1::RectF(card.left + 20.0f, opY + 34.0f, card.right - 14.0f, card.bottom - 6.0f),
                           m_d2d.FontSmall(), Theme::TextMuted);
 
         y += cardH + 14.0f;
-    }
+    } break;
 
+    case TAB_EXPLORER:
     // CARD 2: Custom File Explorer
     {
         float cardH = 196.0f;
@@ -593,109 +945,55 @@ void ControlCenter::Paint() {
         drawSubToggleRow(card.left + 12.0f, sy + 76.0f, w - 24.0f, L"Gizli ve sistem dosyalarını göster", cfg.showHiddenFiles, Z_EXPLORER_HIDDEN, cfg.explorerEnabled);
 
         y += cardH + 14.0f;
-    }
+    } break;
 
-    // CARD 3: Custom Context Menu
+    case TAB_CTX:
+    // Embedded ContextMenuEditor Header Strip (the full drag-and-drop editor fills the area directly below)
     {
-        struct CtxChip { const wchar_t* label; bool on; int id; };
-        CtxChip ctxChips[18] = {
-            {L"Aç",               cfg.ctxShowOpen,          Z_CTX_ITEM_OPEN},
-            {L"Özel Explorer",    cfg.ctxShowOpenExplorer,  Z_CTX_ITEM_OPEN_EXPLORER},
-            {L"Terminalde Aç",    cfg.ctxShowTerminal,      Z_CTX_ITEM_TERMINAL},
-            {L"Klasör İkonu",     cfg.ctxShowFolderIcon,    Z_CTX_ITEM_FOLDER_ICON},
-            {L"Kilit Bulucu",     cfg.ctxShowFileLocksmith, Z_CTX_ITEM_FILE_LOCKSMITH},
-            {L"Başlat'a Sabitle", cfg.ctxShowPinStart,      Z_CTX_ITEM_PIN_START},
-            {L"Yeni Klasör",      cfg.ctxShowNewFolder,     Z_CTX_ITEM_NEW_FOLDER},
-            {L"Yeni Metin",       cfg.ctxShowNewTextFile,   Z_CTX_ITEM_NEW_TEXT},
-            {L"Kes",              cfg.ctxShowCut,           Z_CTX_ITEM_CUT},
-            {L"Kopyala",          cfg.ctxShowCopy,          Z_CTX_ITEM_COPY},
-            {L"Yapıştır",         cfg.ctxShowPaste,         Z_CTX_ITEM_PASTE},
-            {L"Yolu Kopyala",     cfg.ctxShowCopyPath,      Z_CTX_ITEM_COPY_PATH},
-            {L"Yeniden Adlandır", cfg.ctxShowRename,        Z_CTX_ITEM_RENAME},
-            {L"Sil",              cfg.ctxShowDelete,        Z_CTX_ITEM_DELETE},
-            {L"Yenile",           cfg.ctxShowRefresh,       Z_CTX_ITEM_REFRESH},
-            {L"Özellikler",       cfg.ctxShowProperties,    Z_CTX_ITEM_PROPERTIES},
-            {L"Kontrol Merkezi",  cfg.ctxShowControlCenter, Z_CTX_ITEM_CONTROL_CENTER},
-            {L"Windows Menüsü",   cfg.ctxShowNativeMenu,    Z_CTX_ITEM_NATIVE_MENU}
-        };
-
-        // Pre-calculate chip layout to determine dynamic card height
-        D2D1_RECT_F chipRects[18];
-        float cardLeft = pad;
-        float cardRight = pad + w;
-        float chipStartY = y + 174.0f;
-        float cx = cardLeft + 20.0f;
-        float cy = chipStartY;
-        bool anyHidden = false;
-        for (int i = 0; i < 18; ++i) {
-            if (!ctxChips[i].on) anyHidden = true;
-            float cw = static_cast<float>(wcslen(ctxChips[i].label)) * 7.8f + 34.0f;
-            if (cx + cw > cardRight - 16.0f && cx > cardLeft + 20.0f) {
-                cx = cardLeft + 20.0f;
-                cy += 36.0f;
-            }
-            chipRects[i] = D2D1::RectF(cx, cy, cx + cw, cy + 28.0f);
-            cx += cw + 8.0f;
-        }
-        float chipsBottom = cy + 28.0f;
-        float cardH = (chipsBottom - y) + 34.0f;
-
-        D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
-        m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
-        m_d2d.StrokeRoundRect(card, 12.0f, cfg.contextMenuEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-
-        m_d2d.DrawTextStr(L"\uE700", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
+        float stripTop = headerH;
+        float stripH = kCtxTopH;
+        m_d2d.DrawTextStr(L"\uE700", D2D1::RectF(contentX + 18.0f, stripTop + 14.0f, contentX + 40.0f, stripTop + 38.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Özel Sağ Tık Menüsü", D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 80.0f, card.top + 34.0f),
+        m_d2d.DrawTextStr(L"Özel Sağ Tık Menüsü",
+                          D2D1::RectF(contentX + 48.0f, stripTop + 8.0f, sz.width - 100.0f, stripTop + 29.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(L"Masaüstü ve Explorer'da yerel Windows menüsü yerine özel karanlık menü",
-                          D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 80.0f, card.top + 51.0f),
+        m_d2d.DrawTextStr(L"Sürükle-bırak sıralama, dosya türü/uzantı filtreleri, alt menü grupları ve özel komut öğeleri",
+                          D2D1::RectF(contentX + 48.0f, stripTop + 27.0f, sz.width - 100.0f, stripTop + 44.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
-        D2D1_RECT_F masterTog = D2D1::RectF(card.right - 56.0f, card.top + 17.0f, card.right - 14.0f, card.top + 40.0f);
+        D2D1_RECT_F masterTog = D2D1::RectF(sz.width - 62.0f, stripTop + 14.0f, sz.width - 20.0f, stripTop + 37.0f);
         m_d2d.DrawToggleSwitch(masterTog, cfg.contextMenuEnabled, m_hoverZoneId == Z_CTX_MASTER);
         m_zones.push_back({Z_CTX_MASTER, masterTog});
 
-        m_d2d.DrawLine(card.left + 14.0f, card.top + 60.0f, card.right - 14.0f, card.top + 60.0f, Theme::BorderSubtle, 1.0f);
-
-        float sy = card.top + 70.0f;
-        drawSubToggleRow(card.left + 12.0f, sy, w - 24.0f, L"Masaüstünde sağ tık menüsünü değiştir", cfg.contextMenuDesktop, Z_CTX_DESKTOP, cfg.contextMenuEnabled);
-        drawSubToggleRow(card.left + 12.0f, sy + 38.0f, w - 24.0f, L"Windows File Explorer içinde sağ tık menüsünü değiştir", cfg.contextMenuExplorer, Z_CTX_EXPLORER, cfg.contextMenuEnabled);
-
-        m_d2d.DrawTextStr(L"Görünecek Menü Öğeleri (tıklayarak aç/kapat):",
-                          D2D1::RectF(card.left + 22.0f, card.top + 146.0f, card.right - 120.0f, card.top + 166.0f),
-                          m_d2d.FontSmall(), Theme::TextSecondary);
-
-        if (anyHidden && cfg.contextMenuEnabled) {
-            D2D1_RECT_F resetBtn = D2D1::RectF(card.right - 112.0f, card.top + 144.0f, card.right - 16.0f, card.top + 166.0f);
-            m_d2d.DrawButton(resetBtn, L"Tümünü Aç", false, m_hoverZoneId == Z_CTX_SHOW_ALL);
-            m_zones.push_back({Z_CTX_SHOW_ALL, resetBtn});
-        }
-
+        // Second row: quick Desktop & Explorer scope toggles
+        float r2y = stripTop + 52.0f;
         bool en = cfg.contextMenuEnabled;
-        for (int i = 0; i < 18; ++i) {
-            const auto& r = chipRects[i];
-            bool on = ctxChips[i].on && en;
-            bool hov = en && (m_hoverZoneId == ctxChips[i].id);
-            m_d2d.FillRoundRect(r, 7.0f, on ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgElevated));
-            m_d2d.StrokeRoundRect(r, 7.0f, on ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-            std::wstring txt = (on ? L"✓ " : L"○ ") + std::wstring(ctxChips[i].label);
-            m_d2d.DrawTextStr(txt, r, m_d2d.FontSmall(),
-                              on ? Theme::AccentHover : (en ? Theme::TextSecondary : Theme::TextMuted),
+        auto drawMiniChip = [&](float cx, float cw, const wchar_t* label, bool on, int zoneId) {
+            D2D1_RECT_F cr = D2D1::RectF(cx, r2y, cx + cw, r2y + 26.0f);
+            bool active = on && en;
+            bool hov = en && (m_hoverZoneId == zoneId);
+            m_d2d.FillRoundRect(cr, 6.0f, active ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgElevated));
+            m_d2d.StrokeRoundRect(cr, 6.0f, active ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+            m_d2d.DrawTextStr((active ? L"✓ " : L"○ ") + std::wstring(label), cr, m_d2d.FontSmall(),
+                              active ? Theme::AccentHover : (en ? Theme::TextSecondary : Theme::TextMuted),
                               DWRITE_TEXT_ALIGNMENT_CENTER);
-            if (en) m_zones.push_back({ctxChips[i].id, r});
-        }
+            if (en) m_zones.push_back({zoneId, cr});
+        };
+        drawMiniChip(contentX + 18.0f, 168.0f, L"Masaüstünde Etkin", cfg.contextMenuDesktop, Z_CTX_DESKTOP);
+        drawMiniChip(contentX + 194.0f, 206.0f, L"Windows Explorer'da Etkin", cfg.contextMenuExplorer, Z_CTX_EXPLORER);
 
-        m_d2d.DrawTextStr(L"İpucu: Shift + Sağ Tık yaptığınızda her zaman orijinal Windows menüsü açılır.",
-                          D2D1::RectF(card.left + 22.0f, chipsBottom + 8.0f, card.right - 16.0f, card.bottom - 6.0f),
-                          m_d2d.FontSmall(), Theme::TextMuted);
+        m_d2d.DrawTextStr(L"Shift + Sağ Tık: Orijinal Windows menüsü",
+                          D2D1::RectF(contentX + 412.0f, r2y, sz.width - 18.0f, r2y + 26.0f),
+                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        y += cardH + 14.0f;
-    }
+        m_d2d.DrawLine(contentX, stripTop + stripH - 1.0f, sz.width, stripTop + stripH - 1.0f, Theme::BorderSubtle, 1.0f);
+        m_contentHeight = viewH;
+    } break;
 
+    case TAB_TASKBAR:
     // CARD 3B: Custom Dark Taskbar
     {
-        float cardH = 472.0f;
+        float cardH = 474.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.taskbarEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
@@ -779,20 +1077,6 @@ void ControlCenter::Paint() {
             m_zones.push_back({Z_TB_BG_PICK, bgPickBtn});
             if (cfg.taskbarUseCustomBg) m_zones.push_back({Z_TB_BG_RESET, bgResetBtn});
         }
-        sy += 36.0f;
-
-        // Row 4: Right-Zone Wheel & Click Action selectors
-        m_d2d.DrawTextStr(L"Sağ Tekerlek:", D2D1::RectF(card.left + 20.0f, sy, card.left + 112.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F whBtn = D2D1::RectF(card.left + 114.0f, sy + 1.0f, card.left + 292.0f, sy + 27.0f);
-        m_d2d.DrawButton(whBtn, CustomTaskbar::WheelActionName(cfg.taskbarRightWheelAction), false, en && m_hoverZoneId == Z_TB_WHEEL_NEXT, !en);
-
-        m_d2d.DrawTextStr(L"Sağ Tık:", D2D1::RectF(card.left + 306.0f, sy, card.left + 368.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F clBtn = D2D1::RectF(card.left + 370.0f, sy + 1.0f, card.right - 16.0f, sy + 27.0f);
-        m_d2d.DrawButton(clBtn, CustomTaskbar::ClickActionName(cfg.taskbarRightClickAction), false, en && m_hoverZoneId == Z_TB_CLICK_NEXT, !en);
-        if (en) {
-            m_zones.push_back({Z_TB_WHEEL_NEXT, whBtn});
-            m_zones.push_back({Z_TB_CLICK_NEXT, clBtn});
-        }
         sy += 38.0f;
 
         drawSubToggleRow(card.left + 12.0f, sy,         w - 24.0f, L"Başlat butonunu göster", cfg.taskbarShowStart, Z_TB_START, en);
@@ -814,47 +1098,285 @@ void ControlCenter::Paint() {
         drawSubToggleRow(card.left + 24.0f + halfW,        sy,         halfW, L"Bellek / RAM (%)",  cfg.taskbarShowRam, Z_TB_SHOW_RAM, en);
         drawSubToggleRow(card.left + 12.0f,                sy + 36.0f, halfW, L"GPU Kullanımı (%)", cfg.taskbarShowGpu, Z_TB_SHOW_GPU, en);
         drawSubToggleRow(card.left + 24.0f + halfW,        sy + 36.0f, halfW, L"Ağ Hızı (↓ / ↑)",   cfg.taskbarShowNet, Z_TB_SHOW_NET, en);
+        drawSubToggleRow(card.left + 12.0f, sy + 72.0f, w - 24.0f, L"Otomatik Gizle (alt kenara götürünce göster)", cfg.taskbarAutoHide, Z_TB_AUTOHIDE, en);
 
         y += cardH + 14.0f;
-    }
 
-    // CARD 3C: Unified Shortcuts & Text Expander (.ib, Ctrl+...)
-    {
-        float cardH = 82.0f;
-        D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
-        m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
-        m_d2d.StrokeRoundRect(card, 12.0f, cfg.shortcutsEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+        // CARD 3B-2: Taskbar Mouse Shortcuts & Gestures (Zone x Gesture Matrix)
+        float gestCardH = 368.0f;
+        D2D1_RECT_F gCard = D2D1::RectF(pad, y, pad + w, y + gestCardH);
+        m_d2d.FillRoundRect(gCard, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(gCard, 12.0f, en ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
-        m_d2d.DrawTextStr(L"\uE765", D2D1::RectF(card.left + 16.0f, card.top + 18.0f, card.left + 38.0f, card.top + 42.0f),
-                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Kısayol & Metin Genişletici (.ib, Ctrl+...)",
-                          D2D1::RectF(card.left + 46.0f, card.top + 14.0f, card.right - 220.0f, card.top + 36.0f),
-                          m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(L"Metin yazma (.ib), dosya/URL açma, tuş dönüştürme, ses, parlaklık ve pencere eylemleri",
-                          D2D1::RectF(card.left + 46.0f, card.top + 36.0f, card.right - 220.0f, card.top + 56.0f),
+        m_d2d.DrawTextStr(L"\uE962", D2D1::RectF(gCard.left + 16.0f, gCard.top + 15.0f, gCard.left + 38.0f, gCard.top + 39.0f),
+                          m_d2d.FontIcon(), en ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(L"Görev Çubuğu Fare Kısayolları & Jestler",
+                          D2D1::RectF(gCard.left + 46.0f, gCard.top + 12.0f, gCard.right - 166.0f, gCard.top + 34.0f),
+                          m_d2d.FontHeading(), en ? Theme::TextPrimary : Theme::TextMuted);
+        m_d2d.DrawTextStr(L"Sol ve sağ bölgeler (görev çubuğunun sol/sağ yarısı) için tıklama ve tekerlek hareketlerini ayarlayın",
+                          D2D1::RectF(gCard.left + 46.0f, gCard.top + 33.0f, gCard.right - 166.0f, gCard.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
-        D2D1_RECT_F editBtn = D2D1::RectF(card.right - 208.0f, card.top + 24.0f, card.right - 72.0f, card.top + 54.0f);
-        m_d2d.DrawButton(editBtn, L"Kısayolları Yönet", true, m_hoverZoneId == Z_SC_OPEN_EDITOR);
-        m_zones.push_back({Z_SC_OPEN_EDITOR, editBtn});
+        D2D1_RECT_F rstBtn = D2D1::RectF(gCard.right - 150.0f, gCard.top + 15.0f, gCard.right - 16.0f, gCard.top + 41.0f);
+        m_d2d.DrawButton(rstBtn, L"Varsayılana Sıfırla", false, en && m_hoverZoneId == Z_TB_ACT_RESET, !en);
+        if (en) m_zones.push_back({Z_TB_ACT_RESET, rstBtn});
 
-        D2D1_RECT_F masterTog = D2D1::RectF(card.right - 56.0f, card.top + 27.0f, card.right - 14.0f, card.top + 50.0f);
+        m_d2d.DrawLine(gCard.left + 14.0f, gCard.top + 60.0f, gCard.right - 14.0f, gCard.top + 60.0f, Theme::BorderSubtle, 1.0f);
+
+        // 2 Zone selector tabs (Left half / Right half)
+        float tabY = gCard.top + 70.0f;
+        float tabGap = 8.0f;
+        float tabW = (w - 32.0f - tabGap) / 2.0f;
+        const wchar_t* zoneTitles[2] = {L"Sol Bölge (Sol Yarı)", L"Sağ Bölge (Sağ Yarı)"};
+        int zoneIds[2] = {Z_TB_ACT_ZONE_0, Z_TB_ACT_ZONE_1};
+        for (int zi = 0; zi < 2; ++zi) {
+            int activeCnt = 0;
+            for (int gi = 0; gi < static_cast<int>(TaskbarGesture::COUNT); ++gi) {
+                auto act = cfg.taskbarActions[zi][gi].action;
+                if (act != TaskbarActionType::None && act != TaskbarActionType::DefaultMenu) activeCnt++;
+            }
+            std::wstring lbl = zoneTitles[zi];
+            if (activeCnt > 0) lbl += L" (" + std::to_wstring(activeCnt) + L")";
+
+            D2D1_RECT_F tr = D2D1::RectF(gCard.left + 16.0f + zi * (tabW + tabGap), tabY,
+                                         gCard.left + 16.0f + zi * (tabW + tabGap) + tabW, tabY + 30.0f);
+            bool sel = (m_tbActionZone == zi);
+            bool hov = en && (m_hoverZoneId == zoneIds[zi]);
+            m_d2d.FillRoundRect(tr, 8.0f, sel ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgElevated));
+            m_d2d.StrokeRoundRect(tr, 8.0f, sel ? Theme::BorderAccent : Theme::BorderSubtle, sel ? 1.4f : 1.0f);
+            m_d2d.DrawTextStr(lbl, tr, m_d2d.FontSmall(),
+                              !en ? Theme::TextMuted : (sel ? Theme::AccentHover : Theme::TextPrimary),
+                              DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (en) m_zones.push_back({zoneIds[zi], tr});
+        }
+
+        // 6 Gesture binding rows for the active zone
+        const wchar_t* gestIcons[6] = {L"\uE962", L"\uE962", L"\uE962", L"\uE962", L"\uE70E", L"\uE70D"};
+        const wchar_t* gestDescs[6] = {
+            L"Sol Tık", L"Sağ Tık", L"Orta Tık",
+            L"Çift Tık", L"Tekerlek Yukarı", L"Tekerlek Aşağı"
+        };
+        int curZone = std::clamp(m_tbActionZone, 0, 1);
+        float gy = tabY + 42.0f;
+        for (int gi = 0; gi < 6; ++gi) {
+            const auto& binding = cfg.taskbarActions[curZone][gi];
+            bool isAssigned = (binding.action != TaskbarActionType::None);
+            bool isCustom = (binding.action != TaskbarActionType::None && binding.action != TaskbarActionType::DefaultMenu);
+
+            D2D1_RECT_F rowR = D2D1::RectF(gCard.left + 16.0f, gy, gCard.right - 16.0f, gy + 32.0f);
+            m_d2d.DrawTextStr(gestIcons[gi], D2D1::RectF(rowR.left + 4.0f, rowR.top, rowR.left + 28.0f, rowR.bottom),
+                              m_d2d.FontIcon(), en ? (isCustom ? Theme::AccentHover : Theme::TextSecondary) : Theme::TextMuted,
+                              DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_d2d.DrawTextStr(gestDescs[gi], D2D1::RectF(rowR.left + 34.0f, rowR.top, rowR.left + 184.0f, rowR.bottom),
+                              m_d2d.FontBody(), en ? Theme::TextPrimary : Theme::TextMuted);
+
+            float clearW = 30.0f;
+            float pickRight = isAssigned ? (rowR.right - clearW - 6.0f) : rowR.right;
+            D2D1_RECT_F pickBtn = D2D1::RectF(rowR.left + 190.0f, rowR.top + 2.0f, pickRight, rowR.bottom - 2.0f);
+
+            int pickId = Z_TB_ACT_PICK_0 + gi;
+            int clearId = Z_TB_ACT_CLEAR_0 + gi;
+            bool hovPick = en && (m_hoverZoneId == pickId);
+
+            D2D1_COLOR_F bg = !en ? Theme::BgElevated : (hovPick ? Theme::BgHover : (isCustom ? Theme::AccentSoft : Theme::BgElevated));
+            D2D1_COLOR_F bd = !en ? Theme::BorderSubtle : (isCustom ? Theme::BorderAccent : Theme::BorderSubtle);
+            m_d2d.FillRoundRect(pickBtn, 7.0f, bg);
+            m_d2d.StrokeRoundRect(pickBtn, 7.0f, bd, 1.0f);
+
+            std::wstring valLbl = CustomTaskbar::FormatBindingLabel(binding);
+            m_d2d.DrawTextStr(valLbl, D2D1::RectF(pickBtn.left + 12.0f, pickBtn.top, pickBtn.right - 26.0f, pickBtn.bottom),
+                              m_d2d.FontSmall(),
+                              !en ? Theme::TextMuted : (isCustom ? Theme::AccentHover : (isAssigned ? Theme::TextPrimary : Theme::TextSecondary)));
+            m_d2d.DrawTextStr(L"▾", D2D1::RectF(pickBtn.right - 24.0f, pickBtn.top, pickBtn.right - 6.0f, pickBtn.bottom),
+                              m_d2d.FontSmall(), en ? Theme::TextSecondary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            if (en) m_zones.push_back({pickId, pickBtn});
+
+            if (isAssigned) {
+                D2D1_RECT_F clrBtn = D2D1::RectF(rowR.right - clearW, rowR.top + 2.0f, rowR.right, rowR.bottom - 2.0f);
+                m_d2d.DrawButton(clrBtn, L"✕", false, en && m_hoverZoneId == clearId, !en);
+                if (en) m_zones.push_back({clearId, clrBtn});
+            }
+
+            gy += 37.0f;
+        }
+
+        m_d2d.DrawTextStr(L"İpucu: Tekerlek hareketleri bölgenin her yerinde çalışır. Shift + Sağ Tık her zaman görev çubuğu menüsünü açar.",
+                          D2D1::RectF(gCard.left + 20.0f, gCard.bottom - 26.0f, gCard.right - 16.0f, gCard.bottom - 6.0f),
+                          m_d2d.FontSmall(), Theme::TextMuted);
+
+        y += gestCardH + 14.0f;
+
+        // CARD 3B-3: Gizli Tepsi Grupları (Tray Overflow Groups)
+        m_trayGroupNamesCache = CustomTaskbar::Instance().GetTrayGroupNames();
+        auto trayApps = CustomTaskbar::Instance().GetTrayAppSummaries();
+        // Sort unpromoted (hidden) apps first, then promoted apps
+        std::stable_sort(trayApps.begin(), trayApps.end(), [](const auto& a, const auto& b) {
+            return a.isPromoted < b.isPromoted;
+        });
+        m_trayAppKeysCache.clear();
+
+        int grpCount = std::min<int>(static_cast<int>(m_trayGroupNamesCache.size()), 100);
+        int appCount = std::min<int>(static_cast<int>(trayApps.size()), 300);
+
+        float grpRowsH = (grpCount == 0) ? 30.0f : (grpCount * 36.0f);
+        float appRowsH = (appCount == 0) ? 28.0f : (appCount * 34.0f);
+        float grpCardH = 74.0f + 24.0f + grpRowsH + 16.0f + 24.0f + appRowsH + 34.0f;
+
+        D2D1_RECT_F tgCard = D2D1::RectF(pad, y, pad + w, y + grpCardH);
+        m_d2d.FillRoundRect(tgCard, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(tgCard, 12.0f, Theme::BorderSubtle, 1.0f);
+
+        m_d2d.DrawTextStr(L"\uE8B7", D2D1::RectF(tgCard.left + 16.0f, tgCard.top + 15.0f, tgCard.left + 38.0f, tgCard.top + 39.0f),
+                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(L"Gizli Tepsi Grupları",
+                          D2D1::RectF(tgCard.left + 46.0f, tgCard.top + 12.0f, tgCard.right - 132.0f, tgCard.top + 34.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+        m_d2d.DrawTextStr(L"Gizli simge menüsündeki grupları oluşturun, yeniden adlandırın ve uygulamaları atayın",
+                          D2D1::RectF(tgCard.left + 46.0f, tgCard.top + 33.0f, tgCard.right - 132.0f, tgCard.top + 51.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+
+        D2D1_RECT_F addGrpBtn = D2D1::RectF(tgCard.right - 118.0f, tgCard.top + 14.0f, tgCard.right - 14.0f, tgCard.top + 42.0f);
+        m_d2d.DrawButton(addGrpBtn, L"+ Yeni Grup", true, m_hoverZoneId == Z_TB_GRP_ADD, false);
+        m_zones.push_back({Z_TB_GRP_ADD, addGrpBtn});
+
+        m_d2d.DrawLine(tgCard.left + 14.0f, tgCard.top + 60.0f, tgCard.right - 14.0f, tgCard.top + 60.0f, Theme::BorderSubtle, 1.0f);
+
+        float ty = tgCard.top + 68.0f;
+        m_d2d.DrawTextStr(L"Gruplar", D2D1::RectF(tgCard.left + 18.0f, ty, tgCard.right - 18.0f, ty + 20.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+        ty += 24.0f;
+
+        if (grpCount == 0) {
+            m_d2d.DrawTextStr(L"Henüz grup yok. '+ Yeni Grup' butonu ile yeni bir grup oluşturabilirsiniz.",
+                              D2D1::RectF(tgCard.left + 18.0f, ty, tgCard.right - 18.0f, ty + 24.0f),
+                              m_d2d.FontSmall(), Theme::TextMuted);
+            ty += 30.0f;
+        } else {
+            for (int gi = 0; gi < grpCount; ++gi) {
+                const auto& gname = m_trayGroupNamesCache[gi];
+                int memberCnt = 0;
+                for (const auto& a : trayApps) {
+                    if (!a.group.empty() && _wcsicmp(a.group.c_str(), gname.c_str()) == 0) ++memberCnt;
+                }
+
+                D2D1_RECT_F rowR = D2D1::RectF(tgCard.left + 16.0f, ty, tgCard.right - 16.0f, ty + 31.0f);
+                m_d2d.FillRoundRect(rowR, 7.0f, Theme::BgElevated);
+                m_d2d.StrokeRoundRect(rowR, 7.0f, Theme::BorderSubtle, 1.0f);
+
+                m_d2d.DrawTextStr(L"\uE8B7", D2D1::RectF(rowR.left + 8.0f, rowR.top, rowR.left + 28.0f, rowR.bottom),
+                                  m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+                std::wstring gLabel = gname + L"  (" + std::to_wstring(memberCnt) + L")";
+                m_d2d.DrawTextStr(gLabel, D2D1::RectF(rowR.left + 34.0f, rowR.top, rowR.right - 178.0f, rowR.bottom),
+                                  m_d2d.FontBody(), Theme::TextPrimary);
+
+                D2D1_RECT_F delBtn = D2D1::RectF(rowR.right - 30.0f, rowR.top + 3.0f, rowR.right - 4.0f, rowR.bottom - 3.0f);
+                D2D1_RECT_F renBtn = D2D1::RectF(delBtn.left - 78.0f, rowR.top + 3.0f, delBtn.left - 4.0f, rowR.bottom - 3.0f);
+                D2D1_RECT_F dnBtn  = D2D1::RectF(renBtn.left - 30.0f, rowR.top + 3.0f, renBtn.left - 4.0f, rowR.bottom - 3.0f);
+                D2D1_RECT_F upBtn  = D2D1::RectF(dnBtn.left - 30.0f,  rowR.top + 3.0f, dnBtn.left - 4.0f,  rowR.bottom - 3.0f);
+
+                int upId = Z_TB_GRP_UP_BASE + gi;
+                int dnId = Z_TB_GRP_DOWN_BASE + gi;
+                int rnId = Z_TB_GRP_RENAME_BASE + gi;
+                int dlId = Z_TB_GRP_DEL_BASE + gi;
+
+                m_d2d.DrawButton(upBtn, L"↑", false, gi > 0 && m_hoverZoneId == upId, gi == 0);
+                m_d2d.DrawButton(dnBtn, L"↓", false, gi + 1 < grpCount && m_hoverZoneId == dnId, gi + 1 >= grpCount);
+                m_d2d.DrawButton(renBtn, L"Adlandır", false, m_hoverZoneId == rnId, false);
+                m_d2d.DrawButton(delBtn, L"✕", false, m_hoverZoneId == dlId, false);
+
+                if (gi > 0) m_zones.push_back({upId, upBtn});
+                if (gi + 1 < grpCount) m_zones.push_back({dnId, dnBtn});
+                m_zones.push_back({rnId, renBtn});
+                m_zones.push_back({dlId, delBtn});
+
+                ty += 36.0f;
+            }
+        }
+
+        ty += 6.0f;
+        m_d2d.DrawLine(tgCard.left + 14.0f, ty, tgCard.right - 14.0f, ty, Theme::BorderSubtle, 1.0f);
+        ty += 10.0f;
+
+        m_d2d.DrawTextStr(L"Tepsi Uygulamaları (Grup Ataması)",
+                          D2D1::RectF(tgCard.left + 18.0f, ty, tgCard.right - 18.0f, ty + 20.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+        ty += 24.0f;
+
+        if (appCount == 0) {
+            m_d2d.DrawTextStr(L"Henüz algılanan sistem tepsisi uygulaması yok.",
+                              D2D1::RectF(tgCard.left + 18.0f, ty, tgCard.right - 18.0f, ty + 24.0f),
+                              m_d2d.FontSmall(), Theme::TextMuted);
+            ty += 28.0f;
+        } else {
+            for (int ai = 0; ai < appCount; ++ai) {
+                const auto& app = trayApps[ai];
+                m_trayAppKeysCache.push_back({app.key, app.group});
+
+                D2D1_RECT_F rowR = D2D1::RectF(tgCard.left + 16.0f, ty, tgCard.right - 16.0f, ty + 30.0f);
+                std::wstring appTitle = app.name + (app.isPromoted ? L"  (Sabitli)" : L"");
+                m_d2d.DrawTextStr(appTitle, D2D1::RectF(rowR.left + 4.0f, rowR.top, rowR.right - 184.0f, rowR.bottom),
+                                  m_d2d.FontBody(), app.isPromoted ? Theme::TextSecondary : Theme::TextPrimary);
+
+                D2D1_RECT_F pickBtn = D2D1::RectF(rowR.right - 176.0f, rowR.top + 2.0f, rowR.right, rowR.bottom - 2.0f);
+                int pickId = Z_TB_GRP_APP_BASE + ai;
+                bool hasGrp = !app.group.empty();
+                bool hovPick = (m_hoverZoneId == pickId);
+
+                m_d2d.FillRoundRect(pickBtn, 7.0f, hovPick ? Theme::BgHover : (hasGrp ? Theme::AccentSoft : Theme::BgElevated));
+                m_d2d.StrokeRoundRect(pickBtn, 7.0f, hasGrp ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+                m_d2d.DrawTextStr(hasGrp ? app.group : L"Grupsuz",
+                                  D2D1::RectF(pickBtn.left + 10.0f, pickBtn.top, pickBtn.right - 22.0f, pickBtn.bottom),
+                                  m_d2d.FontSmall(), hasGrp ? Theme::AccentHover : Theme::TextSecondary);
+                m_d2d.DrawTextStr(L"▾", D2D1::RectF(pickBtn.right - 22.0f, pickBtn.top, pickBtn.right - 4.0f, pickBtn.bottom),
+                                  m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+                m_zones.push_back({pickId, pickBtn});
+
+                ty += 34.0f;
+            }
+        }
+
+        m_d2d.DrawTextStr(L"İpucu: Gizli menüde ikona Shift + Sağ Tık yaparak veya bir grubun üstüne sürükleyerek de atayabilirsiniz.",
+                          D2D1::RectF(tgCard.left + 18.0f, tgCard.bottom - 26.0f, tgCard.right - 16.0f, tgCard.bottom - 6.0f),
+                          m_d2d.FontSmall(), Theme::TextMuted);
+
+        y += grpCardH + 14.0f;
+    } break;
+
+    case TAB_SHORTCUTS:
+    // Embedded ShortcutEditor Header Strip (the full editor fills the area directly below)
+    {
+        float stripTop = headerH;
+        float stripH = kShortcutsTopH;
+        m_d2d.DrawTextStr(L"\uE765", D2D1::RectF(contentX + 18.0f, stripTop + 16.0f, contentX + 40.0f, stripTop + 40.0f),
+                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(L"Kısayollar & Otomasyonlar",
+                          D2D1::RectF(contentX + 48.0f, stripTop + 9.0f, sz.width - 130.0f, stripTop + 31.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+        m_d2d.DrawTextStr(L"Metin genişletici (.ib), tuş/fare kısayolları ve otomasyon scriptleri",
+                          D2D1::RectF(contentX + 48.0f, stripTop + 29.0f, sz.width - 130.0f, stripTop + 47.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+
+        D2D1_RECT_F masterTog = D2D1::RectF(sz.width - 62.0f, stripTop + 16.0f, sz.width - 20.0f, stripTop + 39.0f);
         m_d2d.DrawToggleSwitch(masterTog, cfg.shortcutsEnabled, m_hoverZoneId == Z_SC_MASTER);
         m_zones.push_back({Z_SC_MASTER, masterTog});
 
-        y += cardH + 14.0f;
-    }
+        m_d2d.DrawLine(contentX, stripTop + stripH - 1.0f, sz.width, stripTop + stripH - 1.0f, Theme::BorderSubtle, 1.0f);
+        m_contentHeight = viewH;
+    } break;
 
-    // CARD 3C-2: Custom Clipboard History (Win+V)
+    case TAB_CLIPBOARD:
+    // CARD 3C-2: Custom Clipboard History (Configurable Shortcut)
     {
         float cardH = 228.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.clipboardEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
+        std::wstring clipScDisp = cfg.clipboardShortcut.empty() ? L"Atanmadı" : cfg.clipboardShortcut;
         m_d2d.DrawTextStr(L"\uE77F", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Özel Pano Geçmişi (Win+V)",
+        m_d2d.DrawTextStr(L"Özel Pano Geçmişi (" + clipScDisp + L")",
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 180.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
         m_d2d.DrawTextStr(L"Windows varsayılanı yerine metin, görsel ve dosya geçmişi + sabitleme ve anlık arama",
@@ -873,7 +1395,37 @@ void ControlCenter::Paint() {
 
         bool en = cfg.clipboardEnabled;
         float sy = card.top + 68.0f;
-        drawSubToggleRow(card.left + 12.0f, sy,          w - 24.0f, L"Win + V kısayolunu Özel Pano Geçmişine yönlendir", cfg.interceptWinV, Z_CLIP_WIN_V, en);
+
+        // Configurable Clipboard History shortcut row (with conflict check)
+        std::vector<ShortcutConflict> clipConflicts;
+        if (en && !cfg.clipboardShortcut.empty()) {
+            ShortcutTrigger clipTrig;
+            clipTrig.isTextTrigger = false;
+            clipTrig.trigger = cfg.clipboardShortcut;
+            ShortcutManager::ParseTrigger(clipTrig);
+            if (clipTrig.vk != 0) {
+                clipConflicts = ShortcutManager::Instance().FindConflictsForTrigger(
+                    clipTrig, {ShortcutSourceKind::Clipboard, 0, -1});
+            }
+        }
+        bool clipConflict = !clipConflicts.empty();
+        std::wstring clipScTitle = clipConflict
+            ? (L"Pano Geçmişi Kısayolu — ⚠ " + ShortcutManager::FormatConflictSummary(clipConflicts, 1))
+            : L"Pano Geçmişi Kısayolu:";
+        m_d2d.DrawTextStr(clipScTitle,
+                          D2D1::RectF(card.left + 22.0f, sy, card.right - 220.0f, sy + 28.0f),
+                          m_d2d.FontSmall(),
+                          clipConflict ? Theme::Warning : (en ? Theme::TextPrimary : Theme::TextMuted));
+        D2D1_RECT_F clipScBtn = D2D1::RectF(card.right - 210.0f, sy + 1.0f, card.right - 16.0f, sy + 29.0f);
+        std::wstring clipScLabel = cfg.clipboardShortcut.empty()
+                                       ? L"Atanmamış (Boş)"
+                                       : (clipConflict ? (L"⚠ " + cfg.clipboardShortcut) : cfg.clipboardShortcut);
+        m_d2d.DrawButton(clipScBtn, clipScLabel, false, en && m_hoverZoneId == Z_CLIP_WIN_V, !en);
+        if (clipConflict) {
+            m_d2d.StrokeRoundRect(clipScBtn, 6.0f, Theme::Warning, 1.2f);
+        }
+        if (en) m_zones.push_back({Z_CLIP_WIN_V, clipScBtn});
+
         drawSubToggleRow(card.left + 12.0f, sy + 36.0f,  w - 24.0f, L"Öğe seçildiğinde aktif pencereye otomatik yapıştır (Ctrl+V)", cfg.clipboardAutoPaste, Z_CLIP_AUTOPASTE, en);
         drawSubToggleRow(card.left + 12.0f, sy + 72.0f,  w - 24.0f, L"Kopyalanan görselleri ve ekran görüntülerini kaydet", cfg.clipboardCaptureImages, Z_CLIP_IMAGES, en);
 
@@ -900,21 +1452,23 @@ void ControlCenter::Paint() {
         }
 
         y += cardH + 14.0f;
-    }
+    } break;
 
-    // CARD 3C2: Screen Text Capture (OCR) — Alt+Q
+    case TAB_OCR:
+    // CARD 3C2: Screen Text Capture (OCR) — Configurable Shortcut
     {
-        float cardH = 124.0f;
+        float cardH = 160.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.textCaptureEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
+        std::wstring scDisp = cfg.textCaptureShortcut.empty() ? L"Atanmadı" : cfg.textCaptureShortcut;
         m_d2d.DrawTextStr(L"\uE8C8", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(L"Ekran Metin Yakalayıcı (OCR • Alt+Q)",
+        m_d2d.DrawTextStr(L"Ekran Metin Yakalayıcı (OCR • " + scDisp + L")",
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 200.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(L"Alt+Q ile ekrandan alan seçin, içindeki yazıyı otomatik okuyup panoya metin olarak kopyalayın",
+        m_d2d.DrawTextStr(L"Kısayol ile ekrandan alan seçin, içindeki yazıyı otomatik okuyup panoya metin olarak kopyalayın",
                           D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 200.0f, card.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -936,13 +1490,44 @@ void ControlCenter::Paint() {
         m_d2d.DrawButton(langBtn, TextCapture::Instance().GetCurrentLanguageDisplayName(), false, en && m_hoverZoneId == Z_OCR_LANG_NEXT, !en);
         if (en) m_zones.push_back({Z_OCR_LANG_NEXT, langBtn});
 
-        m_d2d.DrawTextStr(L"Kısayol: Alt+Q  •  İptal: ESC / Sağ Tık",
+        m_d2d.DrawTextStr(L"İptal: ESC / Sağ Tık",
                           D2D1::RectF(card.left + 394.0f, sy + 2.0f, card.right - 16.0f, sy + 28.0f),
                           m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        y += cardH + 14.0f;
-    }
+        float scY = sy + 38.0f;
+        std::vector<ShortcutConflict> ocrConflicts;
+        if (en && !cfg.textCaptureShortcut.empty()) {
+            ShortcutTrigger ocrTrig;
+            ocrTrig.isTextTrigger = false;
+            ocrTrig.trigger = cfg.textCaptureShortcut;
+            ShortcutManager::ParseTrigger(ocrTrig);
+            if (ocrTrig.vk != 0) {
+                ocrConflicts = ShortcutManager::Instance().FindConflictsForTrigger(
+                    ocrTrig, {ShortcutSourceKind::TextCapture, 0, -1});
+            }
+        }
+        bool ocrConflict = !ocrConflicts.empty();
+        std::wstring scTitle = ocrConflict
+            ? (L"Yakalama Kısayolu — ⚠ " + ShortcutManager::FormatConflictSummary(ocrConflicts, 1))
+            : L"Yakalama Kısayolu:";
+        m_d2d.DrawTextStr(scTitle,
+                          D2D1::RectF(card.left + 20.0f, scY, card.right - 220.0f, scY + 28.0f),
+                          m_d2d.FontSmall(),
+                          ocrConflict ? Theme::Warning : (en ? Theme::TextPrimary : Theme::TextMuted));
+        D2D1_RECT_F scBtn = D2D1::RectF(card.right - 210.0f, scY + 1.0f, card.right - 14.0f, scY + 29.0f);
+        std::wstring scLabel = cfg.textCaptureShortcut.empty()
+                                   ? L"Atanmamış (Boş)"
+                                   : (ocrConflict ? (L"⚠ " + cfg.textCaptureShortcut) : cfg.textCaptureShortcut);
+        m_d2d.DrawButton(scBtn, scLabel, false, en && m_hoverZoneId == Z_OCR_SHORTCUT, !en);
+        if (ocrConflict) {
+            m_d2d.StrokeRoundRect(scBtn, 6.0f, Theme::Warning, 1.2f);
+        }
+        if (en) m_zones.push_back({Z_OCR_SHORTCUT, scBtn});
 
+        y += cardH + 14.0f;
+    } break;
+
+    case TAB_LOCKSMITH:
     // CARD 3C-4: File Locksmith (Dosya Kilit Bulucu)
     {
         float cardH = 82.0f;
@@ -968,8 +1553,93 @@ void ControlCenter::Paint() {
         m_zones.push_back({Z_LOCKSMITH_MASTER, masterTog});
 
         y += cardH + 14.0f;
-    }
+    } break;
 
+    case TAB_NOTIF:
+    // CARD 3C-5: Custom Notification Center & Toast Manager
+    {
+        float cardH = 228.0f;
+        D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
+        m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(card, 12.0f, cfg.notificationsEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+
+        m_d2d.DrawTextStr(L"\uEA8F", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
+                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(L"Özel Bildirim Merkezi & Toastlar",
+                          D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 270.0f, card.top + 34.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+        m_d2d.DrawTextStr(L"Windows bildirimlerini yakalar, varsayılan popup'ları bastırır ve koyu temalı kartlarla gösterir",
+                          D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 270.0f, card.top + 51.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+
+        D2D1_RECT_F testBtn = D2D1::RectF(card.right - 256.0f, card.top + 14.0f, card.right - 168.0f, card.top + 42.0f);
+        m_d2d.DrawButton(testBtn, L"Test Gönder", false, cfg.notificationsEnabled && m_hoverZoneId == Z_NOTIF_TEST, !cfg.notificationsEnabled);
+        if (cfg.notificationsEnabled) m_zones.push_back({Z_NOTIF_TEST, testBtn});
+
+        D2D1_RECT_F openBtn = D2D1::RectF(card.right - 160.0f, card.top + 14.0f, card.right - 72.0f, card.top + 42.0f);
+        m_d2d.DrawButton(openBtn, L"Merkezi Aç", true, cfg.notificationsEnabled && m_hoverZoneId == Z_NOTIF_OPEN_CENTER, !cfg.notificationsEnabled);
+        if (cfg.notificationsEnabled) m_zones.push_back({Z_NOTIF_OPEN_CENTER, openBtn});
+
+        D2D1_RECT_F masterTog = D2D1::RectF(card.right - 56.0f, card.top + 17.0f, card.right - 14.0f, card.top + 40.0f);
+        m_d2d.DrawToggleSwitch(masterTog, cfg.notificationsEnabled, m_hoverZoneId == Z_NOTIF_MASTER);
+        m_zones.push_back({Z_NOTIF_MASTER, masterTog});
+
+        m_d2d.DrawLine(card.left + 14.0f, card.top + 60.0f, card.right - 14.0f, card.top + 60.0f, Theme::BorderSubtle, 1.0f);
+
+        bool en = cfg.notificationsEnabled;
+        drawSubToggleRow(card.left + 12.0f, card.top + 68.0f, w - 24.0f,
+                         L"Windows varsayılan bildirim popup'larını bastır (Odaklanma Yardımı)", cfg.notificationsSuppressNative, Z_NOTIF_SUPPRESS, en);
+        drawSubToggleRow(card.left + 12.0f, card.top + 104.0f, w - 24.0f,
+                         L"Win+N kısayolunu Özel Bildirim Merkezine yönlendir", cfg.notificationsInterceptWinN, Z_NOTIF_WIN_N, en);
+        drawSubToggleRow(card.left + 12.0f, card.top + 140.0f, w - 24.0f,
+                         L"Rahatsız Etme Modu (popup gösterme, sadece geçmişte sakla)", cfg.notificationsDoNotDisturb, Z_NOTIF_DND, en);
+
+        float sy = card.top + 182.0f;
+        const wchar_t* posNames[4] = {L"Sağ Alt", L"Sağ Üst", L"Sol Alt", L"Sol Üst"};
+        const wchar_t* posLbl = posNames[std::clamp(cfg.notificationsPosition, 0, 3)];
+
+        m_d2d.DrawTextStr(L"Konum:", D2D1::RectF(card.left + 20.0f, sy, card.left + 74.0f, sy + 28.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F posBtn = D2D1::RectF(card.left + 76.0f, sy + 1.0f, card.left + 162.0f, sy + 27.0f);
+        m_d2d.DrawButton(posBtn, posLbl, false, en && m_hoverZoneId == Z_NOTIF_POS_NEXT, !en);
+        if (en) m_zones.push_back({Z_NOTIF_POS_NEXT, posBtn});
+
+        // Duration stepper
+        float dx = card.left + 186.0f;
+        m_d2d.DrawTextStr(L"Süre:", D2D1::RectF(dx, sy, dx + 40.0f, sy + 28.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F dDec = D2D1::RectF(dx + 42.0f, sy + 1.0f, dx + 68.0f, sy + 27.0f);
+        D2D1_RECT_F dInc = D2D1::RectF(dx + 114.0f, sy + 1.0f, dx + 140.0f, sy + 27.0f);
+        m_d2d.DrawButton(dDec, L"−", false, en && m_hoverZoneId == Z_NOTIF_DUR_DEC, !en);
+        m_d2d.DrawTextStr(std::to_wstring(cfg.notificationsDurationSec) + L" sn",
+                          D2D1::RectF(dDec.right, sy, dInc.left, sy + 28.0f),
+                          m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawButton(dInc, L"+", false, en && m_hoverZoneId == Z_NOTIF_DUR_INC, !en);
+        if (en) {
+            m_zones.push_back({Z_NOTIF_DUR_DEC, dDec});
+            m_zones.push_back({Z_NOTIF_DUR_INC, dInc});
+        }
+
+        // Max visible stepper
+        float mx = card.left + 356.0f;
+        m_d2d.DrawTextStr(L"Maks. Kart:", D2D1::RectF(mx, sy, mx + 74.0f, sy + 28.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F mDec = D2D1::RectF(mx + 76.0f, sy + 1.0f, mx + 102.0f, sy + 27.0f);
+        D2D1_RECT_F mInc = D2D1::RectF(mx + 136.0f, sy + 1.0f, mx + 162.0f, sy + 27.0f);
+        m_d2d.DrawButton(mDec, L"−", false, en && m_hoverZoneId == Z_NOTIF_MAX_DEC, !en);
+        m_d2d.DrawTextStr(std::to_wstring(cfg.notificationsMaxVisible),
+                          D2D1::RectF(mDec.right, sy, mInc.left, sy + 28.0f),
+                          m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawButton(mInc, L"+", false, en && m_hoverZoneId == Z_NOTIF_MAX_INC, !en);
+        if (en) {
+            m_zones.push_back({Z_NOTIF_MAX_DEC, mDec});
+            m_zones.push_back({Z_NOTIF_MAX_INC, mInc});
+        }
+
+        y += cardH + 14.0f;
+    } break;
+
+    case TAB_MEDIA_MON:
     // CARD 3D: Media Flyout & Monitor Topology Switcher
     {
         float cardH = 172.0f;
@@ -1008,8 +1678,9 @@ void ControlCenter::Paint() {
         }
 
         y += cardH + 14.0f;
-    }
+    } break;
 
+    case TAB_SYSTEM:
     // CARD 4: System & General Settings
     {
         float cardH = 166.0f;
@@ -1040,19 +1711,25 @@ void ControlCenter::Paint() {
         m_zones.push_back({Z_SYS_NUMLOCK_NEXT, nlBtn});
 
         y += cardH + 14.0f;
+    } break;
+
+    default:
+        break;
     }
 
-    m_d2d.DrawTextStr(L"Pencereyi kapattığınızda uygulama sistem tepsisinde minimum RAM ile çalışmaya devam eder.",
-                      D2D1::RectF(pad, y, sz.width - pad, y + 24.0f),
-                      m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+    if (m_activeTab != static_cast<int>(TAB_SHORTCUTS) && m_activeTab != static_cast<int>(TAB_CTX)) {
+        m_d2d.DrawTextStr(L"Pencereyi kapattığınızda uygulama sistem tepsisinde minimum RAM ile çalışmaya devam eder.",
+                          D2D1::RectF(leftX, y, sz.width - 22.0f, y + 24.0f),
+                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    m_contentHeight = (y + 38.0f) - (headerH - m_scrollY);
+        m_contentHeight = (y + 38.0f) - (headerH - m_scrollY);
 
-    // Slim dark scrollbar
-    if (maxScroll > 0.0f) {
-        float thumbH = std::max(36.0f, (viewH / m_contentHeight) * viewH);
-        float thumbY = headerH + (m_scrollY / maxScroll) * (viewH - thumbH);
-        m_d2d.FillRoundRect(D2D1::RectF(sz.width - 10.0f, thumbY, sz.width - 4.0f, thumbY + thumbH), 3.0f, Theme::BorderSubtle);
+        // Slim dark scrollbar
+        if (maxScroll > 0.0f) {
+            float thumbH = std::max(36.0f, (viewH / m_contentHeight) * viewH);
+            float thumbY = headerH + (m_scrollY / maxScroll) * (viewH - thumbH);
+            m_d2d.FillRoundRect(D2D1::RectF(sz.width - 10.0f, thumbY, sz.width - 4.0f, thumbY + thumbH), 3.0f, Theme::BorderSubtle);
+        }
     }
 
     rt->PopAxisAlignedClip();
@@ -1060,10 +1737,21 @@ void ControlCenter::Paint() {
 }
 
 void ControlCenter::HandleClick(float x, float y) {
-    if (y < 74.0f) return;
+    if (y < kHeaderH) return;
     auto& cfg = AppConfig::Instance();
     for (const auto& z : m_zones) {
         if (!PtIn(z.rect, x, y)) continue;
+
+        if (z.id >= Z_TAB_BASE && z.id < Z_TAB_BASE + TAB_COUNT) {
+            int newTab = static_cast<int>(kTabs[z.id - Z_TAB_BASE].id);
+            if (m_activeTab != newTab) {
+                m_activeTab = newTab;
+                m_scrollY = 0.0f;
+                UpdateEmbeddedPanels();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
 
         if (z.id >= Z_SWATCH_BASE && z.id < Z_SWATCH_BASE + kSwatchCount) {
             cfg.accentColor = kSwatches[z.id - Z_SWATCH_BASE];
@@ -1085,6 +1773,58 @@ void ControlCenter::HandleClick(float x, float y) {
             return;
         }
 
+        if (z.id == Z_TB_GRP_ADD) {
+            std::wstring name;
+            if (DarkInputDialog::Show(m_hwnd, L"Yeni Tepsi Grubu", L"Grup adı:", L"", name) && !name.empty()) {
+                CustomTaskbar::Instance().AddTrayGroup(name);
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_UP_BASE && z.id < Z_TB_GRP_UP_BASE + 100) {
+            int gi = z.id - Z_TB_GRP_UP_BASE;
+            if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
+                CustomTaskbar::Instance().MoveTrayGroup(m_trayGroupNamesCache[gi], -1);
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_DOWN_BASE && z.id < Z_TB_GRP_DOWN_BASE + 100) {
+            int gi = z.id - Z_TB_GRP_DOWN_BASE;
+            if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
+                CustomTaskbar::Instance().MoveTrayGroup(m_trayGroupNamesCache[gi], +1);
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_RENAME_BASE && z.id < Z_TB_GRP_RENAME_BASE + 100) {
+            int gi = z.id - Z_TB_GRP_RENAME_BASE;
+            if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
+                std::wstring oldName = m_trayGroupNamesCache[gi];
+                std::wstring newName;
+                if (DarkInputDialog::Show(m_hwnd, L"Grubu Yeniden Adlandır", L"Yeni grup adı:", oldName, newName) && !newName.empty()) {
+                    CustomTaskbar::Instance().RenameTrayGroup(oldName, newName);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_DEL_BASE && z.id < Z_TB_GRP_DEL_BASE + 100) {
+            int gi = z.id - Z_TB_GRP_DEL_BASE;
+            if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
+                CustomTaskbar::Instance().DeleteTrayGroup(m_trayGroupNamesCache[gi]);
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_APP_BASE && z.id < Z_TB_GRP_APP_BASE + 300) {
+            int ai = z.id - Z_TB_GRP_APP_BASE;
+            if (ai >= 0 && ai < static_cast<int>(m_trayAppKeysCache.size())) {
+                OpenTrayAppGroupPicker(m_trayAppKeysCache[ai].first, m_trayAppKeysCache[ai].second, z.rect);
+            }
+            return;
+        }
+
         switch (z.id) {
         case Z_START_OPEN_NOW:
             if (m_onOpenStartMenu) m_onOpenStartMenu();
@@ -1099,19 +1839,19 @@ void ControlCenter::HandleClick(float x, float y) {
             cfg.startMenuWidth = std::max(420, cfg.startMenuWidth - 20);
             break;
         case Z_START_W_INC:
-            cfg.startMenuWidth = std::min(1200, cfg.startMenuWidth + 20);
+            cfg.startMenuWidth = std::min(2400, cfg.startMenuWidth + 20);
             break;
         case Z_START_H_DEC:
             cfg.startMenuHeight = std::max(360, cfg.startMenuHeight - 20);
             break;
         case Z_START_H_INC:
-            cfg.startMenuHeight = std::min(1000, cfg.startMenuHeight + 20);
+            cfg.startMenuHeight = std::min(2000, cfg.startMenuHeight + 20);
             break;
         case Z_START_COLS_DEC:
             cfg.startMenuColumns = std::max(2, cfg.startMenuColumns - 1);
             break;
         case Z_START_COLS_INC:
-            cfg.startMenuColumns = std::min(10, cfg.startMenuColumns + 1);
+            cfg.startMenuColumns = std::min(20, cfg.startMenuColumns + 1);
             break;
         case Z_START_CARDH_DEC:
             cfg.startMenuCardHeight = std::max(60, cfg.startMenuCardHeight - 4);
@@ -1194,14 +1934,35 @@ void ControlCenter::HandleClick(float x, float y) {
             break;
         case Z_WM_OPACITY_SC: {
             std::wstring val = cfg.wmOpacityShortcut;
-            if (DarkInputDialog::Show(m_hwnd, L"Pencere Saydamlık Kısayolu",
-                                      L"Tekerlek kısayolu (örn: Ctrl+Shift+Wheel, boş bırakırsanız kapanır):",
-                                      cfg.wmOpacityShortcut, val)) {
+            if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Pencere Saydamlık Kısayolu",
+                                               L"Modifier tuşları tutup fare tekerleğini çevirin (Temizle ile kapatın):",
+                                               cfg.wmOpacityShortcut, val, true, true,
+                                               true, {ShortcutSourceKind::WindowOpacity, 0, -1})) {
                 cfg.wmOpacityShortcut = val;
                 break;
             }
             return;
         }
+        case Z_WM_ZONE_COLOR: {
+            COLORREF picked = cfg.zoneColor;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.zoneColor = picked;
+                break;
+            }
+            return;
+        }
+        case Z_WM_ZONE_OP_DEC:
+            if (cfg.zoneOpacity <= 10)
+                cfg.zoneOpacity = std::max(0, cfg.zoneOpacity - 1);
+            else
+                cfg.zoneOpacity = std::max(10, cfg.zoneOpacity - 5);
+            break;
+        case Z_WM_ZONE_OP_INC:
+            if (cfg.zoneOpacity < 10)
+                cfg.zoneOpacity = cfg.zoneOpacity + 1;
+            else
+                cfg.zoneOpacity = std::min(100, cfg.zoneOpacity + 5);
+            break;
         case Z_WM_ALWAYSONTOP:
             cfg.wmAlwaysOnTopEnabled = !cfg.wmAlwaysOnTopEnabled;
             break;
@@ -1243,44 +2004,43 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_CTX_EXPLORER:
             cfg.contextMenuExplorer = !cfg.contextMenuExplorer;
             break;
-        case Z_CTX_SHOW_ALL:
-            cfg.ctxShowOpen          = true;
-            cfg.ctxShowOpenExplorer  = true;
-            cfg.ctxShowTerminal      = true;
-            cfg.ctxShowFolderIcon    = true;
-            cfg.ctxShowFileLocksmith = true;
-            cfg.ctxShowPinStart      = true;
-            cfg.ctxShowNewFolder     = true;
-            cfg.ctxShowNewTextFile   = true;
-            cfg.ctxShowCut           = true;
-            cfg.ctxShowCopy          = true;
-            cfg.ctxShowPaste         = true;
-            cfg.ctxShowCopyPath      = true;
-            cfg.ctxShowRename        = true;
-            cfg.ctxShowDelete        = true;
-            cfg.ctxShowRefresh       = true;
-            cfg.ctxShowProperties    = true;
-            cfg.ctxShowControlCenter = true;
-            cfg.ctxShowNativeMenu    = true;
+        case Z_CTX_RESET_GROUPS:
+            cfg.ResetCtxItemGroupsToDefault();
             break;
-        case Z_CTX_ITEM_OPEN:           cfg.ctxShowOpen          = !cfg.ctxShowOpen;          break;
-        case Z_CTX_ITEM_OPEN_EXPLORER:  cfg.ctxShowOpenExplorer  = !cfg.ctxShowOpenExplorer;  break;
-        case Z_CTX_ITEM_TERMINAL:       cfg.ctxShowTerminal      = !cfg.ctxShowTerminal;      break;
-        case Z_CTX_ITEM_FOLDER_ICON:    cfg.ctxShowFolderIcon    = !cfg.ctxShowFolderIcon;    break;
-        case Z_CTX_ITEM_FILE_LOCKSMITH: cfg.ctxShowFileLocksmith = !cfg.ctxShowFileLocksmith; break;
-        case Z_CTX_ITEM_PIN_START:      cfg.ctxShowPinStart      = !cfg.ctxShowPinStart;      break;
-        case Z_CTX_ITEM_NEW_FOLDER:     cfg.ctxShowNewFolder     = !cfg.ctxShowNewFolder;     break;
-        case Z_CTX_ITEM_NEW_TEXT:       cfg.ctxShowNewTextFile   = !cfg.ctxShowNewTextFile;   break;
-        case Z_CTX_ITEM_CUT:            cfg.ctxShowCut           = !cfg.ctxShowCut;           break;
-        case Z_CTX_ITEM_COPY:           cfg.ctxShowCopy          = !cfg.ctxShowCopy;          break;
-        case Z_CTX_ITEM_PASTE:          cfg.ctxShowPaste         = !cfg.ctxShowPaste;         break;
-        case Z_CTX_ITEM_COPY_PATH:      cfg.ctxShowCopyPath      = !cfg.ctxShowCopyPath;      break;
-        case Z_CTX_ITEM_RENAME:         cfg.ctxShowRename        = !cfg.ctxShowRename;        break;
-        case Z_CTX_ITEM_DELETE:         cfg.ctxShowDelete        = !cfg.ctxShowDelete;        break;
-        case Z_CTX_ITEM_REFRESH:        cfg.ctxShowRefresh       = !cfg.ctxShowRefresh;       break;
-        case Z_CTX_ITEM_PROPERTIES:     cfg.ctxShowProperties    = !cfg.ctxShowProperties;    break;
-        case Z_CTX_ITEM_CONTROL_CENTER: cfg.ctxShowControlCenter = !cfg.ctxShowControlCenter; break;
-        case Z_CTX_ITEM_NATIVE_MENU:    cfg.ctxShowNativeMenu    = !cfg.ctxShowNativeMenu;    break;
+        case Z_CTX_SHOW_ALL:
+            for (int i = 0; i < kCtxItemCount; ++i) {
+                cfg.*(kCtxItems[i].flag) = true;
+            }
+            break;
+        case Z_CTX_ITEM_OPEN:
+        case Z_CTX_ITEM_OPEN_EXPLORER:
+        case Z_CTX_ITEM_TERMINAL:
+        case Z_CTX_ITEM_FOLDER_ICON:
+        case Z_CTX_ITEM_FILE_LOCKSMITH:
+        case Z_CTX_ITEM_PIN_START:
+        case Z_CTX_ITEM_NEW_FOLDER:
+        case Z_CTX_ITEM_NEW_TEXT:
+        case Z_CTX_ITEM_CUT:
+        case Z_CTX_ITEM_COPY:
+        case Z_CTX_ITEM_PASTE:
+        case Z_CTX_ITEM_COPY_PATH:
+        case Z_CTX_ITEM_RENAME:
+        case Z_CTX_ITEM_DELETE:
+        case Z_CTX_ITEM_REFRESH:
+        case Z_CTX_ITEM_PROPERTIES:
+        case Z_CTX_ITEM_CONTROL_CENTER:
+        case Z_CTX_ITEM_NATIVE_MENU:
+        case Z_CTX_ITEM_TOGGLE_HIDDEN:
+        case Z_CTX_ITEM_TOGGLE_EXT:
+        case Z_CTX_ITEM_TOGGLE_DESKTOP:
+        case Z_CTX_ITEM_RESTART_EXP:
+            for (int i = 0; i < kCtxItemCount; ++i) {
+                if (kCtxItems[i].zoneId == z.id) {
+                    cfg.*(kCtxItems[i].flag) = !(cfg.*(kCtxItems[i].flag));
+                    break;
+                }
+            }
+            break;
         case Z_TB_MASTER:
             cfg.taskbarEnabled = !cfg.taskbarEnabled;
             break;
@@ -1347,20 +2107,47 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_TB_SHOW_GPU:
             cfg.taskbarShowGpu = !cfg.taskbarShowGpu;
             break;
+        case Z_TB_AUTOHIDE:
+            cfg.taskbarAutoHide = !cfg.taskbarAutoHide;
+            break;
         case Z_TB_SHOW_NET:
             cfg.taskbarShowNet = !cfg.taskbarShowNet;
             break;
-        case Z_TB_WHEEL_NEXT:
-            cfg.taskbarRightWheelAction = (cfg.taskbarRightWheelAction + 1) % 4;
+        case Z_TB_ACT_ZONE_0:
+        case Z_TB_ACT_ZONE_1:
+            m_tbActionZone = z.id - Z_TB_ACT_ZONE_0;
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        case Z_TB_ACT_RESET:
+            cfg.ResetTaskbarActionsToDefault();
             break;
-        case Z_TB_CLICK_NEXT:
-            cfg.taskbarRightClickAction = (cfg.taskbarRightClickAction + 1) % 5;
+        case Z_TB_ACT_PICK_0:
+        case Z_TB_ACT_PICK_1:
+        case Z_TB_ACT_PICK_2:
+        case Z_TB_ACT_PICK_3:
+        case Z_TB_ACT_PICK_4:
+        case Z_TB_ACT_PICK_5:
+            OpenTaskbarActionPicker(std::clamp(m_tbActionZone, 0, 1), z.id - Z_TB_ACT_PICK_0, z.rect);
+            return;
+        case Z_TB_ACT_CLEAR_0:
+        case Z_TB_ACT_CLEAR_1:
+        case Z_TB_ACT_CLEAR_2:
+        case Z_TB_ACT_CLEAR_3:
+        case Z_TB_ACT_CLEAR_4:
+        case Z_TB_ACT_CLEAR_5: {
+            int zi = std::clamp(m_tbActionZone, 0, 1);
+            int gi = z.id - Z_TB_ACT_CLEAR_0;
+            cfg.taskbarActions[zi][gi].action = TaskbarActionType::None;
+            cfg.taskbarActions[zi][gi].payload.clear();
             break;
+        }
         case Z_SC_MASTER:
             cfg.shortcutsEnabled = !cfg.shortcutsEnabled;
             break;
         case Z_SC_OPEN_EDITOR:
-            ShortcutEditor::Instance().Show();
+            m_activeTab = static_cast<int>(TAB_SHORTCUTS);
+            UpdateEmbeddedPanels();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
             return;
         case Z_CLIP_OPEN_NOW:
             if (m_onOpenClipboard) m_onOpenClipboard();
@@ -1368,9 +2155,19 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_CLIP_MASTER:
             cfg.clipboardEnabled = !cfg.clipboardEnabled;
             break;
-        case Z_CLIP_WIN_V:
-            cfg.interceptWinV = !cfg.interceptWinV;
-            break;
+        case Z_CLIP_WIN_V: {
+            std::wstring val = cfg.clipboardShortcut;
+            if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Özel Pano Geçmişi Kısayolu",
+                                               L"Pano geçmişini açmak için istediğiniz tuş kombinasyonunu basın (Temizle ile kapatın):",
+                                               cfg.clipboardShortcut, val, true, false,
+                                               true, {ShortcutSourceKind::Clipboard, 0, -1})) {
+                cfg.clipboardShortcut = val;
+                cfg.interceptWinV = !val.empty();
+                ClipboardHistory::Instance().ReloadShortcut();
+                break;
+            }
+            return;
+        }
         case Z_CLIP_AUTOPASTE:
             cfg.clipboardAutoPaste = !cfg.clipboardAutoPaste;
             break;
@@ -1399,6 +2196,18 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_OCR_LANG_NEXT:
             TextCapture::Instance().CycleLanguage();
             break;
+        case Z_OCR_SHORTCUT: {
+            std::wstring val = cfg.textCaptureShortcut;
+            if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Ekran Metin Yakalayıcı Kısayolu",
+                                               L"Metin yakalamayı başlatmak için istediğiniz tuş kombinasyonunu basın (Temizle ile kapatın):",
+                                               cfg.textCaptureShortcut, val, true, false,
+                                               true, {ShortcutSourceKind::TextCapture, 0, -1})) {
+                cfg.textCaptureShortcut = val;
+                TextCapture::Instance().ReloadShortcut();
+                break;
+            }
+            return;
+        }
         case Z_LOCKSMITH_MASTER:
             cfg.fileLocksmithEnabled = !cfg.fileLocksmithEnabled;
             break;
@@ -1417,6 +2226,46 @@ void ControlCenter::HandleClick(float x, float y) {
             return;
         case Z_MON_MASTER:
             cfg.monitorSwitcherEnabled = !cfg.monitorSwitcherEnabled;
+            break;
+        case Z_NOTIF_MASTER:
+            cfg.notificationsEnabled = !cfg.notificationsEnabled;
+            if (!cfg.notificationsEnabled) {
+                NotificationToast::Instance().DismissAll();
+                NotificationCenter::Instance().Hide();
+            }
+            break;
+        case Z_NOTIF_OPEN_CENTER:
+            NotificationCenter::Instance().Show();
+            return;
+        case Z_NOTIF_TEST:
+            NotificationManager::Instance().PushCustomNotification(
+                L"WinCustomizer",
+                L"Özel Bildirim Testi",
+                L"Windows bildirimleri artık WinCustomizer tarafından yakalanıp gösteriliyor.");
+            return;
+        case Z_NOTIF_SUPPRESS:
+            cfg.notificationsSuppressNative = !cfg.notificationsSuppressNative;
+            break;
+        case Z_NOTIF_WIN_N:
+            cfg.notificationsInterceptWinN = !cfg.notificationsInterceptWinN;
+            break;
+        case Z_NOTIF_DND:
+            cfg.notificationsDoNotDisturb = !cfg.notificationsDoNotDisturb;
+            break;
+        case Z_NOTIF_POS_NEXT:
+            cfg.notificationsPosition = (cfg.notificationsPosition + 1) % 4;
+            break;
+        case Z_NOTIF_DUR_DEC:
+            cfg.notificationsDurationSec = std::clamp(cfg.notificationsDurationSec - 1, 2, 15);
+            break;
+        case Z_NOTIF_DUR_INC:
+            cfg.notificationsDurationSec = std::clamp(cfg.notificationsDurationSec + 1, 2, 15);
+            break;
+        case Z_NOTIF_MAX_DEC:
+            cfg.notificationsMaxVisible = std::clamp(cfg.notificationsMaxVisible - 1, 1, 8);
+            break;
+        case Z_NOTIF_MAX_INC:
+            cfg.notificationsMaxVisible = std::clamp(cfg.notificationsMaxVisible + 1, 1, 8);
             break;
         case Z_MON_INTERNAL: MonitorSwitcher::ApplyTopology(MonitorTopology::Internal, true); return;
         case Z_MON_CLONE:    MonitorSwitcher::ApplyTopology(MonitorTopology::Clone, true); return;
@@ -1453,6 +2302,269 @@ void ControlCenter::HandleClick(float x, float y) {
     }
 }
 
+void ControlCenter::OpenTrayAppGroupPicker(const std::wstring& appKey, const std::wstring& currentGroup, const D2D1_RECT_F& btnRect) {
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    POINT pt{WinUtils::Scale(static_cast<int>(btnRect.left), scale),
+             WinUtils::Scale(static_cast<int>(btnRect.bottom) + 4, scale)};
+    ClientToScreen(m_hwnd, &pt);
+
+    auto groups = CustomTaskbar::Instance().GetTrayGroupNames();
+    std::vector<DarkMenuItem> items;
+    bool isNone = currentGroup.empty();
+    items.push_back({L"Grupsuz", L"", isNone ? L"\uE73E" : L"\uE711", false, isNone, false, true,
+                     [this, appKey]() {
+                         CustomTaskbar::Instance().SetTrayAppGroupByKey(appKey, L"");
+                         InvalidateRect(m_hwnd, nullptr, FALSE);
+                     }});
+    if (!groups.empty()) items.push_back(DarkMenuItem::Separator());
+    for (const auto& g : groups) {
+        bool isCur = (!currentGroup.empty() && _wcsicmp(g.c_str(), currentGroup.c_str()) == 0);
+        items.push_back({g, L"", isCur ? L"\uE73E" : L"\uE8B7", false, isCur, false, true,
+                         [this, appKey, g]() {
+                             CustomTaskbar::Instance().SetTrayAppGroupByKey(appKey, g);
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }});
+    }
+    items.push_back(DarkMenuItem::Separator());
+    items.push_back({L"+ Yeni Grup...", L"", L"\uE710", false, false, false, true,
+                     [this, appKey]() {
+                         std::wstring name;
+                         if (DarkInputDialog::Show(m_hwnd, L"Yeni Tepsi Grubu", L"Grup adı:", L"", name) && !name.empty()) {
+                             CustomTaskbar::Instance().SetTrayAppGroupByKey(appKey, name);
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }
+                     }});
+    DarkContextMenu::Instance().Show(pt, std::move(items));
+}
+
+void ControlCenter::OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D2D1_RECT_F& btnRect) {
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    POINT pt{WinUtils::Scale(static_cast<int>(btnRect.left), scale),
+             WinUtils::Scale(static_cast<int>(btnRect.bottom) + 4, scale)};
+    ClientToScreen(m_hwnd, &pt);
+
+    auto curBinding = AppConfig::Instance().taskbarActions[zoneIdx][gestureIdx];
+
+    auto makeSimpleItem = [&](TaskbarActionType act, const wchar_t* glyph) -> DarkMenuItem {
+        bool isCur = (curBinding.action == act);
+        std::wstring lbl = (isCur ? L"✓ " : L"   ") + std::wstring(CustomTaskbar::ActionName(act));
+        return DarkMenuItem{
+            lbl, L"", glyph, false, isCur, false, true,
+            [this, zoneIdx, gestureIdx, act]() {
+                auto& c = AppConfig::Instance();
+                c.taskbarActions[zoneIdx][gestureIdx].action = act;
+                c.taskbarActions[zoneIdx][gestureIdx].payload.clear();
+                c.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+        };
+    };
+
+    std::vector<DarkMenuItem> menu;
+    menu.push_back(makeSimpleItem(TaskbarActionType::None, L"\uE711"));
+    if (gestureIdx == static_cast<int>(TaskbarGesture::RightClick)) {
+        menu.push_back(makeSimpleItem(TaskbarActionType::DefaultMenu, L"\uE700"));
+    }
+    menu.push_back(DarkMenuItem::Separator());
+
+    // Submenu 1: Ses & Medya
+    {
+        DarkMenuItem cat;
+        cat.label = L"Ses & Medya";
+        cat.iconGlyph = L"\uE767";
+        cat.subItems = {
+            makeSimpleItem(TaskbarActionType::VolumeUp,         L"\uE995"),
+            makeSimpleItem(TaskbarActionType::VolumeDown,       L"\uE993"),
+            makeSimpleItem(TaskbarActionType::VolumeMute,       L"\uE74F"),
+            DarkMenuItem::Separator(),
+            makeSimpleItem(TaskbarActionType::MediaPlayPause,   L"\uE768"),
+            makeSimpleItem(TaskbarActionType::MediaNext,        L"\uE893"),
+            makeSimpleItem(TaskbarActionType::MediaPrev,        L"\uE892"),
+            DarkMenuItem::Separator(),
+            makeSimpleItem(TaskbarActionType::ShowMediaFlyout,  L"\uE8D6"),
+            makeSimpleItem(TaskbarActionType::ShowVolumeFlyout, L"\uE767"),
+        };
+        menu.push_back(std::move(cat));
+    }
+
+    // Submenu 2: Ekran & Monitör
+    {
+        DarkMenuItem cat;
+        cat.label = L"Ekran & Monitör";
+        cat.iconGlyph = L"\uE7F4";
+        cat.subItems = {
+            makeSimpleItem(TaskbarActionType::BrightnessUp,         L"\uE706"),
+            makeSimpleItem(TaskbarActionType::BrightnessDown,       L"\uE706"),
+            makeSimpleItem(TaskbarActionType::ShowBrightnessFlyout, L"\uE706"),
+            DarkMenuItem::Separator(),
+            makeSimpleItem(TaskbarActionType::ShowMonitorMenu,      L"\uE7F4"),
+            makeSimpleItem(TaskbarActionType::MonitorInternal,      L"\uE7F4"),
+            makeSimpleItem(TaskbarActionType::MonitorClone,         L"\uE7F4"),
+            makeSimpleItem(TaskbarActionType::MonitorExtend,        L"\uE7F4"),
+            makeSimpleItem(TaskbarActionType::MonitorExternal,      L"\uE7F4"),
+        };
+        menu.push_back(std::move(cat));
+    }
+
+    // Submenu 3: Pencere & Masaüstü
+    {
+        DarkMenuItem cat;
+        cat.label = L"Pencere & Masaüstü";
+        cat.iconGlyph = L"\uE8FC";
+        cat.subItems = {
+            makeSimpleItem(TaskbarActionType::ShowDesktop,        L"\uE8FC"),
+            makeSimpleItem(TaskbarActionType::MinimizeAll,        L"\uE921"),
+            makeSimpleItem(TaskbarActionType::TaskView,           L"\uE7C4"),
+            DarkMenuItem::Separator(),
+            makeSimpleItem(TaskbarActionType::NextVirtualDesktop, L"\uE72A"),
+            makeSimpleItem(TaskbarActionType::PrevVirtualDesktop, L"\uE72B"),
+        };
+        menu.push_back(std::move(cat));
+    }
+
+    // Submenu 4: WinCustomizer & Windows Araçları
+    {
+        DarkMenuItem cat;
+        cat.label = L"WinCustomizer & Araçlar";
+        cat.iconGlyph = L"\uE713";
+        cat.subItems = {
+            makeSimpleItem(TaskbarActionType::OpenStartMenu,       L"\uE80F"),
+            makeSimpleItem(TaskbarActionType::OpenExplorer,        L"\uE8B7"),
+            makeSimpleItem(TaskbarActionType::OpenControlCenter,   L"\uE713"),
+            makeSimpleItem(TaskbarActionType::ToggleNotifications, L"\uEA8F"),
+            makeSimpleItem(TaskbarActionType::OpenClipboard,       L"\uE77F"),
+            makeSimpleItem(TaskbarActionType::StartOcrCapture,     L"\uE8C8"),
+            DarkMenuItem::Separator(),
+            makeSimpleItem(TaskbarActionType::OpenTaskManager,     L"\uE9D9"),
+            makeSimpleItem(TaskbarActionType::OpenTerminal,        L"\uE756"),
+            makeSimpleItem(TaskbarActionType::OpenSettings,        L"\uE713"),
+            makeSimpleItem(TaskbarActionType::LockPC,              L"\uE72E"),
+        };
+        menu.push_back(std::move(cat));
+    }
+
+    menu.push_back(DarkMenuItem::Separator());
+
+    // Custom: Launch App / File / URL
+    {
+        bool isCur = (curBinding.action == TaskbarActionType::LaunchApp);
+        menu.push_back({
+            (isCur ? L"✓ " : L"   ") + std::wstring(L"Uygulama / Dosya / URL Aç..."),
+            L"", L"\uE8A7", false, isCur, false, true,
+            [this, zoneIdx, gestureIdx]() {
+                auto& c = AppConfig::Instance();
+                std::wstring initVal = (c.taskbarActions[zoneIdx][gestureIdx].action == TaskbarActionType::LaunchApp)
+                                           ? c.taskbarActions[zoneIdx][gestureIdx].payload
+                                           : L"";
+                std::wstring val;
+                if (DarkInputDialog::Show(m_hwnd, L"Uygulama / Dosya / URL Aç",
+                                          L"Çalıştırılacak program, klasör yolu veya URL girin (örn. notepad.exe, calc.exe, https://...):",
+                                          initVal, val)) {
+                    while (!val.empty() && iswspace(val.front())) val.erase(val.begin());
+                    while (!val.empty() && iswspace(val.back())) val.pop_back();
+                    if (!val.empty()) {
+                        c.taskbarActions[zoneIdx][gestureIdx].action = TaskbarActionType::LaunchApp;
+                        c.taskbarActions[zoneIdx][gestureIdx].payload = val;
+                        c.Save();
+                        if (m_onConfigChanged) m_onConfigChanged();
+                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+        });
+    }
+
+    // Custom: Send Key Combo
+    {
+        bool isCur = (curBinding.action == TaskbarActionType::SendKeys);
+        menu.push_back({
+            (isCur ? L"✓ " : L"   ") + std::wstring(L"Tuş Kombinasyonu Gönder..."),
+            L"", L"\uE765", false, isCur, false, true,
+            [this, zoneIdx, gestureIdx]() {
+                auto& c = AppConfig::Instance();
+                std::wstring initVal = (c.taskbarActions[zoneIdx][gestureIdx].action == TaskbarActionType::SendKeys)
+                                           ? c.taskbarActions[zoneIdx][gestureIdx].payload
+                                           : L"";
+                std::wstring captured;
+                if (DarkInputDialog::CaptureHotkey(m_hwnd, L"Tuş Kombinasyonu Ata",
+                                                   L"Bu fare hareketinde gönderilecek klavye kısayoluna basın (örn. Ctrl+Shift+Esc, Alt+Tab):",
+                                                   initVal, captured, false, false)) {
+                    if (!captured.empty()) {
+                        c.taskbarActions[zoneIdx][gestureIdx].action = TaskbarActionType::SendKeys;
+                        c.taskbarActions[zoneIdx][gestureIdx].payload = captured;
+                        c.Save();
+                        if (m_onConfigChanged) m_onConfigChanged();
+                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                    }
+                }
+            }
+        });
+    }
+
+    DarkContextMenu::Instance().Show(pt, std::move(menu));
+}
+
+void ControlCenter::HandleRightClick(float x, float y, POINT screenPt) {
+    if (y < kHeaderH || x < kSidebarW) return;
+    auto& cfg = AppConfig::Instance();
+    if (!cfg.contextMenuEnabled) return;
+
+    for (const auto& z : m_zones) {
+        if (!PtIn(z.rect, x, y)) continue;
+        for (int i = 0; i < kCtxItemCount; ++i) {
+            if (kCtxItems[i].zoneId != z.id) continue;
+            std::wstring itemId = kCtxItems[i].itemId;
+            std::wstring itemLabel = kCtxItems[i].label;
+            std::wstring currentGrp = cfg.GetCtxItemGroup(itemId);
+
+            std::vector<DarkMenuItem> menu;
+            menu.push_back({(currentGrp.empty() ? L"✓ " : L"   ") + std::wstring(L"Ana Menü (Grupsuz)"),
+                            L"", L"\uE700", false, currentGrp.empty(), false, true,
+                            [this, itemId]() {
+                                auto& c = AppConfig::Instance();
+                                c.SetCtxItemGroup(itemId, L"");
+                                c.Save();
+                                InvalidateRect(m_hwnd, nullptr, FALSE);
+                            }});
+            menu.push_back(DarkMenuItem::Separator());
+
+            for (const auto& grp : cfg.GetCtxGroupNames()) {
+                bool isCur = (grp == currentGrp);
+                std::wstring glyph = (grp == L"Gelişmiş") ? L"\uE90F" : L"\uE8F1";
+                menu.push_back({(isCur ? L"✓ " : L"   ") + grp, L"", glyph, false, isCur, false, true,
+                                [this, itemId, grp]() {
+                                    auto& c = AppConfig::Instance();
+                                    c.SetCtxItemGroup(itemId, grp);
+                                    c.Save();
+                                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                                }});
+            }
+
+            menu.push_back(DarkMenuItem::Separator());
+            menu.push_back({L"Yeni Grup Oluştur...", L"", L"\uE710", false, false, false, true,
+                            [this, itemId, itemLabel]() {
+                                std::wstring grpName;
+                                std::wstring prompt = L"\"" + itemLabel + L"\" için yeni alt menü grubu adı:";
+                                if (DarkInputDialog::Show(m_hwnd, L"Yeni Menü Grubu", prompt, L"Araçlar", grpName)) {
+                                    while (!grpName.empty() && iswspace(grpName.front())) grpName.erase(grpName.begin());
+                                    while (!grpName.empty() && iswspace(grpName.back())) grpName.pop_back();
+                                    if (!grpName.empty()) {
+                                        auto& c = AppConfig::Instance();
+                                        c.SetCtxItemGroup(itemId, grpName);
+                                        c.Save();
+                                        InvalidateRect(m_hwnd, nullptr, FALSE);
+                                    }
+                                }
+                            }});
+
+            DarkContextMenu::Instance().Show(screenPt, std::move(menu));
+            return;
+        }
+        return;
+    }
+}
+
 LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     auto* self = reinterpret_cast<ControlCenter*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
@@ -1465,12 +2577,13 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     switch (msg) {
     case WM_GETMINMAXINFO: {
         auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
-        mmi->ptMinTrackSize.x = 640;
-        mmi->ptMinTrackSize.y = 480;
+        mmi->ptMinTrackSize.x = 880;
+        mmi->ptMinTrackSize.y = 540;
         return 0;
     }
     case WM_SIZE:
         self->m_d2d.Resize(LOWORD(lParam), HIWORD(lParam));
+        self->UpdateEmbeddedPanels();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_PAINT: {
@@ -1488,7 +2601,18 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        self->m_scrollY -= (delta / 120.0f) * 48.0f;
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        ScreenToClient(hwnd, &pt);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float mx = pt.x / scale;
+        if (mx < kSidebarW) {
+            self->m_sidebarScrollY -= (delta / 120.0f) * 40.0f;
+        } else if (self->m_activeTab != static_cast<int>(TAB_SHORTCUTS) &&
+                   self->m_activeTab != static_cast<int>(TAB_CTX)) {
+            self->m_scrollY -= (delta / 120.0f) * 48.0f;
+        } else {
+            return 0;
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
@@ -1502,7 +2626,7 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
         int hov = -1;
-        if (y >= 74.0f) {
+        if (y >= kHeaderH) {
             for (const auto& z : self->m_zones) {
                 if (PtIn(z.rect, x, y)) { hov = z.id; break; }
             }
@@ -1525,6 +2649,15 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
         self->HandleClick(x, y);
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        ClientToScreen(hwnd, &pt);
+        self->HandleRightClick(x, y, pt);
         return 0;
     }
     case WM_CLOSE:

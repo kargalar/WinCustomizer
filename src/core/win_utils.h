@@ -61,6 +61,15 @@ bool SignOutPC();
 bool RestartPC();
 bool ShutdownPC();
 
+// Explorer & Shell toggles
+bool RestartExplorer();
+bool IsShowHiddenFilesEnabled();
+bool SetShowHiddenFiles(bool show);
+bool IsShowFileExtensionsEnabled();
+bool SetShowFileExtensions(bool show);
+bool IsDesktopIconsVisible();
+bool ToggleDesktopIcons();
+
 // Pickers
 bool PickCustomColor(HWND owner, COLORREF current, COLORREF& outColor);
 bool BrowseForAppFile(HWND owner, std::wstring& outPath);

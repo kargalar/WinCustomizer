@@ -48,6 +48,10 @@ private:
     void HandleClick(float x, float y);
     void HandleRightClick(float x, float y, POINT screenPt);
     void ShowPowerMenu(POINT screenPt);
+    void CancelPinDrag();
+    int HitTestPinDropSlot(float x, float y) const;
+    void DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float iconSz, float maxIconDim,
+                     float labelH, bool hov, bool remHov, bool isDragging);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
@@ -80,6 +84,18 @@ private:
     int m_hoverFooterBtn = -1; // 0=Explorer, 1=Lock, 2=Sleep, 3=Power
     bool m_trackingMouse = false;
 
+    // Drag-to-reorder state for pinned items
+    int m_dragPinCandidate = -1;
+    int m_dragPinIndex = -1;
+    int m_dragTargetPin = -1;
+    bool m_isDraggingPin = false;
+    float m_dragStartX = 0.0f;
+    float m_dragStartY = 0.0f;
+    float m_dragCurX = 0.0f;
+    float m_dragCurY = 0.0f;
+    float m_dragOffsetX = 0.0f;
+    float m_dragOffsetY = 0.0f;
+
     // Cached layout rects
     D2D1_RECT_F m_searchBoxRect{};
     D2D1_RECT_F m_headerBtns[3]{};
@@ -87,6 +103,10 @@ private:
     D2D1_RECT_F m_footerBtns[4]{};
     std::vector<D2D1_RECT_F> m_pinRects;
     std::vector<D2D1_RECT_F> m_pinRemoveRects;
+    int m_pinGridCols = 4;
+    float m_pinGridCardW = 100.0f;
+    float m_pinGridCardH = 84.0f;
+    float m_pinGridGap = 10.0f;
 
     std::function<void()> m_onOpenExplorer;
     std::function<void()> m_onOpenControlCenter;

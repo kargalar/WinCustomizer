@@ -64,6 +64,9 @@ std::vector<int> SplitSizes(int total, int count, int gap) {
 }
 } // namespace
 
+static void OverrideDragCursors(LPCWSTR idc);
+static void RestoreDragCursors();
+
 WindowManager& WindowManager::Instance() {
     static WindowManager inst;
     return inst;
@@ -563,9 +566,10 @@ void WindowManager::QueueAutoPlaceWindow(HWND hwnd) {
     GetCursorPos(&pt);
     HMONITOR cursorMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
 
-    m_pendingAutoPlace[hwnd] = {GetTickCount64() + 70, cursorMon};
-    if (!m_autoPlaceTimerId && m_hostHwnd) {
-        m_autoPlaceTimerId = SetTimer(m_hostHwnd, kWmAutoPlaceTimerId, 45, AutoPlaceTimerProc);
+    // Place immediately (no delay) so the window doesn't flash at its default position first.
+    m_knownWindows.insert(hwnd);
+    if (IsAutoPlaceEligible(hwnd)) {
+        PlaceWindowInNextZone(hwnd, cursorMon);
     }
 }
 
@@ -787,6 +791,18 @@ void WindowManager::BeginAltDrag(HWND hwnd, DragKind kind, POINT pt) {
         m_tempOpacityApplied = true;
     }
 
+    if (kind == DragKind::AltResize) {
+        bool l = m_resizeEdges.left, r = m_resizeEdges.right, tp = m_resizeEdges.top, b = m_resizeEdges.bottom;
+        LPCWSTR cur = IDC_SIZEALL;
+        if ((l && tp) || (r && b)) cur = IDC_SIZENWSE;
+        else if ((r && tp) || (l && b)) cur = IDC_SIZENESW;
+        else if (l || r) cur = IDC_SIZEWE;
+        else if (tp || b) cur = IDC_SIZENS;
+        OverrideDragCursors(cur);
+    } else if (kind == DragKind::AltMove) {
+        OverrideDragCursors(IDC_SIZEALL);
+    }
+
     if (m_hostHwnd) {
         m_dragTimerId = SetTimer(m_hostHwnd, kWmDragTimerId, 8, DragTimerProc);
     }
@@ -836,6 +852,51 @@ void WindowManager::ApplyMagneticSnap(HWND target, RECT& rc, const RECT& workAre
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
+}
+
+// --- Drag cursor helpers (temporarily replace system cursors while Alt-dragging) ---
+static bool g_cursorsOverridden = false;
+static void OverrideDragCursors(LPCWSTR idc) {
+    HCURSOR src = LoadCursorW(nullptr, idc);
+    if (!src) return;
+    static const DWORD ids[] = {32512, 32513, 32649, 32642, 32643, 32644, 32645, 32646, 32648};
+    for (DWORD id : ids) {
+        HCURSOR c = CopyCursor(src);
+        if (c) SetSystemCursor(c, id);
+    }
+    g_cursorsOverridden = true;
+}
+static void RestoreDragCursors() {
+    if (!g_cursorsOverridden) return;
+    g_cursorsOverridden = false;
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+}
+
+void WindowManager::ApplyResizeSnap(HWND target, RECT& rc, const RECT& workArea) const {
+    if (m_snapSuppressedBySpace || !AppConfig::Instance().magneticSnap) return;
+    const int thr = 22;
+    std::vector<int> xs{workArea.left, workArea.right};
+    std::vector<int> ys{workArea.top, workArea.bottom};
+    struct Ctx { const WindowManager* self; HWND target; std::vector<int>* xs; std::vector<int>* ys; };
+    Ctx ctx{this, target, &xs, &ys};
+    EnumWindows([](HWND o, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (o == c->target || IsIconic(o) || !c->self->IsManageableWindow(o)) return TRUE;
+        RECT r = c->self->GetVisualBounds(o);
+        c->xs->push_back(r.left); c->xs->push_back(r.right);
+        c->ys->push_back(r.top);  c->ys->push_back(r.bottom);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    auto snap = [&](LONG& edge, const std::vector<int>& cand) {
+        int best = thr + 1; LONG val = edge;
+        for (int v : cand) { int d = std::abs(edge - v); if (d < best) { best = d; val = v; } }
+        if (best <= thr) edge = val;
+    };
+    if (m_resizeEdges.left)   { snap(rc.left, xs);   if (rc.right - rc.left < kMinWinW) rc.left = rc.right - kMinWinW; }
+    if (m_resizeEdges.right)  { snap(rc.right, xs);  if (rc.right - rc.left < kMinWinW) rc.right = rc.left + kMinWinW; }
+    if (m_resizeEdges.top)    { snap(rc.top, ys);    if (rc.bottom - rc.top < kMinWinH) rc.top = rc.bottom - kMinWinH; }
+    if (m_resizeEdges.bottom) { snap(rc.bottom, ys); if (rc.bottom - rc.top < kMinWinH) rc.bottom = rc.top + kMinWinH; }
 }
 
 void WindowManager::UpdateDragTick() {
@@ -893,6 +954,7 @@ void WindowManager::UpdateDragTick() {
         if (m_resizeEdges.right)  rc.right  = std::max(rc.left + kMinWinW,  m_dragStartRect.right + dx);
         if (m_resizeEdges.top)    rc.top    = std::min(rc.bottom - kMinWinH, m_dragStartRect.top + dy);
         if (m_resizeEdges.bottom) rc.bottom = std::max(rc.top + kMinWinH,   m_dragStartRect.bottom + dy);
+        ApplyResizeSnap(m_dragHwnd, rc, mi.rcWork);
         SetVisualBounds(m_dragHwnd, rc, false);
 
         // Sticky shared-border resize with Shift
@@ -911,6 +973,7 @@ void WindowManager::UpdateDragTick() {
 }
 
 void WindowManager::EndDrag(bool cancel) {
+    RestoreDragCursors();
     if (m_dragTimerId && m_hostHwnd) {
         KillTimer(m_hostHwnd, m_dragTimerId);
         m_dragTimerId = 0;

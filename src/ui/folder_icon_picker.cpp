@@ -158,7 +158,8 @@ void FolderIconPicker::EnsureWindow() {
     if (m_hwnd) {
         Theme::ApplyDarkWindowChrome(m_hwnd, true);
         m_d2d.Attach(m_hwnd);
-        m_searchBgBrush = CreateSolidBrush(Theme::ColorRefSurface);
+        m_searchBgBrush = CreateSolidBrush(Theme::ColorRefInput);
+        m_searchBgFocusBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
 
         float scale = WinUtils::GetDpiScale(m_hwnd);
         m_searchFont = CreateFontW(-WinUtils::Scale(13, scale), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -636,12 +637,8 @@ void FolderIconPicker::Paint() {
 
     // 2. Search bar frame
     m_searchBoxRect = D2D1::RectF(14.0f, kSearchY, sz.width - 14.0f, kSearchY + kSearchH);
-    m_d2d.FillRoundRect(m_searchBoxRect, 8.0f, Theme::BgSurface);
-    m_d2d.StrokeRoundRect(m_searchBoxRect, 8.0f, Theme::BorderAccent, 1.0f);
-    m_d2d.DrawTextStr(L"\uE721",
-                      D2D1::RectF(m_searchBoxRect.left + 8.0f, m_searchBoxRect.top,
-                                  m_searchBoxRect.left + 30.0f, m_searchBoxRect.bottom),
-                      m_d2d.FontIcon(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    bool searchFocused = (m_searchEdit && GetFocus() == m_searchEdit);
+    m_d2d.DrawTextField(m_searchBoxRect, searchFocused, false, 8.0f, L"\uE721");
 
     // 3. Category Tabs
     const wchar_t* tabLabels[5] = {L"Tümü", L"Klasörler", L"Emojiler", L"Programlar", L"Simgeler"};
@@ -920,21 +917,30 @@ LRESULT CALLBACK FolderIconPicker::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     }
     case WM_CTLCOLOREDIT: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
+        bool focused = (self->m_searchEdit && GetFocus() == self->m_searchEdit);
         SetTextColor(hdc, Theme::ColorRefText);
-        SetBkColor(hdc, Theme::ColorRefSurface);
-        return reinterpret_cast<LRESULT>(self->m_searchBgBrush);
+        SetBkColor(hdc, focused ? Theme::ColorRefInputFocus : Theme::ColorRefInput);
+        return reinterpret_cast<LRESULT>(focused ? self->m_searchBgFocusBrush : self->m_searchBgBrush);
     }
     case WM_COMMAND: {
-        if (HIWORD(wParam) == EN_CHANGE && reinterpret_cast<HWND>(lParam) == self->m_searchEdit) {
-            int len = GetWindowTextLengthW(self->m_searchEdit);
-            std::wstring val(len, L'\0');
-            GetWindowTextW(self->m_searchEdit, val.data(), len + 1);
-            if (val != self->m_searchQuery) {
-                self->m_searchQuery = std::move(val);
-                self->ApplyFilter();
+        int code = HIWORD(wParam);
+        if (reinterpret_cast<HWND>(lParam) == self->m_searchEdit) {
+            if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                InvalidateRect(self->m_searchEdit, nullptr, TRUE);
                 InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             }
-            return 0;
+            if (code == EN_CHANGE) {
+                int len = GetWindowTextLengthW(self->m_searchEdit);
+                std::wstring val(len, L'\0');
+                GetWindowTextW(self->m_searchEdit, val.data(), len + 1);
+                if (val != self->m_searchQuery) {
+                    self->m_searchQuery = std::move(val);
+                    self->ApplyFilter();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+                return 0;
+            }
         }
         break;
     }

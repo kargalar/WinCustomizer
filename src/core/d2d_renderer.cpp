@@ -201,6 +201,53 @@ void D2DRenderer::DrawButton(const D2D1_RECT_F& r, const std::wstring& label, bo
     DrawTextStr(label, r, m_fmtBody.Get(), fg, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
+void D2DRenderer::DrawTextField(const D2D1_RECT_F& r, bool focused, bool hovered,
+                                float radius, const wchar_t* leadingIcon) {
+    if (!m_rt || !m_brush) return;
+
+    D2D1_COLOR_F bg = focused
+        ? Theme::BgInputFocus
+        : (hovered ? Theme::BgInputHover : Theme::BgInput);
+
+    // Subtle outer accent halo when focused
+    if (focused) {
+        D2D1_RECT_F glowR = D2D1::RectF(r.left - 1.5f, r.top - 1.5f, r.right + 1.5f, r.bottom + 1.5f);
+        D2D1_COLOR_F glowClr = {Theme::Accent.r, Theme::Accent.g, Theme::Accent.b, 0.14f};
+        StrokeRoundRect(glowR, radius + 1.5f, glowClr, 2.5f);
+    }
+
+    FillRoundRect(r, radius, bg);
+
+    D2D1_COLOR_F borderClr = focused
+        ? Theme::BorderAccent
+        : (hovered ? Theme::BorderHover : Theme::BorderSubtle);
+    StrokeRoundRect(r, radius, borderClr, 1.0f);
+
+    // Fluent-style bottom elevation / accent indicator line
+    float inset = (radius * 0.65f > 4.0f) ? (radius * 0.65f) : 4.0f;
+    if (r.right - r.left > inset * 2.0f + 4.0f) {
+        if (focused) {
+            D2D1_RECT_F barR = D2D1::RectF(r.left + inset, r.bottom - 2.0f, r.right - inset, r.bottom);
+            FillRoundRect(barR, 1.0f, Theme::Accent);
+        } else {
+            D2D1_COLOR_F bottomClr = hovered
+                ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.24f)
+                : D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.13f);
+            DrawLine(r.left + inset, r.bottom - 0.5f, r.right - inset, r.bottom - 0.5f, bottomClr, 1.0f);
+        }
+    }
+
+    if (leadingIcon && *leadingIcon) {
+        D2D1_COLOR_F iconClr = focused
+            ? Theme::AccentHover
+            : (hovered ? Theme::TextPrimary : Theme::TextSecondary);
+        DrawTextStr(leadingIcon,
+                    D2D1::RectF(r.left + 8.0f, r.top, r.left + 30.0f, r.bottom),
+                    m_fmtIcon.Get(), iconClr,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+}
+
 void D2DRenderer::DrawFolderGlyph(float x, float y, float size, const D2D1_COLOR_F& color) {
     if (!m_rt || !m_brush) return;
     // Tab top-left

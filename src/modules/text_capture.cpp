@@ -114,6 +114,179 @@ TextCapture& TextCapture::Instance() {
 
 void TextCapture::Initialize(HWND hostHwnd) {
     m_hostHwnd = hostHwnd;
+    ReloadShortcut();
+}
+
+void TextCapture::ReloadShortcut() {
+    const auto& cfg = AppConfig::Instance();
+    m_shortcutTrigger = {};
+    m_shortcutValid = false;
+    if (cfg.textCaptureShortcut.empty()) return;
+
+    m_shortcutTrigger.isTextTrigger = false;
+    m_shortcutTrigger.trigger = cfg.textCaptureShortcut;
+    ShortcutManager::ParseTrigger(m_shortcutTrigger);
+    m_shortcutValid = (m_shortcutTrigger.vk != 0);
+}
+
+bool TextCapture::MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const {
+    if (!m_shortcutValid || !AppConfig::Instance().textCaptureEnabled) return false;
+    bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+    if (!isDown) return false;
+    if (m_shortcutTrigger.vk >= 0x1001) return false;
+    if (m_shortcutTrigger.vk == VK_LBUTTON || m_shortcutTrigger.vk == VK_RBUTTON ||
+        m_shortcutTrigger.vk == VK_MBUTTON || m_shortcutTrigger.vk == VK_XBUTTON1 ||
+        m_shortcutTrigger.vk == VK_XBUTTON2) {
+        return false;
+    }
+    if (kb.vkCode != m_shortcutTrigger.vk) return false;
+
+    bool altHeld   = ((kb.flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+    bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool winHeld   = winKeyDown ||
+                     ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
+            altHeld == m_shortcutTrigger.modAlt &&
+            shiftHeld == m_shortcutTrigger.modShift &&
+            winHeld == m_shortcutTrigger.modWin);
+}
+
+bool TextCapture::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const {
+    if (!m_shortcutValid || !AppConfig::Instance().textCaptureEnabled) return false;
+    UINT vk = 0;
+    if (wParam == WM_LBUTTONDOWN) vk = VK_LBUTTON;
+    else if (wParam == WM_RBUTTONDOWN) vk = VK_RBUTTON;
+    else if (wParam == WM_MBUTTONDOWN) vk = VK_MBUTTON;
+    else if (wParam == WM_XBUTTONDOWN) {
+        WORD xb = HIWORD(info.mouseData);
+        if (xb == XBUTTON1) vk = VK_XBUTTON1;
+        else if (xb == XBUTTON2) vk = VK_XBUTTON2;
+    } else if (wParam == WM_MOUSEWHEEL) {
+        short delta = static_cast<short>(HIWORD(info.mouseData));
+        if (delta > 0) vk = VK_MOUSE_WHEEL_UP;
+        else if (delta < 0) vk = VK_MOUSE_WHEEL_DOWN;
+    }
+    if (vk == 0) return false;
+    if (m_shortcutTrigger.vk == VK_MOUSE_WHEEL_ANY) {
+        if (vk != VK_MOUSE_WHEEL_UP && vk != VK_MOUSE_WHEEL_DOWN) return false;
+    } else if (vk != m_shortcutTrigger.vk) {
+        return false;
+    }
+
+    bool altHeld   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool winHeld   = winKeyDown ||
+                     ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
+            altHeld == m_shortcutTrigger.modAlt &&
+            shiftHeld == m_shortcutTrigger.modShift &&
+            winHeld == m_shortcutTrigger.modWin);
+}
+
+HCURSOR TextCapture::EnsureCaptureCursor() {
+    if (m_captureCursor) return m_captureCursor;
+
+    constexpr int kSize = 32;
+    constexpr int kCenter = 16;
+
+    // 0 = transparent, 1 = dark outline, 2 = white fill
+    uint8_t grid[kSize][kSize]{};
+    auto setPx = [&](int x, int y, uint8_t val) {
+        if (x >= 0 && x < kSize && y >= 0 && y < kSize) {
+            if (val > grid[y][x]) grid[y][x] = val;
+        }
+    };
+    auto drawOutlinedLine = [&](int x0, int y0, int x1, int y1) {
+        int dx = (x1 > x0) ? 1 : ((x1 < x0) ? -1 : 0);
+        int dy = (y1 > y0) ? 1 : ((y1 < y0) ? -1 : 0);
+        int x = x0, y = y0;
+        while (true) {
+            setPx(x, y, 2);
+            for (int oy = -1; oy <= 1; ++oy) {
+                for (int ox = -1; ox <= 1; ++ox) {
+                    if (ox != 0 || oy != 0) setPx(x + ox, y + oy, 1);
+                }
+            }
+            if (x == x1 && y == y1) break;
+            x += dx;
+            y += dy;
+        }
+    };
+
+    // Precision crosshair arms with a crisp open center gap
+    drawOutlinedLine(kCenter, 4, kCenter, kCenter - 4);
+    drawOutlinedLine(kCenter, kCenter + 4, kCenter, kSize - 5);
+    drawOutlinedLine(4, kCenter, kCenter - 4, kCenter);
+    drawOutlinedLine(kCenter + 4, kCenter, kSize - 5, kCenter);
+
+    // Subtle corner scan brackets (signals OCR / text capture mode)
+    drawOutlinedLine(7, 7, 10, 7);
+    drawOutlinedLine(7, 7, 7, 10);
+    drawOutlinedLine(kSize - 8, 7, kSize - 11, 7);
+    drawOutlinedLine(kSize - 8, 7, kSize - 8, 10);
+    drawOutlinedLine(7, kSize - 8, 10, kSize - 8);
+    drawOutlinedLine(7, kSize - 8, 7, kSize - 11);
+    drawOutlinedLine(kSize - 8, kSize - 8, kSize - 11, kSize - 8);
+    drawOutlinedLine(kSize - 8, kSize - 8, kSize - 8, kSize - 11);
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(BITMAPV5HEADER);
+    bi.bV5Width = kSize;
+    bi.bV5Height = -kSize; // top-down
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask   = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask  = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+
+    uint32_t* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP hColor = CreateDIBSection(hdc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS,
+                                      reinterpret_cast<void**>(&bits), nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+
+    if (hColor && bits) {
+        std::vector<uint8_t> maskBits(static_cast<size_t>(kSize * (kSize / 8)), 0xFF);
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                uint8_t v = grid[y][x];
+                uint32_t argb = 0x00000000;
+                if (v == 1) argb = 0xFF101010;      // dark outline
+                else if (v == 2) argb = 0xFFFFFFFF; // crisp white
+                bits[y * kSize + x] = argb;
+                if (v != 0) {
+                    maskBits[y * (kSize / 8) + (x / 8)] &= static_cast<uint8_t>(~(0x80 >> (x % 8)));
+                }
+            }
+        }
+        HBITMAP hMask = CreateBitmap(kSize, kSize, 1, 1, maskBits.data());
+        if (hMask) {
+            ICONINFO ii{};
+            ii.fIcon = FALSE;
+            ii.xHotspot = kCenter;
+            ii.yHotspot = kCenter;
+            ii.hbmMask = hMask;
+            ii.hbmColor = hColor;
+            m_captureCursor = static_cast<HCURSOR>(CreateIconIndirect(&ii));
+            m_ownsCaptureCursor = (m_captureCursor != nullptr);
+            DeleteObject(hMask);
+        }
+        DeleteObject(hColor);
+    }
+
+    if (!m_captureCursor) {
+        m_captureCursor = LoadCursorW(nullptr, IDC_CROSS);
+        m_ownsCaptureCursor = false;
+    }
+    return m_captureCursor;
 }
 
 void TextCapture::Shutdown() {
@@ -124,6 +297,11 @@ void TextCapture::Shutdown() {
     }
     if (m_hintFont) { DeleteObject(m_hintFont); m_hintFont = nullptr; }
     if (m_dimFont)  { DeleteObject(m_dimFont);  m_dimFont  = nullptr; }
+    if (m_captureCursor && m_ownsCaptureCursor) {
+        DestroyCursor(m_captureCursor);
+    }
+    m_captureCursor = nullptr;
+    m_ownsCaptureCursor = false;
 }
 
 const std::vector<OcrLanguageInfo>& TextCapture::GetAvailableLanguages() {
@@ -295,12 +473,14 @@ void TextCapture::CreateOverlayWindow() {
                                 CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Consolas");
     }
 
+    HCURSOR cur = EnsureCaptureCursor();
+
     if (!m_overlayHwnd || !IsWindow(m_overlayHwnd)) {
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = OverlayWndProc;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_CROSS);
+        wc.hCursor = cur;
         wc.lpszClassName = kOverlayClassName;
         RegisterClassExW(&wc);
 
@@ -318,6 +498,8 @@ void TextCapture::CreateOverlayWindow() {
         SetForegroundWindow(m_overlayHwnd);
         SetFocus(m_overlayHwnd);
         SetCapture(m_overlayHwnd);
+        // Immediately update the cursor even before the first mouse move
+        SetCursor(cur);
         InvalidateRect(m_overlayHwnd, nullptr, FALSE);
         UpdateWindow(m_overlayHwnd);
     }
@@ -627,7 +809,7 @@ LRESULT CALLBACK TextCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
 
     switch (msg) {
     case WM_SETCURSOR:
-        SetCursor(LoadCursorW(nullptr, IDC_CROSS));
+        SetCursor(self->EnsureCaptureCursor());
         return TRUE;
 
     case WM_LBUTTONDOWN:
@@ -635,10 +817,12 @@ LRESULT CALLBACK TextCapture::OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam,
         self->m_dragStart.x = static_cast<short>(LOWORD(lParam));
         self->m_dragStart.y = static_cast<short>(HIWORD(lParam));
         self->m_dragCurrent = self->m_dragStart;
+        SetCursor(self->EnsureCaptureCursor());
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
 
     case WM_MOUSEMOVE:
+        SetCursor(self->EnsureCaptureCursor());
         if (self->m_dragging) {
             self->m_dragCurrent.x = static_cast<short>(LOWORD(lParam));
             self->m_dragCurrent.y = static_cast<short>(HIWORD(lParam));

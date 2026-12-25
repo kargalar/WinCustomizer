@@ -1,9 +1,10 @@
-#include "ui/media_flyout.h"
+﻿#include "ui/media_flyout.h"
 #include "core/config.h"
 #include "core/system_media.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
 #include <algorithm>
+#include <dwmapi.h>
 
 namespace {
 constexpr UINT_PTR kTimerOsdAutoHide   = 5101;
@@ -41,7 +42,7 @@ void MediaFlyout::EnsureOsdWindow() {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"WinCustomizer_MediaFlyout";
-    wc.style = CS_DROPSHADOW;
+    wc.style = 0;
     RegisterClassExW(&wc);
 
     m_hwnd = CreateWindowExW(
@@ -53,6 +54,7 @@ void MediaFlyout::EnsureOsdWindow() {
 
     if (m_hwnd) {
         Theme::ApplyDarkWindowChrome(m_hwnd, true);
+        { DWORD none = 0xFFFFFFFE; DwmSetWindowAttribute(m_hwnd, 34, &none, sizeof(none)); }
         m_d2d.Attach(m_hwnd);
     }
 }
@@ -90,12 +92,14 @@ void MediaFlyout::ShowVolume() {
     m_volume = SystemMedia::GetVolumePercent();
     m_muted = SystemMedia::IsMuted();
     PresentOsd(FlyoutMode::Volume);
+    ShowMediaIfActive();
 }
 
 void MediaFlyout::ShowBrightness() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
     m_brightness = SystemMedia::GetBrightnessPercent();
     PresentOsd(FlyoutMode::Brightness);
+    ShowMediaIfActive();
 }
 
 void MediaFlyout::ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph) {
@@ -110,8 +114,6 @@ void MediaFlyout::PaintOsd() {
     auto* rt = m_d2d.Target();
     D2D1_SIZE_F sz = rt->GetSize();
     rt->Clear(Theme::BgMenu);
-
-    m_d2d.StrokeRoundRect(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), 11.0f, Theme::BorderAccent, 1.2f);
 
     if (m_mode == FlyoutMode::Toast) {
         D2D1_RECT_F badge = D2D1::RectF(16.0f, 17.0f, 56.0f, 57.0f);
@@ -251,7 +253,7 @@ void MediaFlyout::EnsureMediaWindow() {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"WinCustomizer_ActiveMediaFlyout";
-    wc.style = CS_DROPSHADOW;
+    wc.style = 0;
     RegisterClassExW(&wc);
 
     m_mediaHwnd = CreateWindowExW(
@@ -263,6 +265,7 @@ void MediaFlyout::EnsureMediaWindow() {
 
     if (m_mediaHwnd) {
         Theme::ApplyDarkWindowChrome(m_mediaHwnd, true);
+        { DWORD none = 0xFFFFFFFE; DwmSetWindowAttribute(m_mediaHwnd, 34, &none, sizeof(none)); }
         m_mediaD2d.Attach(m_mediaHwnd);
     }
 }
@@ -316,6 +319,11 @@ void MediaFlyout::ResetMediaAutoHideTimer() {
     if (m_mediaHwnd) SetTimer(m_mediaHwnd, kTimerMediaAutoHide, 3400, nullptr);
 }
 
+void MediaFlyout::ShowMediaIfActive() {
+    RefreshMediaState();
+    if (m_mediaInfo.hasMedia) PresentMedia();
+}
+
 void MediaFlyout::ShowMedia() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
     RefreshMediaState();
@@ -339,8 +347,6 @@ void MediaFlyout::PaintMedia() {
     auto* rt = m_mediaD2d.Target();
     D2D1_SIZE_F sz = rt->GetSize();
     rt->Clear(Theme::BgMenu);
-
-    m_mediaD2d.StrokeRoundRect(D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f), 12.0f, Theme::BorderAccent, 1.2f);
 
     // LEFT: Cover Art (68x68 rounded square with center-crop)
     D2D1_RECT_F artRect = D2D1::RectF(12.0f, 12.0f, 80.0f, 80.0f);
@@ -366,7 +372,7 @@ void MediaFlyout::PaintMedia() {
                 rt->FillRoundedRectangle(D2D1::RoundedRect(artRect, 8.0f, 8.0f), bmpBrush.Get());
             }
         }
-        m_mediaD2d.StrokeRoundRect(artRect, 8.0f, Theme::BorderSubtle, 1.0f);
+        
     } else {
         m_mediaD2d.FillRoundRect(artRect, 8.0f, Theme::AccentSoft);
         m_mediaD2d.DrawTextStr(L"\uE8D6", artRect, m_mediaD2d.FontIconLarge(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -500,3 +506,5 @@ LRESULT CALLBACK MediaFlyout::MediaWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
+
+

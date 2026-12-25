@@ -1,4 +1,5 @@
 #pragma once
+#include "core/config.h"
 #include "core/d2d_renderer.h"
 #include <functional>
 #include <map>
@@ -16,8 +17,26 @@ public:
     void RefreshTheme();
     bool IsActive() const { return m_active; }
 
+    struct TrayAppSummary {
+        std::wstring key;
+        std::wstring name;
+        std::wstring group;
+        bool isPromoted = false;
+    };
+    std::vector<std::wstring> GetTrayGroupNames();
+    std::vector<TrayAppSummary> GetTrayAppSummaries();
+    bool AddTrayGroup(const std::wstring& name);
+    bool RenameTrayGroup(const std::wstring& oldName, const std::wstring& newName);
+    void DeleteTrayGroup(const std::wstring& name);
+    void MoveTrayGroup(const std::wstring& name, int delta);
+    void SetTrayAppGroupByKey(const std::wstring& key, const std::wstring& group);
+
     static const wchar_t* WheelActionName(int idx);
     static const wchar_t* ClickActionName(int idx);
+    static const wchar_t* ZoneName(TaskbarZone z);
+    static const wchar_t* GestureName(TaskbarGesture g);
+    static const wchar_t* ActionName(TaskbarActionType a);
+    static std::wstring FormatBindingLabel(const TaskbarActionBinding& b);
 
 private:
     CustomTaskbar() = default;
@@ -73,12 +92,22 @@ private:
     void ApplyWindowAppearance();
     void RegisterAppBar();
     void UnregisterAppBar();
+    void UpdateFullscreenState();
+    void AutoHideTick();
     void RefreshRunningApps();
     void RefreshSystemTrayIcons();
     void RefreshResourceStats();
     void ShutdownGpuMonitor();
     void LoadTrayPinOverrides();
     void SaveTrayPinOverrides() const;
+    void LoadTrayOrder();
+    void LoadTrayGroups();
+    void SaveTrayGroups() const;
+    std::wstring GetTrayGroup(const TrayAppIcon& app) const;
+    void SetTrayAppGroup(const TrayAppIcon& app, const std::wstring& group);
+    void ShowTrayGroupMenu(const TrayAppIcon& app, POINT screenPt);
+    void SaveTrayOrder() const;
+    void ReorderTrayApp(const TrayAppIcon& dragged, const TrayAppIcon& target);
     void SetTrayAppPinned(const TrayAppIcon& app, bool pinned);
     std::wstring MakeTrayAppKey(const TrayAppIcon& app) const;
     void ActivateTrayApp(const TrayAppIcon& app);
@@ -104,10 +133,16 @@ private:
     void ClearIconCache();
 
     void Paint();
-    void HandleLeftClick(float x, float y);
-    void HandleMiddleClick(float x, float y);
+    TaskbarZone GetZoneForX(float x) const;
+    bool IsPointOnTaskbarItem(float x, float y) const;
+    bool ExecuteTaskbarAction(const TaskbarActionBinding& binding, POINT screenPt);
+    void ShowClockContextMenu(POINT screenPt);
+    void ShowEmptyAreaContextMenu(POINT screenPt);
+    void HandleLeftClick(float x, float y, POINT screenPt);
+    void HandleDoubleClick(float x, float y, POINT screenPt);
+    void HandleMiddleClick(float x, float y, POINT screenPt);
     void HandleRightClick(float x, float y, POINT screenPt);
-    void HandleMouseWheel(float x, int delta);
+    void HandleMouseWheel(float x, int delta, POINT screenPt);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK OverflowWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -122,12 +157,20 @@ private:
     D2DRenderer m_overflowD2d;
     bool m_active = false;
     bool m_appBarRegistered = false;
+    bool m_fullscreenHidden = false;
+    bool m_autoHideShown = true;
+    DWORD m_autoHideLeaveTick = 0;
 
     std::vector<RunningApp> m_apps;
     std::vector<TrayAppIcon> m_trayApps;
     std::vector<TrayAppIcon> m_overflowApps;
     std::vector<LiveTrayIcon> m_liveTrayIcons;
     std::map<std::wstring, bool> m_trayPinOverrides;
+    std::vector<std::wstring> m_trayOrder;
+    std::vector<std::wstring> m_trayGroupNames;
+    std::map<std::wstring, std::wstring> m_trayGroups; // app key -> group name
+    bool m_trayGroupsLoaded = false;
+    std::vector<std::pair<std::wstring, D2D1_RECT_F>> m_overflowHeaders;
     std::map<HICON, ComPtr<ID2D1Bitmap>> m_iconCache;
     std::map<HICON, ComPtr<ID2D1Bitmap>> m_overflowIconCache;
     std::map<std::wstring, HICON> m_exeIconHandles;
@@ -168,6 +211,7 @@ private:
     // Overflow popup & drag-and-drop state
     int m_overflowHoverIdx = -1;
     bool m_overflowTrackingMouse = false;
+    bool m_overflowContextMenuOpen = false;
     bool m_dragPending = false;
     bool m_dragActive = false;
     bool m_dragFromOverflow = false;
@@ -183,7 +227,10 @@ private:
     D2D1_RECT_F m_trayBtns[4]{};
     D2D1_RECT_F m_clockRect{};
     D2D1_RECT_F m_statsRect{};
+    float m_leftZoneEndX = 0.0f;
     float m_rightZoneStartX = 0.0f;
+    float m_barWidthDip = 0.0f;
+    bool m_ignoreNextLButtonUp = false;
 
     std::function<void()> m_onStart;
     std::function<void()> m_onExplorer;

@@ -277,6 +277,7 @@ std::wstring ClipboardHistory::GetImagesDir() const {
 void ClipboardHistory::Initialize(HWND hostHwnd) {
     m_hostHwnd = hostHwnd;
     LoadHistory();
+    ReloadShortcut();
     ApplyConfig();
 }
 
@@ -301,9 +302,14 @@ void ClipboardHistory::Shutdown() {
         DeleteObject(m_searchBgBrush);
         m_searchBgBrush = nullptr;
     }
+    if (m_searchBgFocusBrush) {
+        DeleteObject(m_searchBgFocusBrush);
+        m_searchBgFocusBrush = nullptr;
+    }
 }
 
 void ClipboardHistory::ApplyConfig() {
+    ReloadShortcut();
     const auto& cfg = AppConfig::Instance();
     if (cfg.clipboardEnabled && !m_listening && m_hostHwnd) {
         if (AddClipboardFormatListener(m_hostHwnd)) {
@@ -325,6 +331,78 @@ void ClipboardHistory::RefreshTheme() {
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
+}
+
+void ClipboardHistory::ReloadShortcut() {
+    const auto& cfg = AppConfig::Instance();
+    m_shortcutTrigger = {};
+    m_shortcutValid = false;
+    if (cfg.clipboardShortcut.empty()) return;
+
+    m_shortcutTrigger.isTextTrigger = false;
+    m_shortcutTrigger.trigger = cfg.clipboardShortcut;
+    ShortcutManager::ParseTrigger(m_shortcutTrigger);
+    m_shortcutValid = (m_shortcutTrigger.vk != 0);
+}
+
+bool ClipboardHistory::MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const {
+    if (!m_shortcutValid || !AppConfig::Instance().clipboardEnabled) return false;
+    bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+    if (!isDown) return false;
+    if (m_shortcutTrigger.vk >= 0x1001) return false;
+    if (m_shortcutTrigger.vk == VK_LBUTTON || m_shortcutTrigger.vk == VK_RBUTTON ||
+        m_shortcutTrigger.vk == VK_MBUTTON || m_shortcutTrigger.vk == VK_XBUTTON1 ||
+        m_shortcutTrigger.vk == VK_XBUTTON2) {
+        return false;
+    }
+    if (kb.vkCode != m_shortcutTrigger.vk) return false;
+
+    bool altHeld   = ((kb.flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+    bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool winHeld   = winKeyDown ||
+                     ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
+            altHeld == m_shortcutTrigger.modAlt &&
+            shiftHeld == m_shortcutTrigger.modShift &&
+            winHeld == m_shortcutTrigger.modWin);
+}
+
+bool ClipboardHistory::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const {
+    if (!m_shortcutValid || !AppConfig::Instance().clipboardEnabled) return false;
+    UINT vk = 0;
+    if (wParam == WM_LBUTTONDOWN) vk = VK_LBUTTON;
+    else if (wParam == WM_RBUTTONDOWN) vk = VK_RBUTTON;
+    else if (wParam == WM_MBUTTONDOWN) vk = VK_MBUTTON;
+    else if (wParam == WM_XBUTTONDOWN) {
+        WORD xb = HIWORD(info.mouseData);
+        if (xb == XBUTTON1) vk = VK_XBUTTON1;
+        else if (xb == XBUTTON2) vk = VK_XBUTTON2;
+    } else if (wParam == WM_MOUSEWHEEL) {
+        short delta = static_cast<short>(HIWORD(info.mouseData));
+        if (delta > 0) vk = VK_MOUSE_WHEEL_UP;
+        else if (delta < 0) vk = VK_MOUSE_WHEEL_DOWN;
+    }
+    if (vk == 0) return false;
+    if (m_shortcutTrigger.vk == VK_MOUSE_WHEEL_ANY) {
+        if (vk != VK_MOUSE_WHEEL_UP && vk != VK_MOUSE_WHEEL_DOWN) return false;
+    } else if (vk != m_shortcutTrigger.vk) {
+        return false;
+    }
+
+    bool altHeld   = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool winHeld   = winKeyDown ||
+                     ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+
+    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
+            altHeld == m_shortcutTrigger.modAlt &&
+            shiftHeld == m_shortcutTrigger.modShift &&
+            winHeld == m_shortcutTrigger.modWin);
 }
 
 void ClipboardHistory::OnClipboardUpdate() {
@@ -759,7 +837,8 @@ void ClipboardHistory::EnsureWindow() {
         m_d2d.Attach(m_hwnd);
         EnsurePreviewFont();
 
-        m_searchBgBrush = CreateSolidBrush(RGB(26, 26, 26));
+        m_searchBgBrush = CreateSolidBrush(Theme::ColorRefInput);
+        m_searchBgFocusBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
         m_searchEdit = CreateWindowExW(
             0, L"EDIT", L"",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
@@ -791,12 +870,10 @@ void ClipboardHistory::UpdateWindowBounds() {
     int pxH = WinUtils::Scale(static_cast<int>(kPopupH), scale);
     int margin = WinUtils::Scale(12, scale);
 
-    // Open near cursor, clamped neatly inside monitor work area
-    int x = pt.x - pxW / 2;
-    int y = pt.y + WinUtils::Scale(16, scale);
-    if (y + pxH > mi.rcWork.bottom - margin) {
-        y = pt.y - pxH - WinUtils::Scale(12, scale);
-    }
+    // Always open at bottom center of the active monitor's work area
+    int workW = mi.rcWork.right - mi.rcWork.left;
+    int x = mi.rcWork.left + (workW - pxW) / 2;
+    int y = mi.rcWork.bottom - pxH - margin;
     x = std::clamp(x, static_cast<int>(mi.rcWork.left) + margin,
                    std::max<int>(mi.rcWork.left + margin, mi.rcWork.right - pxW - margin));
     y = std::clamp(y, static_cast<int>(mi.rcWork.top) + margin,
@@ -910,10 +987,8 @@ void ClipboardHistory::Paint() {
     {
         float sy = kHeaderH + 2.0f;
         m_searchBoxRect = D2D1::RectF(pad, sy, sz.width - pad, sy + 34.0f);
-        m_d2d.FillRoundRect(m_searchBoxRect, 8.0f, Theme::BgElevated);
-        m_d2d.StrokeRoundRect(m_searchBoxRect, 8.0f, Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(L"\uE721", D2D1::RectF(pad + 8.0f, sy, pad + 30.0f, sy + 34.0f),
-                          m_d2d.FontIcon(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool focused = (m_searchEdit && GetFocus() == m_searchEdit);
+        m_d2d.DrawTextField(m_searchBoxRect, focused, false, 8.0f, L"\uE721");
     }
 
     // FILTER TABS (Tümü / Sabitli)
@@ -1298,22 +1373,30 @@ LRESULT CALLBACK ClipboardHistory::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         return 0;
     case WM_CTLCOLOREDIT: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(hdc, RGB(245, 245, 245));
-        SetBkColor(hdc, RGB(26, 26, 26));
-        return reinterpret_cast<LRESULT>(self->m_searchBgBrush);
+        bool focused = (self->m_searchEdit && GetFocus() == self->m_searchEdit);
+        SetTextColor(hdc, Theme::ColorRefText);
+        SetBkColor(hdc, focused ? Theme::ColorRefInputFocus : Theme::ColorRefInput);
+        return reinterpret_cast<LRESULT>(focused ? self->m_searchBgFocusBrush : self->m_searchBgBrush);
     }
-    case WM_COMMAND:
-        if (HIWORD(wParam) == EN_CHANGE && reinterpret_cast<HWND>(lParam) == self->m_searchEdit) {
-            int len = GetWindowTextLengthW(self->m_searchEdit);
-            std::wstring q(static_cast<size_t>(len), L'\0');
-            if (len > 0) GetWindowTextW(self->m_searchEdit, q.data(), len + 1);
-            self->m_searchQuery = std::move(q);
-            self->m_scrollY = 0.0f;
-            self->m_selectedIdx = 0;
-            self->RebuildFiltered();
-            InvalidateRect(hwnd, nullptr, FALSE);
+    case WM_COMMAND: {
+        int code = HIWORD(wParam);
+        if (reinterpret_cast<HWND>(lParam) == self->m_searchEdit) {
+            if (code == EN_SETFOCUS || code == EN_KILLFOCUS) {
+                InvalidateRect(self->m_searchEdit, nullptr, TRUE);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (code == EN_CHANGE) {
+                int len = GetWindowTextLengthW(self->m_searchEdit);
+                std::wstring q(static_cast<size_t>(len), L'\0');
+                if (len > 0) GetWindowTextW(self->m_searchEdit, q.data(), len + 1);
+                self->m_searchQuery = std::move(q);
+                self->m_scrollY = 0.0f;
+                self->m_selectedIdx = 0;
+                self->RebuildFiltered();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);

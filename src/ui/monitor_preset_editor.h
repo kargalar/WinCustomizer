@@ -24,7 +24,7 @@ private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     struct ClickZone {
-        int kind = 0; // 1=Refresh, 2=ApplyDraft, 3=SaveDraft, 4=SaveCurrent, 10=MonToggle, 11=MonPrimary, 20=PresetApply, 21=PresetHotkey, 22=PresetDelete
+        int kind = 0; // 1=Refresh, 2=ApplyDraft, 3=SaveDraft, 4=SaveCurrent, 10=MonToggle, 11=MonPrimary, 12=MonRefreshRate, 20=PresetApply, 21=PresetHotkey, 22=PresetDelete
         int index = -1;
         D2D1_RECT_F rect{};
     };

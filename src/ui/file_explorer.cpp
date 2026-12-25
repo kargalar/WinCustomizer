@@ -17,8 +17,8 @@
 namespace {
 constexpr UINT WM_APP_FOLDER_SIZE_READY = WM_APP + 210;
 constexpr UINT WM_APP_MEDIA_META_READY  = WM_APP + 211;
+constexpr UINT_PTR kMarqueeScrollTimerId = 101;
 
-constexpr float kTabBarH    = 38.0f;
 constexpr float kToolBarH   = 44.0f;
 constexpr float kHeaderH    = 30.0f;
 constexpr float kStatusH    = 28.0f;
@@ -29,6 +29,14 @@ constexpr float kGridGap    = 10.0f;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+bool StartsWithIgnoreCase(const std::wstring& text, const std::wstring& prefix) {
+    if (prefix.empty() || text.size() < prefix.size()) return false;
+    return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE,
+                           text.c_str(), static_cast<int>(prefix.size()),
+                           prefix.c_str(), static_cast<int>(prefix.size()),
+                           nullptr, nullptr, 0) == CSTR_EQUAL;
 }
 
 std::wstring ToLower(const std::wstring& s) {
@@ -314,9 +322,11 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     if (!m_hwnd) return false;
 
     Theme::ApplyDarkWindowChrome(m_hwnd, false);
+    SetWindowPos(m_hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     DragAcceptFiles(m_hwnd, TRUE);
     m_d2d.Attach(m_hwnd);
-    m_editBgBrush = CreateSolidBrush(Theme::ColorRefSurface);
+    m_editBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
     m_sidebarW = static_cast<float>(std::clamp(AppConfig::Instance().explorerSidebarWidth, 140, 420));
 
     LoadDrivesAndQuickAccess();
@@ -330,7 +340,7 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
         if (target.empty()) target = L"C:\\";
     }
 
-    OpenNewTab(target);
+    Navigate(target, true);
     ShowWindow(m_hwnd, SW_SHOW);
     SetForegroundWindow(m_hwnd);
     InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -504,34 +514,15 @@ void ExplorerWindow::ReloadQuickAccess() {
     Invalidate();
 }
 
-void ExplorerWindow::OpenNewTab(const std::wstring& path) {
-    ExplorerTab tab;
-    m_tabs.push_back(std::move(tab));
-    m_activeTab = static_cast<int>(m_tabs.size()) - 1;
-    NavigateTab(m_activeTab, path, true);
-}
-
-void ExplorerWindow::CloseTab(int tabIdx) {
-    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.size())) return;
-    if (m_tabs.size() == 1) {
-        DestroyWindow(m_hwnd);
-        return;
-    }
-    m_tabs.erase(m_tabs.begin() + tabIdx);
-    if (m_activeTab >= static_cast<int>(m_tabs.size())) {
-        m_activeTab = static_cast<int>(m_tabs.size()) - 1;
-    }
-    StartAsyncFolderSizes(m_activeTab);
-    StartAsyncMediaMeta(m_activeTab);
-    Invalidate();
-}
-
-void ExplorerWindow::NavigateTab(int tabIdx, const std::wstring& path, bool pushHistory) {
-    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.size())) return;
+void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     std::wstring clean = CleanPath(path);
     if (!WinUtils::IsDirectory(clean)) return;
 
-    auto& tab = m_tabs[tabIdx];
+    m_typeAheadQuery.clear();
+    m_typeAheadLastTick = 0;
+    if (m_isMarquee) EndMarqueeSelection();
+
+    auto& tab = m_tab;
     tab.path = clean;
     tab.scrollY = 0.0f;
     tab.scrollX = 0.0f;
@@ -552,18 +543,17 @@ void ExplorerWindow::NavigateTab(int tabIdx, const std::wstring& path, bool push
     AppConfig::Instance().lastExplorerPath = clean;
     AppConfig::Instance().Save();
 
-    ReloadTabEntries(tabIdx);
+    ReloadEntries();
     if (m_hwnd) {
         std::wstring title = WinUtils::GetFileName(clean);
         if (title.empty()) title = clean;
-        SetWindowTextW(m_hwnd, (title + L" — WinCustomizer Dosya Yöneticisi").c_str());
+        SetWindowTextW(m_hwnd, title.c_str());
         Invalidate();
     }
 }
 
-void ExplorerWindow::ReloadTabEntries(int tabIdx) {
-    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.size())) return;
-    auto& tab = m_tabs[tabIdx];
+void ExplorerWindow::ReloadEntries() {
+    auto& tab = m_tab;
     tab.allEntries.clear();
 
     std::wstring search = tab.path;
@@ -573,7 +563,7 @@ void ExplorerWindow::ReloadTabEntries(int tabIdx) {
     WIN32_FIND_DATAW fd{};
     HANDLE hFind = FindFirstFileExW(search.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (hFind == INVALID_HANDLE_VALUE) {
-        ApplyFilterAndSort(tab);
+        ApplyFilterAndSort();
         return;
     }
 
@@ -637,21 +627,21 @@ void ExplorerWindow::ReloadTabEntries(int tabIdx) {
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
-    ApplyFilterAndSort(tab);
-    StartAsyncFolderSizes(tabIdx);
-    StartAsyncMediaMeta(tabIdx);
+    ApplyFilterAndSort();
+    StartAsyncFolderSizes();
+    StartAsyncMediaMeta();
 }
 
-void ExplorerWindow::StartAsyncFolderSizes(int tabIdx) {
+void ExplorerWindow::StartAsyncFolderSizes() {
     uint64_t gen = ++(*m_sizeGen);
     {
         std::lock_guard<std::mutex> lk(*m_sizeMutex);
         m_sizeResults->clear();
     }
-    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.size()) || !m_hwnd) return;
+    if (!m_hwnd) return;
 
     std::vector<std::pair<std::wstring, uint64_t>> dirs;
-    for (const auto& e : m_tabs[tabIdx].allEntries) {
+    for (const auto& e : m_tab.allEntries) {
         if (e.isDir && !e.sizeCalculated) dirs.emplace_back(e.fullPath, e.modTime64);
     }
     if (dirs.empty()) return;
@@ -685,10 +675,10 @@ void ExplorerWindow::ApplyPendingFolderSizes() {
         std::lock_guard<std::mutex> lk(*m_sizeMutex);
         batch.swap(*m_sizeResults);
     }
-    if (batch.empty() || m_tabs.empty()) return;
+    if (batch.empty()) return;
 
     uint64_t curGen = m_sizeGen->load(std::memory_order_relaxed);
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
     bool updated = false;
 
     for (const auto& r : batch) {
@@ -705,22 +695,22 @@ void ExplorerWindow::ApplyPendingFolderSizes() {
     }
 
     if (updated) {
-        if (m_sortCol == ExplorerColumn::Size) ApplyFilterAndSort(tab);
+        if (m_sortCol == ExplorerColumn::Size) ApplyFilterAndSort();
         Invalidate();
     }
 }
 
-void ExplorerWindow::StartAsyncMediaMeta(int tabIdx) {
+void ExplorerWindow::StartAsyncMediaMeta() {
     uint64_t gen = ++(*m_metaGen);
     {
         std::lock_guard<std::mutex> lk(*m_metaMutex);
         m_metaResults->clear();
     }
-    if (tabIdx < 0 || tabIdx >= static_cast<int>(m_tabs.size()) || !m_hwnd) return;
+    if (!m_hwnd) return;
 
     struct MetaTask { std::wstring path; bool isVideo; bool isAudio; bool isImage; };
     std::vector<MetaTask> tasks;
-    for (const auto& e : m_tabs[tabIdx].allEntries) {
+    for (const auto& e : m_tab.allEntries) {
         if (e.isDir || e.metaLoaded) continue;
         bool v = IsVideoExt(e.extLower);
         bool a = IsAudioExt(e.extLower);
@@ -811,10 +801,10 @@ void ExplorerWindow::ApplyPendingMediaMeta() {
         std::lock_guard<std::mutex> lk(*m_metaMutex);
         batch.swap(*m_metaResults);
     }
-    if (batch.empty() || m_tabs.empty()) return;
+    if (batch.empty()) return;
 
     uint64_t curGen = m_metaGen->load(std::memory_order_relaxed);
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
     bool updated = false;
 
     for (const auto& r : batch) {
@@ -844,13 +834,14 @@ void ExplorerWindow::ApplyPendingMediaMeta() {
         if (m_sortCol == ExplorerColumn::Duration || m_sortCol == ExplorerColumn::Dimensions ||
             m_sortCol == ExplorerColumn::FrameRate || m_sortCol == ExplorerColumn::Bitrate ||
             m_sortCol == ExplorerColumn::Artist) {
-            ApplyFilterAndSort(tab);
+            ApplyFilterAndSort();
         }
         Invalidate();
     }
 }
 
-void ExplorerWindow::ApplyFilterAndSort(ExplorerTab& tab) {
+void ExplorerWindow::ApplyFilterAndSort() {
+    auto& tab = m_tab;
     tab.visibleIndices.clear();
     std::wstring qLower = ToLower(tab.searchQuery);
 
@@ -920,24 +911,21 @@ void ExplorerWindow::ApplyFilterAndSort(ExplorerTab& tab) {
 }
 
 void ExplorerWindow::RefreshActiveTab() {
-    if (m_tabs.empty() || m_activeTab < 0 || m_activeTab >= static_cast<int>(m_tabs.size())) return;
     ReloadQuickAccess();
-    ReloadTabEntries(m_activeTab);
+    ReloadEntries();
     Invalidate();
 }
 
 void ExplorerWindow::GoUp() {
-    if (m_tabs.empty()) return;
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
     std::wstring parent = WinUtils::GetParentDir(tab.path);
     if (!parent.empty() && parent != tab.path) {
-        NavigateTab(m_activeTab, parent, true);
+        Navigate(parent, true);
     }
 }
 
 void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
-    if (m_tabs.empty()) return;
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
     std::vector<DarkMenuItem> items;
     items.push_back({L"✓ Ad (Sabit)", L"", L"\uE8B7", false, false, false, false, nullptr});
 
@@ -961,7 +949,7 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
         std::wstring lbl = std::wstring(vis ? L"✓ " : L"○ ") + ColumnTitle(c);
         items.push_back({lbl, L"", colIcons[c], false, false, false, true,
                          [this, c]() {
-                             auto& t = m_tabs[m_activeTab];
+                             auto& t = m_tab;
                              t.view.colVisible[c] = !t.view.colVisible[c];
                              ExplorerStore::SaveFolderView(t.path, t.view);
                              Invalidate();
@@ -971,7 +959,7 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
     items.push_back(DarkMenuItem::Separator());
     items.push_back({L"Medya / Video Sütunlarını Aç", L"", L"\uE714", false, true, false, true,
                      [this]() {
-                         auto& t = m_tabs[m_activeTab];
+                         auto& t = m_tab;
                          t.view.colVisible[static_cast<int>(ExplorerColumn::Duration)] = true;
                          t.view.colVisible[static_cast<int>(ExplorerColumn::Dimensions)] = true;
                          t.view.colVisible[static_cast<int>(ExplorerColumn::FrameRate)] = true;
@@ -981,7 +969,7 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
                      }});
     items.push_back({L"Sütunları Varsayılana Sıfırla", L"", L"\uE777", false, false, false, true,
                      [this]() {
-                         auto& t = m_tabs[m_activeTab];
+                         auto& t = m_tab;
                          bool keepGrid = t.view.isGrid;
                          t.view = FolderViewSettings{};
                          t.view.isGrid = keepGrid;
@@ -993,7 +981,7 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
 }
 
 void ExplorerWindow::BeginInlineEdit(bool isSearch) {
-    if (!m_hwnd || m_tabs.empty()) return;
+    if (!m_hwnd) return;
     EndInlineEdit(false);
 
     m_editingSearch = isSearch;
@@ -1001,12 +989,15 @@ void ExplorerWindow::BeginInlineEdit(bool isSearch) {
     const D2D1_RECT_F& r = isSearch ? m_searchRect : m_addressRect;
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
-    int x = WinUtils::Scale(static_cast<int>(r.left + 8), scale);
-    int y = WinUtils::Scale(static_cast<int>(r.top + 4), scale);
-    int w = WinUtils::Scale(static_cast<int>(r.right - r.left - 16), scale);
-    int h = WinUtils::Scale(static_cast<int>(r.bottom - r.top - 8), scale);
+    float leftPad = isSearch ? 30.0f : 10.0f;
+    float innerH = 18.0f;
+    float innerY = r.top + ((r.bottom - r.top) - innerH) * 0.5f;
+    int x = WinUtils::Scale(static_cast<int>(r.left + leftPad), scale);
+    int y = WinUtils::Scale(static_cast<int>(innerY), scale);
+    int w = WinUtils::Scale(static_cast<int>(std::max(40.0f, (r.right - r.left) - leftPad - 10.0f)), scale);
+    int h = WinUtils::Scale(static_cast<int>(innerH), scale);
 
-    std::wstring initText = isSearch ? m_tabs[m_activeTab].searchQuery : m_tabs[m_activeTab].path;
+    std::wstring initText = isSearch ? m_tab.searchQuery : m_tab.path;
     m_inlineEdit = CreateWindowExW(0, L"EDIT", initText.c_str(),
                                    WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                    x, y, w, h, m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -1025,16 +1016,16 @@ void ExplorerWindow::EndInlineEdit(bool commit) {
     if (!m_inlineEditActive) return;
     m_inlineEditActive = false;
     if (m_inlineEdit && IsWindow(m_inlineEdit)) {
-        if (commit && !m_tabs.empty()) {
+        if (commit) {
             int len = GetWindowTextLengthW(m_inlineEdit);
             std::wstring val(len, L'\0');
             GetWindowTextW(m_inlineEdit, val.data(), len + 1);
             if (m_editingSearch) {
-                m_tabs[m_activeTab].searchQuery = val;
-                m_tabs[m_activeTab].scrollY = 0.0f;
-                ApplyFilterAndSort(m_tabs[m_activeTab]);
+                m_tab.searchQuery = val;
+                m_tab.scrollY = 0.0f;
+                ApplyFilterAndSort();
             } else if (!val.empty()) {
-                NavigateTab(m_activeTab, val, true);
+                Navigate(val, true);
             }
         }
         DestroyWindow(m_inlineEdit);
@@ -1055,13 +1046,13 @@ LRESULT CALLBACK ExplorerWindow::InlineEditSubclassProc(HWND hwnd, UINT msg, WPA
     } else if (msg == WM_KILLFOCUS) {
         self->EndInlineEdit(self->m_editingSearch);
         return 0;
-    } else if (msg == WM_KEYUP && self->m_editingSearch && !self->m_tabs.empty()) {
+    } else if (msg == WM_KEYUP && self->m_editingSearch) {
         int len = GetWindowTextLengthW(hwnd);
         std::wstring val(len, L'\0');
         GetWindowTextW(hwnd, val.data(), len + 1);
-        self->m_tabs[self->m_activeTab].searchQuery = val;
-        self->m_tabs[self->m_activeTab].scrollY = 0.0f;
-        self->ApplyFilterAndSort(self->m_tabs[self->m_activeTab]);
+        self->m_tab.searchQuery = val;
+        self->m_tab.scrollY = 0.0f;
+        self->ApplyFilterAndSort();
         self->Invalidate();
     } else if (msg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, InlineEditSubclassProc, uIdSubclass);
@@ -1071,8 +1062,7 @@ LRESULT CALLBACK ExplorerWindow::InlineEditSubclassProc(HWND hwnd, UINT msg, WPA
 
 std::vector<std::wstring> ExplorerWindow::GetSelectedPaths() const {
     std::vector<std::wstring> out;
-    if (m_tabs.empty()) return out;
-    const auto& tab = m_tabs[m_activeTab];
+    const auto& tab = m_tab;
     for (size_t idx : tab.visibleIndices) {
         if (tab.allEntries[idx].selected) out.push_back(tab.allEntries[idx].fullPath);
     }
@@ -1083,19 +1073,55 @@ void ExplorerWindow::OpenSelectedItems() {
     auto sel = GetSelectedPaths();
     if (sel.empty()) return;
     if (sel.size() == 1 && WinUtils::IsDirectory(sel[0])) {
-        NavigateTab(m_activeTab, sel[0], true);
+        Navigate(sel[0], true);
         return;
     }
     for (const auto& p : sel) {
-        if (WinUtils::IsDirectory(p)) OpenNewTab(p);
+        if (WinUtils::IsDirectory(p)) CustomFileExplorer::Instance().OpenPath(p);
         else WinUtils::OpenWithDefaultApp(p);
     }
 }
 
+void ExplorerWindow::EnsureItemVisible(int visibleIdx) {
+    if (visibleIdx < 0 || visibleIdx >= static_cast<int>(m_tab.visibleIndices.size())) return;
+    float viewH = m_listRect.bottom - m_listRect.top;
+    if (viewH <= 0.0f) return;
+
+    if (!m_tab.view.isGrid) {
+        float itemTop = visibleIdx * kRowH;
+        float itemBot = itemTop + kRowH;
+        if (itemTop < m_tab.scrollY) {
+            m_tab.scrollY = itemTop;
+        } else if (itemBot > m_tab.scrollY + viewH) {
+            m_tab.scrollY = itemBot - viewH;
+        }
+    } else {
+        int cols = std::max(1, m_gridCols);
+        int row = visibleIdx / cols;
+        float itemTop = 10.0f + row * (kGridCellH + kGridGap);
+        float itemBot = itemTop + kGridCellH;
+        if (itemTop - 10.0f < m_tab.scrollY) {
+            m_tab.scrollY = std::max(0.0f, itemTop - 10.0f);
+        } else if (itemBot + 10.0f > m_tab.scrollY + viewH) {
+            m_tab.scrollY = itemBot + 10.0f - viewH;
+        }
+    }
+}
+
 int ExplorerWindow::HitTestItemIndex(float x, float y) const {
-    if (m_tabs.empty() || !PtIn(m_listRect, x, y)) return -1;
-    const auto& tab = m_tabs[m_activeTab];
+    if (!PtIn(m_listRect, x, y)) return -1;
+    const auto& tab = m_tab;
     if (!tab.view.isGrid) {
+        // Treat blank area to the right of all visible columns as empty space (for marquee drag)
+        float maxColRight = 0.0f;
+        for (int c = 0; c < kExplorerColCount; ++c) {
+            if (m_colVisible[c] && m_colRects[c].right > maxColRight) {
+                maxColRight = m_colRects[c].right;
+            }
+        }
+        if (maxColRight > m_listRect.left && x > std::min(maxColRight, m_listRect.right - 14.0f)) {
+            return -1;
+        }
         int row = static_cast<int>((y - m_listRect.top + tab.scrollY) / kRowH);
         if (row >= 0 && row < static_cast<int>(tab.visibleIndices.size())) return row;
         return -1;
@@ -1116,7 +1142,7 @@ int ExplorerWindow::HitTestItemIndex(float x, float y) const {
 }
 
 int ExplorerWindow::HitTestColumnDivider(float x, float y) const {
-    if (m_tabs.empty() || m_tabs[m_activeTab].view.isGrid) return -1;
+    if (m_tab.view.isGrid) return -1;
     if (y < m_headerBarRect.top || y > m_headerBarRect.bottom) return -1;
     for (int c = 0; c < kExplorerColCount; ++c) {
         if (!m_colVisible[c]) continue;
@@ -1126,7 +1152,19 @@ int ExplorerWindow::HitTestColumnDivider(float x, float y) const {
 }
 
 bool ExplorerWindow::HitTestSidebarDivider(float x, float y) const {
-    return std::abs(x - m_sidebarW) <= 5.0f && y >= (kTabBarH + kToolBarH) && y <= m_listRect.bottom;
+    return std::abs(x - m_sidebarW) <= 5.0f && y >= kToolBarH && y <= m_listRect.bottom;
+}
+
+bool ExplorerWindow::IsPointOnToolbarControl(float x, float y) const {
+    for (int i = 0; i < 8; ++i) {
+        if (PtIn(m_toolbarBtns[i], x, y)) return true;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (PtIn(m_winBtns[i], x, y)) return true;
+    }
+    if (PtIn(m_addressRect, x, y)) return true;
+    if (PtIn(m_searchRect, x, y)) return true;
+    return false;
 }
 
 void ExplorerWindow::Paint() {
@@ -1135,57 +1173,10 @@ void ExplorerWindow::Paint() {
     D2D1_SIZE_F sz = rt->GetSize();
     rt->Clear(Theme::BgBase);
 
-    bool isGrid = !m_tabs.empty() && m_tabs[m_activeTab].view.isGrid;
+    bool isGrid = m_tab.view.isGrid;
 
-    // 1. TAB BAR
-    m_d2d.FillRoundRect(D2D1::RectF(0, 0, sz.width, kTabBarH), 0.0f, Theme::BgBase);
-    m_d2d.DrawLine(0, kTabBarH, sz.width, kTabBarH, Theme::BorderSubtle, 1.0f);
-
-    m_tabRects.clear();
-    m_tabCloseRects.clear();
-    float tx = 10.0f;
-    float tabW = std::min(190.0f, std::max(100.0f, (sz.width - 64.0f) / std::max<size_t>(1, m_tabs.size())));
-    for (int i = 0; i < static_cast<int>(m_tabs.size()); ++i) {
-        D2D1_RECT_F tr = D2D1::RectF(tx, 6.0f, tx + tabW - 4.0f, kTabBarH - 1.0f);
-        m_tabRects.push_back(tr);
-        bool active = (i == m_activeTab);
-        bool hov = (i == m_hoverTab);
-        bool isDrop = (m_isDragging && m_dropKind == DropTargetKind::Tab && m_dropTargetIndex == i);
-
-        if (isDrop) {
-            m_d2d.FillRoundRect(tr, 7.0f, Theme::AccentSoft);
-            m_d2d.StrokeRoundRect(tr, 7.0f, Theme::BorderAccent, 1.5f);
-        } else if (active) {
-            m_d2d.FillRoundRect(tr, 7.0f, Theme::BgSurface);
-            m_d2d.StrokeRoundRect(tr, 7.0f, Theme::BorderSubtle, 1.0f);
-            m_d2d.FillRoundRect(D2D1::RectF(tr.left + 12.0f, tr.top, tr.right - 12.0f, tr.top + 2.5f), 1.5f, Theme::Accent);
-        } else if (hov) {
-            m_d2d.FillRoundRect(tr, 7.0f, Theme::BgElevated);
-        }
-
-        std::wstring tabTitle = WinUtils::GetFileName(m_tabs[i].path);
-        if (tabTitle.empty()) tabTitle = m_tabs[i].path;
-        m_d2d.DrawFolderGlyph(tr.left + 10.0f, tr.top + 8.0f, 15.0f, active ? Theme::FolderColor : Theme::TextMuted);
-        m_d2d.DrawTextStr(tabTitle, D2D1::RectF(tr.left + 30.0f, tr.top, tr.right - 26.0f, tr.bottom),
-                          m_d2d.FontSmall(), active ? Theme::TextPrimary : Theme::TextSecondary);
-
-        D2D1_RECT_F cr = D2D1::RectF(tr.right - 24.0f, tr.top + 6.0f, tr.right - 6.0f, tr.bottom - 6.0f);
-        m_tabCloseRects.push_back(cr);
-        if (active || hov) {
-            if (i == m_hoverTabClose) m_d2d.FillRoundRect(cr, 4.0f, Theme::BgHover);
-            m_d2d.DrawTextStr(L"×", cr, m_d2d.FontBody(), i == m_hoverTabClose ? Theme::TextPrimary : Theme::TextMuted,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        tx += tabW;
-    }
-
-    m_newTabRect = D2D1::RectF(tx + 4.0f, 8.0f, tx + 30.0f, kTabBarH - 6.0f);
-    if (m_hoverNewTab) m_d2d.FillRoundRect(m_newTabRect, 6.0f, Theme::BgHover);
-    m_d2d.DrawTextStr(L"+", m_newTabRect, m_d2d.FontHeading(), Theme::TextSecondary,
-                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    // 2. TOOLBAR
-    float tbY = kTabBarH;
+    // 1. TOP TOOLBAR (Integrated Window Controls + Draggable Caption Space)
+    float tbY = 0.0f;
     m_d2d.FillRoundRect(D2D1::RectF(0, tbY, sz.width, tbY + kToolBarH), 0.0f, Theme::BgSurface);
     m_d2d.DrawLine(0, tbY + kToolBarH, sz.width, tbY + kToolBarH, Theme::BorderSubtle, 1.0f);
 
@@ -1199,7 +1190,27 @@ void ExplorerWindow::Paint() {
         bx += 34.0f;
     }
 
-    float rx = sz.width - 10.0f;
+    // Window control buttons (Minimize, Maximize/Restore, Close) on far right
+    float winBtnW = 38.0f;
+    float rx = sz.width;
+    bool maximized = (m_hwnd && IsZoomed(m_hwnd));
+    const wchar_t* winIcons[3] = {L"\uE921", maximized ? L"\uE923" : L"\uE922", L"\uE8BB"};
+    for (int i = 2; i >= 0; --i) {
+        m_winBtns[i] = D2D1::RectF(rx - winBtnW, tbY, rx, tbY + kToolBarH - 1.0f);
+        if (m_hoverWinBtn == i) {
+            m_d2d.FillRoundRect(m_winBtns[i], 0.0f, (i == 2) ? Theme::Danger : Theme::BgHover);
+        }
+        D2D1_COLOR_F icCol = (m_hoverWinBtn == i && i == 2) ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                                            : (m_hoverWinBtn == i ? Theme::TextPrimary : Theme::TextSecondary);
+        m_d2d.DrawTextStr(winIcons[i], m_winBtns[i], m_d2d.FontIcon(), icCol,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        rx -= winBtnW;
+    }
+
+    // Subtle divider + draggable caption gap between window controls and explorer buttons
+    m_d2d.DrawLine(rx - 1.0f, tbY + 11.0f, rx - 1.0f, tbY + kToolBarH - 11.0f, Theme::BorderSubtle, 1.0f);
+    rx -= 18.0f;
+
     const wchar_t* rightIcons[4] = {L"\uE713", L"\uE756", L"\uE8F4", isGrid ? L"\uE8FD" : L"\uF0E2"};
     for (int i = 0; i < 4; ++i) {
         int btnId = 7 - i;
@@ -1216,25 +1227,20 @@ void ExplorerWindow::Paint() {
 
     float searchW = 190.0f;
     m_searchRect = D2D1::RectF(rx - searchW - 8.0f, tbY + 7.0f, rx - 8.0f, tbY + kToolBarH - 7.0f);
-    m_d2d.FillRoundRect(m_searchRect, 7.0f, Theme::BgElevated);
-    m_d2d.StrokeRoundRect(m_searchRect, 7.0f, (m_inlineEditActive && m_editingSearch) ? Theme::Accent : Theme::BorderSubtle, 1.0f);
+    m_d2d.DrawTextField(m_searchRect, m_inlineEditActive && m_editingSearch, false, 7.0f, L"\uE721");
     if (!(m_inlineEditActive && m_editingSearch)) {
-        std::wstring q = (!m_tabs.empty() && !m_tabs[m_activeTab].searchQuery.empty())
-                             ? m_tabs[m_activeTab].searchQuery : L"Ara... (Ctrl+F)";
-        D2D1_COLOR_F qCol = (!m_tabs.empty() && !m_tabs[m_activeTab].searchQuery.empty()) ? Theme::TextPrimary : Theme::TextMuted;
-        m_d2d.DrawTextStr(L"\uE721", D2D1::RectF(m_searchRect.left + 8.0f, m_searchRect.top, m_searchRect.left + 26.0f, m_searchRect.bottom),
-                          m_d2d.FontIcon(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(q, D2D1::RectF(m_searchRect.left + 28.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
+        std::wstring q = !m_tab.searchQuery.empty() ? m_tab.searchQuery : L"Ara... (Ctrl+F)";
+        D2D1_COLOR_F qCol = !m_tab.searchQuery.empty() ? Theme::TextPrimary : Theme::TextMuted;
+        m_d2d.DrawTextStr(q, D2D1::RectF(m_searchRect.left + 30.0f, m_searchRect.top, m_searchRect.right - 8.0f, m_searchRect.bottom),
                           m_d2d.FontSmall(), qCol);
     }
 
     m_addressRect = D2D1::RectF(bx + 6.0f, tbY + 7.0f, m_searchRect.left - 10.0f, tbY + kToolBarH - 7.0f);
-    m_d2d.FillRoundRect(m_addressRect, 7.0f, Theme::BgElevated);
-    m_d2d.StrokeRoundRect(m_addressRect, 7.0f, (m_inlineEditActive && !m_editingSearch) ? Theme::Accent : Theme::BorderSubtle, 1.0f);
+    m_d2d.DrawTextField(m_addressRect, m_inlineEditActive && !m_editingSearch, false, 7.0f);
 
     m_breadcrumbs.clear();
-    if (!m_tabs.empty() && !(m_inlineEditActive && !m_editingSearch)) {
-        const std::wstring& curPath = m_tabs[m_activeTab].path;
+    if (!(m_inlineEditActive && !m_editingSearch)) {
+        const std::wstring& curPath = m_tab.path;
         std::vector<std::pair<std::wstring, std::wstring>> parts;
         size_t pos = 0;
         while (pos < curPath.size()) {
@@ -1296,7 +1302,7 @@ void ExplorerWindow::Paint() {
                       DWRITE_TEXT_ALIGNMENT_CENTER);
     sy += 24.0f;
 
-    std::wstring activePathLower = m_tabs.empty() ? L"" : ToLower(CleanPath(m_tabs[m_activeTab].path));
+    std::wstring activePathLower = ToLower(CleanPath(m_tab.path));
     m_quickRects.clear();
     m_quickRemoveRects.clear();
     int sideIdx = 0;
@@ -1442,8 +1448,8 @@ void ExplorerWindow::Paint() {
     float listX = m_sidebarW + 1.0f;
     float listTop = contentTop;
 
-    if (!isGrid && !m_tabs.empty()) {
-        auto& tab = m_tabs[m_activeTab];
+    if (!isGrid) {
+        auto& tab = m_tab;
         const auto& vs = tab.view;
         m_headerBarRect = D2D1::RectF(listX, contentTop, sz.width, contentTop + kHeaderH);
         m_d2d.FillRoundRect(m_headerBarRect, 0.0f, Theme::BgBase);
@@ -1482,8 +1488,8 @@ void ExplorerWindow::Paint() {
     m_listRect = D2D1::RectF(listX, listTop, sz.width, contentBot);
     rt->PushAxisAlignedClip(m_listRect, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    if (!m_tabs.empty()) {
-        auto& tab = m_tabs[m_activeTab];
+    {
+        auto& tab = m_tab;
         float viewH = m_listRect.bottom - m_listRect.top;
 
         if (tab.visibleIndices.empty()) {
@@ -1690,14 +1696,30 @@ void ExplorerWindow::Paint() {
             }
         }
     }
+
+    // Marquee (rubber-band) selection rectangle
+    if (m_isMarquee) {
+        float startY = m_listRect.top + m_marqueeStartContentY - m_tab.scrollY;
+        D2D1_RECT_F mr = D2D1::RectF(
+            std::min(m_marqueeStartX, m_marqueeCurX),
+            std::min(startY, m_marqueeCurY),
+            std::max(m_marqueeStartX, m_marqueeCurX),
+            std::max(startY, m_marqueeCurY));
+        if ((mr.right - mr.left) > 1.0f || (mr.bottom - mr.top) > 1.0f) {
+            D2D1_COLOR_F fill = {Theme::Accent.r, Theme::Accent.g, Theme::Accent.b, 0.16f};
+            D2D1_COLOR_F border = {Theme::Accent.r, Theme::Accent.g, Theme::Accent.b, 0.75f};
+            m_d2d.FillRoundRect(mr, 2.0f, fill);
+            m_d2d.StrokeRoundRect(mr, 2.0f, border, 1.0f);
+        }
+    }
     rt->PopAxisAlignedClip();
 
     // 6. STATUS BAR
     m_d2d.FillRoundRect(D2D1::RectF(0, contentBot, sz.width, sz.height), 0.0f, Theme::BgSurface);
     m_d2d.DrawLine(0, contentBot, sz.width, contentBot, Theme::BorderSubtle, 1.0f);
 
-    if (!m_tabs.empty()) {
-        const auto& tab = m_tabs[m_activeTab];
+    {
+        const auto& tab = m_tab;
         size_t selCount = 0;
         uint64_t selBytes = 0;
         uint64_t selDuration100ns = 0;
@@ -1776,27 +1798,20 @@ void ExplorerWindow::Paint() {
 }
 
 void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, bool shift) {
-    if (m_tabs.empty()) return;
+    m_typeAheadQuery.clear();
 
-    for (int i = 0; i < static_cast<int>(m_tabRects.size()); ++i) {
-        if (PtIn(m_tabCloseRects[i], x, y)) { CloseTab(i); return; }
-        if (PtIn(m_tabRects[i], x, y)) {
-            m_activeTab = i;
-            StartAsyncFolderSizes(m_activeTab);
-            StartAsyncMediaMeta(m_activeTab);
-            Invalidate();
-            return;
-        }
-    }
-    if (PtIn(m_newTabRect, x, y)) { OpenNewTab(m_tabs[m_activeTab].path); return; }
+    // Window control buttons (Minimize, Maximize/Restore, Close)
+    if (PtIn(m_winBtns[0], x, y)) { ShowWindow(m_hwnd, SW_MINIMIZE); return; }
+    if (PtIn(m_winBtns[1], x, y)) { ShowWindow(m_hwnd, IsZoomed(m_hwnd) ? SW_RESTORE : SW_MAXIMIZE); return; }
+    if (PtIn(m_winBtns[2], x, y)) { PostMessageW(m_hwnd, WM_CLOSE, 0, 0); return; }
 
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
     if (PtIn(m_toolbarBtns[0], x, y)) {
-        if (tab.historyIndex > 0) { tab.historyIndex--; NavigateTab(m_activeTab, tab.history[tab.historyIndex], false); }
+        if (tab.historyIndex > 0) { tab.historyIndex--; Navigate(tab.history[tab.historyIndex], false); }
         return;
     }
     if (PtIn(m_toolbarBtns[1], x, y)) {
-        if (tab.historyIndex + 1 < static_cast<int>(tab.history.size())) { tab.historyIndex++; NavigateTab(m_activeTab, tab.history[tab.historyIndex], false); }
+        if (tab.historyIndex + 1 < static_cast<int>(tab.history.size())) { tab.historyIndex++; Navigate(tab.history[tab.historyIndex], false); }
         return;
     }
     if (PtIn(m_toolbarBtns[2], x, y)) { GoUp(); return; }
@@ -1820,7 +1835,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
     if (PtIn(m_toolbarBtns[7], x, y)) { if (m_onOpenControlCenter) m_onOpenControlCenter(); return; }
 
     for (const auto& seg : m_breadcrumbs) {
-        if (PtIn(seg.rect, x, y)) { NavigateTab(m_activeTab, seg.fullPath, true); return; }
+        if (PtIn(seg.rect, x, y)) { Navigate(seg.fullPath, true); return; }
     }
     if (PtIn(m_addressRect, x, y)) { BeginInlineEdit(false); return; }
     if (PtIn(m_searchRect, x, y)) { BeginInlineEdit(true); return; }
@@ -1838,7 +1853,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         if (PtIn(m_quickRemoveRects[i], x, y)) { RemoveFromQuickAccess(m_quickAccess[i].path); return; }
         if (PtIn(m_quickRects[i], x, y)) {
             if (isDouble) {
-                NavigateTab(m_activeTab, m_quickAccess[i].path, true);
+                Navigate(m_quickAccess[i].path, true);
             } else {
                 m_quickDragPending = true;
                 m_quickDragIdx = i;
@@ -1848,7 +1863,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         }
     }
     for (int i = 0; i < static_cast<int>(m_driveRects.size()); ++i) {
-        if (PtIn(m_driveRects[i], x, y)) { NavigateTab(m_activeTab, m_drives[i].root, true); return; }
+        if (PtIn(m_driveRects[i], x, y)) { Navigate(m_drives[i].root, true); return; }
     }
 
     int divCol = HitTestColumnDivider(x, y);
@@ -1866,7 +1881,7 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
                 ExplorerColumn clicked = static_cast<ExplorerColumn>(c);
                 if (m_sortCol == clicked) m_sortAsc = !m_sortAsc;
                 else { m_sortCol = clicked; m_sortAsc = true; }
-                ApplyFilterAndSort(tab);
+                ApplyFilterAndSort();
                 Invalidate();
                 return;
             }
@@ -1918,11 +1933,93 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         } else {
             m_dragPending = false;
             m_deferSingleSelectIdx = -1;
-            for (auto& e : tab.allEntries) e.selected = false;
-            tab.lastClickedIdx = -1;
+            if (!isDouble) {
+                m_marqueeAdditive = (ctrl || shift);
+                m_marqueeBaseSelected.clear();
+                if (m_marqueeAdditive) {
+                    m_marqueeBaseSelected.resize(tab.allEntries.size(), 0);
+                    for (size_t i = 0; i < tab.allEntries.size(); ++i) {
+                        m_marqueeBaseSelected[i] = tab.allEntries[i].selected ? 1 : 0;
+                    }
+                } else {
+                    for (auto& e : tab.allEntries) e.selected = false;
+                    tab.lastClickedIdx = -1;
+                }
+                m_isMarquee = true;
+                m_marqueeStartX = x;
+                m_marqueeStartContentY = y - m_listRect.top + tab.scrollY;
+                m_marqueeCurX = x;
+                m_marqueeCurY = y;
+                m_marqueeRawY = y;
+                SetCapture(m_hwnd);
+            } else {
+                for (auto& e : tab.allEntries) e.selected = false;
+                tab.lastClickedIdx = -1;
+            }
             Invalidate();
         }
     }
+}
+
+void ExplorerWindow::UpdateMarqueeSelection(bool ctrlHeld) {
+    if (!m_isMarquee) return;
+    auto& tab = m_tab;
+
+    float rectLeft = std::min(m_marqueeStartX, m_marqueeCurX);
+    float rectRight = std::max(m_marqueeStartX, m_marqueeCurX);
+    float curContentY = m_marqueeCurY - m_listRect.top + tab.scrollY;
+    float rectTop = std::min(m_marqueeStartContentY, curContentY);
+    float rectBottom = std::max(m_marqueeStartContentY, curContentY);
+
+    float maxColRight = m_listRect.right - 14.0f;
+    if (!tab.view.isGrid) {
+        float colMax = 0.0f;
+        for (int c = 0; c < kExplorerColCount; ++c) {
+            if (m_colVisible[c] && m_colRects[c].right > colMax) colMax = m_colRects[c].right;
+        }
+        if (colMax > m_listRect.left) maxColRight = std::min(maxColRight, colMax);
+    }
+
+    int lastHit = -1;
+    int cols = std::max(1, m_gridCols);
+    for (int i = 0; i < static_cast<int>(tab.visibleIndices.size()); ++i) {
+        float itemLeft, itemRight, itemTop, itemBottom;
+        if (!tab.view.isGrid) {
+            itemLeft = m_listRect.left + 6.0f;
+            itemRight = maxColRight;
+            itemTop = i * kRowH + 1.0f;
+            itemBottom = (i + 1) * kRowH - 1.0f;
+        } else {
+            int r = i / cols;
+            int c = i % cols;
+            itemLeft = m_listRect.left + 12.0f + c * (kGridCellW + kGridGap);
+            itemRight = itemLeft + kGridCellW;
+            itemTop = 10.0f + r * (kGridCellH + kGridGap);
+            itemBottom = itemTop + kGridCellH;
+        }
+
+        bool hits = (itemLeft <= rectRight && itemRight >= rectLeft &&
+                     itemTop <= rectBottom && itemBottom >= rectTop);
+        size_t entryIdx = tab.visibleIndices[i];
+        if (m_marqueeAdditive) {
+            bool wasSel = (entryIdx < m_marqueeBaseSelected.size()) && (m_marqueeBaseSelected[entryIdx] != 0);
+            tab.allEntries[entryIdx].selected = ctrlHeld ? (wasSel != hits) : (wasSel || hits);
+        } else {
+            tab.allEntries[entryIdx].selected = hits;
+        }
+        if (tab.allEntries[entryIdx].selected) lastHit = i;
+    }
+    if (lastHit >= 0) tab.lastClickedIdx = lastHit;
+}
+
+void ExplorerWindow::EndMarqueeSelection() {
+    if (!m_isMarquee) return;
+    m_isMarquee = false;
+    m_marqueeAdditive = false;
+    m_marqueeBaseSelected.clear();
+    if (m_hwnd) KillTimer(m_hwnd, kMarqueeScrollTimerId);
+    if (GetCapture() == m_hwnd) ReleaseCapture();
+    Invalidate();
 }
 
 void ExplorerWindow::UpdateDragTarget(float x, float y) {
@@ -1931,7 +2028,7 @@ void ExplorerWindow::UpdateDragTarget(float x, float y) {
     m_dropTargetPath.clear();
     m_dropTargetLabel.clear();
 
-    if (m_tabs.empty() || m_dragPaths.empty()) return;
+    if (m_dragPaths.empty()) return;
 
     auto isSelfOrChild = [&](const std::wstring& dest) {
         std::wstring destLow = ToLower(CleanPath(dest));
@@ -1981,7 +2078,7 @@ void ExplorerWindow::UpdateDragTarget(float x, float y) {
     }
 
     // 4. Breadcrumbs (parent directories)
-    std::wstring curLow = ToLower(CleanPath(m_tabs[m_activeTab].path));
+    std::wstring curLow = ToLower(CleanPath(m_tab.path));
     for (int i = 0; i < static_cast<int>(m_breadcrumbs.size()); ++i) {
         if (PtIn(m_breadcrumbs[i].rect, x, y)) {
             if (ToLower(CleanPath(m_breadcrumbs[i].fullPath)) != curLow && !isSelfOrChild(m_breadcrumbs[i].fullPath)) {
@@ -1994,24 +2091,10 @@ void ExplorerWindow::UpdateDragTarget(float x, float y) {
         }
     }
 
-    // 5. Other open tabs
-    for (int i = 0; i < static_cast<int>(m_tabRects.size()); ++i) {
-        if (i != m_activeTab && PtIn(m_tabRects[i], x, y)) {
-            if (!isSelfOrChild(m_tabs[i].path)) {
-                m_dropKind = DropTargetKind::Tab;
-                m_dropTargetIndex = i;
-                m_dropTargetPath = m_tabs[i].path;
-                m_dropTargetLabel = WinUtils::GetFileName(m_tabs[i].path);
-                if (m_dropTargetLabel.empty()) m_dropTargetLabel = m_tabs[i].path;
-            }
-            return;
-        }
-    }
-
-    // 6. Subfolder inside current list/grid
+    // 5. Subfolder inside current list/grid
     int idx = HitTestItemIndex(x, y);
     if (idx >= 0) {
-        const auto& tab = m_tabs[m_activeTab];
+        const auto& tab = m_tab;
         const auto& fe = tab.allEntries[tab.visibleIndices[idx]];
         if (fe.isDir && !isSelfOrChild(fe.fullPath)) {
             m_dropKind = DropTargetKind::FolderItem;
@@ -2062,7 +2145,7 @@ void ExplorerWindow::CancelDrag() {
 }
 
 void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
-    if (!hDrop || m_tabs.empty()) return;
+    if (!hDrop) return;
 
     POINT pt{};
     DragQueryPoint(hDrop, &pt);
@@ -2091,7 +2174,7 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
         return;
     }
 
-    std::wstring destDir = m_tabs[m_activeTab].path;
+    std::wstring destDir = m_tab.path;
     bool matchedTarget = false;
 
     for (int i = 0; i < static_cast<int>(m_quickRects.size()); ++i) {
@@ -2108,14 +2191,9 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
         }
     }
     if (!matchedTarget) {
-        for (int i = 0; i < static_cast<int>(m_tabRects.size()); ++i) {
-            if (PtIn(m_tabRects[i], x, y)) { destDir = m_tabs[i].path; matchedTarget = true; break; }
-        }
-    }
-    if (!matchedTarget) {
         int idx = HitTestItemIndex(x, y);
         if (idx >= 0) {
-            const auto& fe = m_tabs[m_activeTab].allEntries[m_tabs[m_activeTab].visibleIndices[idx]];
+            const auto& fe = m_tab.allEntries[m_tab.visibleIndices[idx]];
             if (fe.isDir) destDir = fe.fullPath;
         }
     }
@@ -2133,8 +2211,7 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
 }
 
 void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
-    if (m_tabs.empty()) return;
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
 
     if (!tab.view.isGrid && PtIn(m_headerBarRect, x, y)) {
         ShowColumnPickerMenu(screenPt);
@@ -2145,8 +2222,7 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
         if (PtIn(m_quickRects[i], x, y)) {
             std::wstring qPath = m_quickAccess[i].path;
             std::vector<DarkMenuItem> items;
-            items.push_back({L"Yeni Sekmede Aç", L"", L"\uE8B7", false, true, false, true, [this, qPath]() { OpenNewTab(qPath); }});
-            items.push_back({L"Yeni Pencerede Aç", L"", L"\uE8A7", false, false, false, true, [qPath]() { CustomFileExplorer::Instance().OpenPath(qPath); }});
+            items.push_back({L"Yeni Pencerede Aç", L"", L"\uE8A7", false, true, false, true, [qPath]() { CustomFileExplorer::Instance().OpenPath(qPath); }});
             items.push_back({L"Hızlı Erişimden Kaldır", L"", L"\uE77A", false, false, true, true, [this, qPath]() { RemoveFromQuickAccess(qPath); }});
             DarkContextMenu::Instance().Show(screenPt, std::move(items));
             return;
@@ -2188,7 +2264,7 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
         extra.push_back({currentlyGrid ? L"Liste Görünümüne Geç" : L"Izgara (Grid) Görünümüne Geç", L"",
                          currentlyGrid ? L"\uE8FD" : L"\uF0E2", false, false, false, true,
                          [this]() {
-                             auto& t = m_tabs[m_activeTab];
+                             auto& t = m_tab;
                              t.view.isGrid = !t.view.isGrid;
                              t.scrollY = 0.0f;
                              ExplorerStore::SaveFolderView(t.path, t.view);
@@ -2210,35 +2286,37 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
 
     DarkContextMenu::Instance().ShowForFiles(
         screenPt, tab.path, sel, false,
-        [this](const std::wstring& dir) { NavigateTab(m_activeTab, dir, true); },
+        [this](const std::wstring& dir) { Navigate(dir, true); },
         [this]() { RefreshActiveTab(); },
         m_onOpenControlCenter,
         std::move(extra));
 }
 
 void ExplorerWindow::HandleKeyDown(WPARAM vk) {
-    if (m_tabs.empty()) return;
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
-    auto& tab = m_tabs[m_activeTab];
+    auto& tab = m_tab;
 
+    if (vk == VK_ESCAPE) {
+        m_typeAheadQuery.clear();
+        return;
+    }
     if (vk == VK_F5) { RefreshActiveTab(); return; }
     if (vk == VK_RETURN) { OpenSelectedItems(); return; }
     if (vk == VK_BACK || (alt && vk == VK_LEFT)) {
-        if (tab.historyIndex > 0) { tab.historyIndex--; NavigateTab(m_activeTab, tab.history[tab.historyIndex], false); }
+        if (tab.historyIndex > 0) { tab.historyIndex--; Navigate(tab.history[tab.historyIndex], false); }
         return;
     }
     if (alt && vk == VK_RIGHT) {
-        if (tab.historyIndex + 1 < static_cast<int>(tab.history.size())) { tab.historyIndex++; NavigateTab(m_activeTab, tab.history[tab.historyIndex], false); }
+        if (tab.historyIndex + 1 < static_cast<int>(tab.history.size())) { tab.historyIndex++; Navigate(tab.history[tab.historyIndex], false); }
         return;
     }
     if (alt && vk == VK_UP) { GoUp(); return; }
     if (ctrl && vk == 'L') { BeginInlineEdit(false); return; }
     if (ctrl && vk == 'F') { BeginInlineEdit(true); return; }
-    if (ctrl && vk == 'T') { OpenNewTab(tab.path); return; }
     if (ctrl && !shift && vk == 'N') { CustomFileExplorer::Instance().OpenPath(tab.path); return; }
-    if (ctrl && vk == 'W') { CloseTab(m_activeTab); return; }
+    if (ctrl && vk == 'W') { DestroyWindow(m_hwnd); return; }
     if (ctrl && vk == 'A') {
         for (size_t idx : tab.visibleIndices) tab.allEntries[idx].selected = true;
         Invalidate();
@@ -2276,6 +2354,86 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         }
         return;
     }
+
+    // Arrow / Home / End keyboard navigation
+    if (!alt && !ctrl && !tab.visibleIndices.empty() &&
+        (vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_HOME || vk == VK_END)) {
+        m_typeAheadQuery.clear();
+        int count = static_cast<int>(tab.visibleIndices.size());
+        int cur = tab.lastClickedIdx;
+        int next = cur;
+        int cols = tab.view.isGrid ? std::max(1, m_gridCols) : 1;
+
+        if (vk == VK_HOME) next = 0;
+        else if (vk == VK_END) next = count - 1;
+        else if (vk == VK_DOWN) next = (cur < 0) ? 0 : std::min(count - 1, cur + cols);
+        else if (vk == VK_UP) next = (cur < 0) ? 0 : std::max(0, cur - cols);
+        else if (vk == VK_RIGHT) next = (cur < 0) ? 0 : std::min(count - 1, cur + 1);
+        else if (vk == VK_LEFT) next = (cur < 0) ? 0 : std::max(0, cur - 1);
+
+        if (shift && cur >= 0) {
+            int a = std::min(cur, next);
+            int b = std::max(cur, next);
+            for (int r = a; r <= b; ++r) tab.allEntries[tab.visibleIndices[r]].selected = true;
+        } else {
+            for (auto& e : tab.allEntries) e.selected = false;
+            tab.allEntries[tab.visibleIndices[next]].selected = true;
+        }
+        tab.lastClickedIdx = next;
+        EnsureItemVisible(next);
+        Invalidate();
+    }
+}
+
+void ExplorerWindow::HandleChar(wchar_t ch) {
+    if (ch < 32) return;
+    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 || (GetKeyState(VK_MENU) & 0x8000) != 0) return;
+    if (m_tab.visibleIndices.empty()) return;
+
+    ULONGLONG now = GetTickCount64();
+    if (now - m_typeAheadLastTick > 1000) {
+        m_typeAheadQuery.clear();
+    }
+    if (m_typeAheadQuery.empty() && ch == L' ') return;
+    m_typeAheadLastTick = now;
+
+    const auto& vis = m_tab.visibleIndices;
+    int count = static_cast<int>(vis.size());
+
+    auto findPrefix = [&](const std::wstring& prefix, int startIdx) -> int {
+        for (int offset = 0; offset < count; ++offset) {
+            int i = (startIdx + offset) % count;
+            if (StartsWithIgnoreCase(m_tab.allEntries[vis[i]].name, prefix)) return i;
+        }
+        return -1;
+    };
+
+    int matchIdx = -1;
+    std::wstring chStr(1, ch);
+    if (m_typeAheadQuery.size() == 1 && StartsWithIgnoreCase(chStr, m_typeAheadQuery)) {
+        // First check if a filename actually starts with the doubled letter (e.g. "aa...")
+        std::wstring doubled = m_typeAheadQuery + ch;
+        matchIdx = findPrefix(doubled, 0);
+        if (matchIdx >= 0) {
+            m_typeAheadQuery = doubled;
+        } else {
+            // Cycle to the next item starting with that same letter (Windows Explorer behavior)
+            int start = (m_tab.lastClickedIdx >= 0) ? ((m_tab.lastClickedIdx + 1) % count) : 0;
+            matchIdx = findPrefix(m_typeAheadQuery, start);
+        }
+    } else {
+        m_typeAheadQuery.push_back(ch);
+        int start = (m_typeAheadQuery.size() == 1 || m_tab.lastClickedIdx < 0) ? 0 : m_tab.lastClickedIdx;
+        matchIdx = findPrefix(m_typeAheadQuery, start);
+    }
+
+    if (matchIdx >= 0) {
+        for (auto& e : m_tab.allEntries) e.selected = false;
+        m_tab.allEntries[vis[matchIdx]].selected = true;
+        m_tab.lastClickedIdx = matchIdx;
+        EnsureItemVisible(matchIdx);
+        Invalidate();
+    }
 }
 
 LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -2288,6 +2446,78 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     switch (msg) {
+    case WM_NCCALCSIZE: {
+        if (wParam == TRUE) {
+            auto* nccsp = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+            if (IsZoomed(hwnd)) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                int fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                int fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                nccsp->rgrc[0].left += fx;
+                nccsp->rgrc[0].top += fy;
+                nccsp->rgrc[0].right -= fx;
+                nccsp->rgrc[0].bottom -= fy;
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_NCHITTEST: {
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        RECT wr{};
+        GetWindowRect(hwnd, &wr);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        int border = WinUtils::Scale(6, scale);
+        if (!IsZoomed(hwnd)) {
+            bool left   = pt.x < wr.left + border;
+            bool right  = pt.x >= wr.right - border;
+            bool top    = pt.y < wr.top + border;
+            bool bottom = pt.y >= wr.bottom - border;
+            if (top && left)     return HTTOPLEFT;
+            if (top && right)    return HTTOPRIGHT;
+            if (bottom && left)  return HTBOTTOMLEFT;
+            if (bottom && right) return HTBOTTOMRIGHT;
+            if (left)            return HTLEFT;
+            if (right)           return HTRIGHT;
+            if (top)             return HTTOP;
+            if (bottom)          return HTBOTTOM;
+        }
+        POINT cpt = pt;
+        ScreenToClient(hwnd, &cpt);
+        float cx = cpt.x / scale;
+        float cy = cpt.y / scale;
+        if (cy >= 0.0f && cy < kToolBarH && !self->IsPointOnToolbarControl(cx, cy)) {
+            return HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    case WM_TIMER: {
+        if (wParam == kMarqueeScrollTimerId && self->m_isMarquee) {
+            float delta = 0.0f;
+            if (self->m_marqueeRawY < self->m_listRect.top) {
+                delta = -std::clamp((self->m_listRect.top - self->m_marqueeRawY) * 0.45f, 8.0f, 36.0f);
+            } else if (self->m_marqueeRawY > self->m_listRect.bottom) {
+                delta = std::clamp((self->m_marqueeRawY - self->m_listRect.bottom) * 0.45f, 8.0f, 36.0f);
+            }
+            if (delta != 0.0f) {
+                float viewH = self->m_listRect.bottom - self->m_listRect.top;
+                float totalH = 0.0f;
+                if (!self->m_tab.view.isGrid) {
+                    totalH = static_cast<float>(self->m_tab.visibleIndices.size()) * kRowH;
+                } else {
+                    int cols = std::max(1, self->m_gridCols);
+                    int rows = (static_cast<int>(self->m_tab.visibleIndices.size()) + cols - 1) / cols;
+                    totalH = rows * (kGridCellH + kGridGap) + 20.0f;
+                }
+                float maxScroll = std::max(0.0f, totalH - viewH);
+                self->m_tab.scrollY = std::clamp(self->m_tab.scrollY + delta, 0.0f, maxScroll);
+                self->UpdateMarqueeSelection((GetKeyState(VK_CONTROL) & 0x8000) != 0);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    }
     case WM_APP_FOLDER_SIZE_READY:
         self->ApplyPendingFolderSizes();
         return 0;
@@ -2309,7 +2539,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_CTLCOLOREDIT: {
         HDC hdc = reinterpret_cast<HDC>(wParam);
         SetTextColor(hdc, Theme::ColorRefText);
-        SetBkColor(hdc, Theme::ColorRefSurface);
+        SetBkColor(hdc, Theme::ColorRefInputFocus);
         return reinterpret_cast<LRESULT>(self->m_editBgBrush);
     }
     case WM_SETCURSOR: {
@@ -2331,6 +2561,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         self->HandleExternalDrop(reinterpret_cast<HDROP>(wParam));
         return 0;
     case WM_CAPTURECHANGED:
+        if (self->m_isMarquee) self->EndMarqueeSelection();
         if (self->m_isDragging) self->CancelDrag();
         if (self->m_isReorderingQuick) {
             self->m_isReorderingQuick = false;
@@ -2353,6 +2584,20 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
+
+        if (self->m_isMarquee) {
+            self->m_marqueeRawY = y;
+            self->m_marqueeCurX = std::clamp(x, self->m_listRect.left, self->m_listRect.right);
+            self->m_marqueeCurY = std::clamp(y, self->m_listRect.top, self->m_listRect.bottom);
+            if (y < self->m_listRect.top || y > self->m_listRect.bottom) {
+                SetTimer(hwnd, kMarqueeScrollTimerId, 25, nullptr);
+            } else {
+                KillTimer(hwnd, kMarqueeScrollTimerId);
+            }
+            self->UpdateMarqueeSelection((wParam & MK_CONTROL) != 0);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
 
         if (self->m_resizingSidebar) {
             self->m_sidebarW = std::clamp(self->m_resizeOrigWidth + (x - self->m_resizeStartX), 140.0f, 420.0f);
@@ -2385,8 +2630,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
-        if (self->m_resizingCol >= 0 && self->m_resizingCol < kExplorerColCount && !self->m_tabs.empty()) {
-            auto& vs = self->m_tabs[self->m_activeTab].view;
+        if (self->m_resizingCol >= 0 && self->m_resizingCol < kExplorerColCount) {
+            auto& vs = self->m_tab.view;
             float minW = (self->m_resizingCol == 0) ? 120.0f : 60.0f;
             float maxW = (self->m_resizingCol == 0) ? 1200.0f : 600.0f;
             vs.colWidth[self->m_resizingCol] = std::clamp(self->m_resizeOrigWidth + (x - self->m_resizeStartX), minW, maxW);
@@ -2439,19 +2684,12 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
-        int hTab = -1, hTabClose = -1, hTb = -1, hBc = -1, hSide = -1, hQRem = -1, hItem = -1;
-        bool hNew = PtIn(self->m_newTabRect, x, y);
+        int hTb = -1, hWin = -1, hBc = -1, hSide = -1, hQRem = -1, hItem = -1;
         bool hQAdd = PtIn(self->m_quickAddRect, x, y);
         bool hSideDiv = self->HitTestSidebarDivider(x, y);
 
-        for (int i = 0; i < static_cast<int>(self->m_tabRects.size()); ++i) {
-            if (PtIn(self->m_tabRects[i], x, y)) {
-                hTab = i;
-                if (PtIn(self->m_tabCloseRects[i], x, y)) hTabClose = i;
-                break;
-            }
-        }
         for (int i = 0; i < 8; ++i) if (PtIn(self->m_toolbarBtns[i], x, y)) { hTb = i; break; }
+        for (int i = 0; i < 3; ++i) if (PtIn(self->m_winBtns[i], x, y)) { hWin = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_breadcrumbs.size()); ++i) if (PtIn(self->m_breadcrumbs[i].rect, x, y)) { hBc = i; break; }
 
         int sideIdx = 0;
@@ -2469,14 +2707,12 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         hItem = self->HitTestItemIndex(x, y);
 
-        if (hTab != self->m_hoverTab || hTabClose != self->m_hoverTabClose || hNew != self->m_hoverNewTab ||
-            hTb != self->m_hoverToolbarBtn || hBc != self->m_hoverBreadcrumb || hSide != self->m_hoverSidebar ||
+        if (hTb != self->m_hoverToolbarBtn || hWin != self->m_hoverWinBtn ||
+            hBc != self->m_hoverBreadcrumb || hSide != self->m_hoverSidebar ||
             hQRem != self->m_hoverQuickRemove || hQAdd != self->m_hoverQuickAdd || hItem != self->m_hoverItem ||
             hSideDiv != self->m_hoverSidebarDivider) {
-            self->m_hoverTab = hTab;
-            self->m_hoverTabClose = hTabClose;
-            self->m_hoverNewTab = hNew;
             self->m_hoverToolbarBtn = hTb;
+            self->m_hoverWinBtn = hWin;
             self->m_hoverBreadcrumb = hBc;
             self->m_hoverSidebar = hSide;
             self->m_hoverQuickRemove = hQRem;
@@ -2489,9 +2725,9 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
-        self->m_hoverTab = self->m_hoverTabClose = self->m_hoverToolbarBtn = self->m_hoverBreadcrumb =
+        self->m_hoverToolbarBtn = self->m_hoverWinBtn = self->m_hoverBreadcrumb =
             self->m_hoverSidebar = self->m_hoverQuickRemove = self->m_hoverItem = -1;
-        self->m_hoverNewTab = self->m_hoverQuickAdd = self->m_hoverSidebarDivider = false;
+        self->m_hoverQuickAdd = self->m_hoverSidebarDivider = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
@@ -2501,6 +2737,10 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_LBUTTONUP: {
+        if (self->m_isMarquee) {
+            self->EndMarqueeSelection();
+            return 0;
+        }
         if (self->m_resizingSidebar) {
             self->m_resizingSidebar = false;
             ReleaseCapture();
@@ -2536,7 +2776,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             self->m_quickDragPending = false;
             self->m_quickDragIdx = -1;
             if (idx >= 0 && idx < static_cast<int>(self->m_quickAccess.size())) {
-                self->NavigateTab(self->m_activeTab, self->m_quickAccess[idx].path, true);
+                self->Navigate(self->m_quickAccess[idx].path, true);
             }
             return 0;
         }
@@ -2549,8 +2789,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (self->m_dragPending) {
             self->m_dragPending = false;
-            if (self->m_deferSingleSelectIdx >= 0 && !self->m_tabs.empty()) {
-                auto& tab = self->m_tabs[self->m_activeTab];
+            if (self->m_deferSingleSelectIdx >= 0) {
+                auto& tab = self->m_tab;
                 if (self->m_deferSingleSelectIdx < static_cast<int>(tab.visibleIndices.size())) {
                     for (auto& e : tab.allEntries) e.selected = false;
                     tab.allEntries[tab.visibleIndices[self->m_deferSingleSelectIdx]].selected = true;
@@ -2563,10 +2803,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         if (self->m_resizingCol >= 0) {
             self->m_resizingCol = -1;
             ReleaseCapture();
-            if (!self->m_tabs.empty()) {
-                const auto& t = self->m_tabs[self->m_activeTab];
-                ExplorerStore::SaveFolderView(t.path, t.view);
-            }
+            const auto& t = self->m_tab;
+            ExplorerStore::SaveFolderView(t.path, t.view);
         }
         return 0;
     }
@@ -2577,12 +2815,6 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MBUTTONUP: {
-        float scale = WinUtils::GetDpiScale(hwnd);
-        float x = static_cast<short>(LOWORD(lParam)) / scale;
-        float y = static_cast<short>(HIWORD(lParam)) / scale;
-        for (int i = 0; i < static_cast<int>(self->m_tabRects.size()); ++i) {
-            if (PtIn(self->m_tabRects[i], x, y)) { self->CloseTab(i); return 0; }
-        }
         self->GoUp();
         return 0;
     }
@@ -2594,28 +2826,30 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MOUSEWHEEL: {
-        if (!self->m_tabs.empty()) {
-            int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            auto& tab = self->m_tabs[self->m_activeTab];
-            if (!tab.view.isGrid && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
-                tab.scrollX -= (delta / 120.0f) * 64.0f;
-            } else {
-                float step = tab.view.isGrid ? (kGridCellH * 0.85f) : (kRowH * 3.0f);
-                tab.scrollY -= (delta / 120.0f) * step;
-            }
-            InvalidateRect(hwnd, nullptr, FALSE);
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        auto& tab = self->m_tab;
+        if (!tab.view.isGrid && (GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            tab.scrollX -= (delta / 120.0f) * 64.0f;
+        } else {
+            float step = tab.view.isGrid ? (kGridCellH * 0.85f) : (kRowH * 3.0f);
+            tab.scrollY -= (delta / 120.0f) * step;
         }
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
     case WM_MOUSEHWHEEL: {
-        if (!self->m_tabs.empty() && !self->m_tabs[self->m_activeTab].view.isGrid) {
+        if (!self->m_tab.view.isGrid) {
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            self->m_tabs[self->m_activeTab].scrollX += (delta / 120.0f) * 64.0f;
+            self->m_tab.scrollX += (delta / 120.0f) * 64.0f;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
     }
     case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE && self->m_isMarquee) {
+            self->EndMarqueeSelection();
+            return 0;
+        }
         if (wParam == VK_ESCAPE && self->m_isReorderingQuick) {
             self->m_isReorderingQuick = false;
             self->m_quickDragPending = false;
@@ -2630,6 +2864,11 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         self->HandleKeyDown(wParam);
+        return 0;
+    case WM_CHAR:
+        if (!self->m_inlineEditActive) {
+            self->HandleChar(static_cast<wchar_t>(wParam));
+        }
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);

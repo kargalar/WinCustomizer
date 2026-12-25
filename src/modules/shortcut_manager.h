@@ -11,6 +11,7 @@
 constexpr UINT WM_APP_EXEC_SHORTCUT = WM_APP + 120;
 constexpr UINT VK_MOUSE_WHEEL_UP    = 0x1001;
 constexpr UINT VK_MOUSE_WHEEL_DOWN  = 0x1002;
+constexpr UINT VK_MOUSE_WHEEL_ANY   = 0x1003;
 
 enum class ShortcutActionType {
     TypeText = 0,
@@ -44,14 +45,11 @@ enum class ShortcutActionType {
     COUNT
 };
 
-struct ShortcutRule {
-    bool enabled = true;
+struct ShortcutTrigger {
     bool isTextTrigger = false; // false = Hotkey ("Ctrl+Alt+T"), true = Text (".ib")
     std::wstring trigger;       // e.g. ".ib" or "Ctrl+Alt+T"
-    ShortcutActionType action = ShortcutActionType::TypeText;
-    std::wstring payload;       // text to type, path/URL to open, or target keys to send
 
-    // Parsed hotkey fields (populated on Load/Add for O(1) hook matching)
+    // Parsed hotkey fields (populated on Load/Add/Update for O(1) hook matching)
     bool modCtrl = false;
     bool modAlt = false;
     bool modShift = false;
@@ -59,19 +57,47 @@ struct ShortcutRule {
     UINT vk = 0;
 };
 
+struct ShortcutRule {
+    bool enabled = true;
+    ShortcutActionType action = ShortcutActionType::TypeText;
+    std::wstring payload;       // text to type, path/URL to open, or target keys to send
+    std::vector<ShortcutTrigger> triggers;
+};
+
 struct AutomationRule {
     bool enabled = true;
     bool toggleLoop = false; // false = Run once; true = Toggle continuous loop on/off
     std::wstring name;
-    std::wstring trigger;    // e.g. "F1", "Alt+S", "Alt+G"
+    std::wstring trigger;    // e.g. "F1", "Alt+S", or multiple comma-separated: "F1, MouseX1"
     std::wstring script;     // Multi-line editable automation script
 
-    // Parsed hotkey fields
-    bool modCtrl = false;
-    bool modAlt = false;
-    bool modShift = false;
-    bool modWin = false;
-    UINT vk = 0;
+    // Parsed hotkey fields (supports multiple triggers separated by , or ;)
+    std::vector<ShortcutTrigger> parsedTriggers;
+};
+
+enum class ShortcutSourceKind {
+    None = 0,
+    ShortcutRule,
+    Automation,
+    MonitorPreset,
+    WindowOpacity,
+    TextCapture,
+    Clipboard,
+    BuiltIn
+};
+
+struct ShortcutBindingRef {
+    ShortcutSourceKind kind = ShortcutSourceKind::None;
+    int index = -1;
+    int subIndex = -1;
+};
+
+struct ShortcutConflict {
+    ShortcutSourceKind kind = ShortcutSourceKind::None;
+    int index = -1;
+    int subIndex = -1;
+    std::wstring triggerText;
+    std::wstring label;
 };
 
 class ShortcutManager {
@@ -92,7 +118,8 @@ public:
 
     std::vector<ShortcutRule>& Rules() { return m_rules; }
     const std::vector<ShortcutRule>& Rules() const { return m_rules; }
-    void AddRule(ShortcutRule rule);
+    size_t AddRule(ShortcutRule rule);
+    void UpdateRule(size_t index, ShortcutRule rule);
     void RemoveRule(size_t index);
     void ToggleRule(size_t index);
 
@@ -109,15 +136,23 @@ public:
     void SetOnAutomationStateChanged(std::function<void()> cb) { m_onAutoStateChanged = std::move(cb); }
 
     static const wchar_t* ActionName(ShortcutActionType t);
-    static void ParseHotkeyString(ShortcutRule& r);
+    static void ParseTrigger(ShortcutTrigger& t);
+    static void ParseRuleTriggers(ShortcutRule& r);
     static void ParseAutomationHotkey(AutomationRule& a);
+    void SendKeyCombo(const std::wstring& combo);
+
+    // Application-wide shortcut conflict detection
+    std::vector<ShortcutConflict> FindConflictsForTrigger(const ShortcutTrigger& trigger, ShortcutBindingRef exclude = {}) const;
+    std::vector<ShortcutConflict> FindConflictsForHotkeyString(const std::wstring& hotkeyStr, ShortcutBindingRef exclude = {}) const;
+    std::vector<ShortcutConflict> FindRuleConflicts(size_t ruleIndex) const;
+    std::vector<ShortcutConflict> FindAutomationConflicts(size_t autoIndex) const;
+    static std::wstring FormatConflictSummary(const std::vector<ShortcutConflict>& conflicts, size_t maxShown = 2);
 
 private:
     ShortcutManager() = default;
     void ReleaseHeldModifiers();
     void SendBackspaces(int count);
     void SendUnicodeText(const std::wstring& text);
-    void SendKeyCombo(const std::wstring& combo);
     void RunAutomationWorker(size_t index, AutomationRule rule, std::shared_ptr<std::atomic<bool>> stopFlag);
     void ExecuteAutomationScript(const std::wstring& script, const std::shared_ptr<std::atomic<bool>>& stopFlag, bool& didSleep);
     void NotifyAutomationStateChanged();
@@ -135,4 +170,7 @@ private:
     bool m_swallowedMMB = false;
     bool m_swallowedX1 = false;
     bool m_swallowedX2 = false;
+    bool m_swallowedVolUp = false;
+    bool m_swallowedVolDown = false;
+    bool m_swallowedVolMute = false;
 };
