@@ -1,0 +1,71 @@
+#pragma once
+#include "core/d2d_renderer.h"
+#include "core/system_media.h"
+#include <cstdint>
+#include <string>
+#include <windows.h>
+
+enum class FlyoutMode { Volume, Brightness, Media, Toast };
+
+class MediaFlyout {
+public:
+    static MediaFlyout& Instance();
+
+    void ShowVolume();
+    void ShowBrightness();
+    void ShowMedia();
+    void ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph = L"\uE7F4");
+    void Hide();
+
+private:
+    MediaFlyout() = default;
+
+    // OSD window (Volume / Brightness / Toast — bottom-center)
+    void EnsureOsdWindow();
+    void PresentOsd(FlyoutMode mode);
+    void ResetOsdAutoHideTimer();
+    void PaintOsd();
+    void HandleOsdClick(float x, float y);
+    static LRESULT CALLBACK OsdWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    // Separate Active Media window (Cover art + Track + Controls — bottom-left)
+    void EnsureMediaWindow();
+    void PresentMedia();
+    void RefreshMediaState();
+    void EnsureCoverBitmap();
+    void ResetMediaAutoHideTimer();
+    void PaintMedia();
+    void HandleMediaClick(float x, float y);
+    static LRESULT CALLBACK MediaWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    // OSD window state
+    HWND m_hwnd = nullptr;
+    D2DRenderer m_d2d;
+    FlyoutMode m_mode = FlyoutMode::Volume;
+
+    int m_volume = 50;
+    bool m_muted = false;
+    int m_brightness = 75;
+    std::wstring m_toastTitle;
+    std::wstring m_toastSub;
+    std::wstring m_toastIcon;
+
+    bool m_osdHovered = false;
+    bool m_osdTrackingMouse = false;
+    bool m_muteHovered = false;
+    D2D1_RECT_F m_sliderRect{};
+    D2D1_RECT_F m_muteBtn{};
+
+    // Media window state
+    HWND m_mediaHwnd = nullptr;
+    D2DRenderer m_mediaD2d;
+    SystemMedia::ActiveMediaInfo m_mediaInfo;
+    ComPtr<ID2D1Bitmap> m_coverBmp;
+    ID2D1HwndRenderTarget* m_coverTarget = nullptr;
+    uint64_t m_coverVersion = 0;
+
+    bool m_mediaHovered = false;
+    bool m_mediaTrackingMouse = false;
+    int m_mediaHoverBtn = -1; // 0=Prev, 1=PlayPause, 2=Next
+    D2D1_RECT_F m_mediaBtns[3]{};
+};

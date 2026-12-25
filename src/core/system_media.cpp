@@ -1,0 +1,731 @@
+#include "core/system_media.h"
+#include <unknwn.h>
+#include <algorithm>
+#include <atomic>
+#include <audiopolicy.h>
+#include <cwctype>
+#include <endpointvolume.h>
+#include <highlevelmonitorconfigurationapi.h>
+#include <mmdeviceapi.h>
+#include <mutex>
+#include <ntddvdeo.h>
+#include <physicalmonitorenumerationapi.h>
+#include <thread>
+#include <vector>
+#include <winioctl.h>
+#include <wrl/client.h>
+
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+bool WithMasterVolume(auto&& fn) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return false;
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+        return false;
+    }
+    ComPtr<IAudioEndpointVolume> vol;
+    if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(vol.GetAddressOf()))) || !vol) {
+        return false;
+    }
+    fn(vol.Get());
+    return true;
+}
+
+void SendMediaKey(WORD vk) {
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = vk;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = vk;
+    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+}
+
+int g_cachedBrightness = 75;
+
+bool TryGetLcdBrightness(int& outPercent) {
+    HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hLcd == INVALID_HANDLE_VALUE) return false;
+    DISPLAY_BRIGHTNESS db{};
+    DWORD ret = 0;
+    bool ok = DeviceIoControl(hLcd, IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS, nullptr, 0, &db, sizeof(db), &ret, nullptr) != FALSE;
+    CloseHandle(hLcd);
+    if (ok) {
+        outPercent = (db.ucDisplayPolicy == DISPLAYPOLICY_DC) ? db.ucDCBrightness : db.ucACBrightness;
+        return true;
+    }
+    return false;
+}
+
+bool TrySetLcdBrightness(int percent) {
+    HANDLE hLcd = CreateFileW(L"\\\\.\\LCD", GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hLcd == INVALID_HANDLE_VALUE) return false;
+    DISPLAY_BRIGHTNESS db{};
+    db.ucDisplayPolicy = DISPLAYPOLICY_BOTH;
+    db.ucACBrightness = static_cast<UCHAR>(percent);
+    db.ucDCBrightness = static_cast<UCHAR>(percent);
+    DWORD ret = 0;
+    bool ok = DeviceIoControl(hLcd, IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS, &db, sizeof(db), nullptr, 0, &ret, nullptr) != FALSE;
+    CloseHandle(hLcd);
+    return ok;
+}
+
+bool TryGetDdcBrightness(int& outPercent) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    DWORD count = 0;
+    if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return false;
+    std::vector<PHYSICAL_MONITOR> mons(count);
+    if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return false;
+    DWORD minB = 0, curB = 0, maxB = 100;
+    bool ok = GetMonitorBrightness(mons[0].hPhysicalMonitor, &minB, &curB, &maxB) != FALSE;
+    DestroyPhysicalMonitors(count, mons.data());
+    if (ok && maxB > minB) {
+        outPercent = static_cast<int>(((curB - minB) * 100) / (maxB - minB));
+        return true;
+    }
+    return false;
+}
+
+bool TrySetDdcBrightness(int percent) {
+    struct DdcCtx {
+        int percent;
+        bool anyOk;
+    };
+    DdcCtx ctx{percent, false};
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hMon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<DdcCtx*>(lp);
+        DWORD count = 0;
+        if (!GetNumberOfPhysicalMonitorsFromHMONITOR(hMon, &count) || count == 0) return TRUE;
+        std::vector<PHYSICAL_MONITOR> mons(count);
+        if (!GetPhysicalMonitorsFromHMONITOR(hMon, count, mons.data())) return TRUE;
+        for (DWORD i = 0; i < count; ++i) {
+            DWORD minB = 0, curB = 0, maxB = 100;
+            if (GetMonitorBrightness(mons[i].hPhysicalMonitor, &minB, &curB, &maxB) && maxB > minB) {
+                DWORD val = minB + ((maxB - minB) * static_cast<DWORD>(c->percent)) / 100;
+                if (SetMonitorBrightness(mons[i].hPhysicalMonitor, val)) c->anyOk = true;
+            }
+        }
+        DestroyPhysicalMonitors(count, mons.data());
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.anyOk;
+}
+
+std::wstring TrimStr(std::wstring s) {
+    auto isSpace = [](wchar_t ch) { return std::iswspace(ch) != 0 || ch == L'\u200B'; };
+    while (!s.empty() && isSpace(s.front())) s.erase(s.begin());
+    while (!s.empty() && isSpace(s.back())) s.pop_back();
+    return s;
+}
+
+std::wstring ToLowerStr(std::wstring s) {
+    for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
+    return s;
+}
+
+std::wstring CleanMediaTitle(std::wstring t) {
+    t = TrimStr(std::move(t));
+    static constexpr const wchar_t* kSuffixes[] = {
+        L" - Google Chrome",
+        L" - Microsoft\u200B Edge",
+        L" - Microsoft Edge",
+        L" - Brave",
+        L" - Mozilla Firefox",
+        L" \u2014 Mozilla Firefox",
+        L" - Opera",
+        L" - Opera GX",
+        L" - Vivaldi",
+        L" - Zen Browser",
+        L" \u2014 Zen Browser",
+        L" - YouTube Music",
+        L" - YouTube",
+        L" - VLC media player",
+    };
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        for (const wchar_t* suf : kSuffixes) {
+            size_t slen = wcslen(suf);
+            if (t.size() > slen && t.compare(t.size() - slen, slen, suf) == 0) {
+                t.erase(t.size() - slen);
+                t = TrimStr(std::move(t));
+                stripped = true;
+            }
+        }
+    }
+    return t;
+}
+
+std::wstring FriendlyAppName(const std::wstring& raw) {
+    std::wstring s = TrimStr(raw);
+    if (s.empty()) return {};
+
+    size_t slash = s.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) s = s.substr(slash + 1);
+
+    size_t bang = s.find(L'!');
+    if (bang != std::wstring::npos && bang + 1 < s.size()) {
+        std::wstring appPart = s.substr(bang + 1);
+        size_t dot = appPart.find_last_of(L'.');
+        if (dot != std::wstring::npos && dot + 1 < appPart.size()) {
+            appPart = appPart.substr(dot + 1);
+        }
+        if (!appPart.empty() && ToLowerStr(appPart) != L"app") {
+            s = appPart;
+        } else {
+            s = s.substr(0, bang);
+            size_t us = s.find(L'_');
+            if (us != std::wstring::npos) s = s.substr(0, us);
+        }
+    }
+
+    std::wstring low = ToLowerStr(s);
+    if (low.size() > 4 && low.compare(low.size() - 4, 4, L".exe") == 0) {
+        s.erase(s.size() - 4);
+        low.erase(low.size() - 4);
+    }
+
+    if (low == L"chrome") return L"Google Chrome";
+    if (low == L"msedge") return L"Microsoft Edge";
+    if (low == L"firefox") return L"Firefox";
+    if (low == L"brave") return L"Brave";
+    if (low == L"opera") return L"Opera";
+    if (low == L"vivaldi") return L"Vivaldi";
+    if (low == L"spotify") return L"Spotify";
+    if (low == L"vlc") return L"VLC";
+    if (low == L"zunemusic" || low == L"microsoft.media.player") return L"Medya Oynatıcı";
+    if (low.find(L"applemusic") != std::wstring::npos) return L"Apple Music";
+    if (low == L"discord") return L"Discord";
+
+    if (!s.empty()) s[0] = static_cast<wchar_t>(std::towupper(s[0]));
+    return s;
+}
+
+std::wstring GetProcessExeName(DWORD pid) {
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    wchar_t path[MAX_PATH] = {};
+    DWORD len = MAX_PATH;
+    std::wstring res;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &len) && len > 0) {
+        res.assign(path, len);
+        size_t slash = res.find_last_of(L"\\/");
+        if (slash != std::wstring::npos) res = res.substr(slash + 1);
+    }
+    CloseHandle(hProc);
+    return res;
+}
+
+std::wstring FindWindowTitleForPid(DWORD targetPid) {
+    struct FindCtx {
+        DWORD pid;
+        std::wstring visibleTitle;
+        std::wstring hiddenTitle;
+    };
+    FindCtx ctx{targetPid, {}, {}};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<FindCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid != c->pid) return TRUE;
+        wchar_t buf[256] = {};
+        if (GetWindowTextW(hwnd, buf, 256) <= 0) return TRUE;
+        std::wstring t = TrimStr(buf);
+        if (t.empty()) return TRUE;
+        if (t == L"Default IME" || t == L"MSCTFIME UI" || t == L"GDI+ Window") return TRUE;
+        if (IsWindowVisible(hwnd)) {
+            if (c->visibleTitle.empty() || t.size() > c->visibleTitle.size()) {
+                c->visibleTitle = std::move(t);
+            }
+        } else if (c->hiddenTitle.empty()) {
+            c->hiddenTitle = std::move(t);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return !ctx.visibleTitle.empty() ? ctx.visibleTitle : ctx.hiddenTitle;
+}
+
+std::vector<uint8_t> ReadThumbnailBytes(const winrt::Windows::Storage::Streams::IRandomAccessStreamReference& thumbRef) {
+    std::vector<uint8_t> bytes;
+    if (!thumbRef) return bytes;
+    try {
+        auto stream = thumbRef.OpenReadAsync().get();
+        if (!stream) return bytes;
+        uint64_t size64 = stream.Size();
+        if (size64 == 0 || size64 > 8 * 1024 * 1024) return bytes;
+        uint32_t size = static_cast<uint32_t>(size64);
+        winrt::Windows::Storage::Streams::DataReader reader(stream.GetInputStreamAt(0));
+        uint32_t loaded = reader.LoadAsync(size).get();
+        if (loaded > 0) {
+            bytes.resize(loaded);
+            reader.ReadBytes(winrt::array_view<uint8_t>(bytes.data(), bytes.data() + loaded));
+        }
+        reader.Close();
+        stream.Close();
+    } catch (...) {
+        bytes.clear();
+    }
+    return bytes;
+}
+
+SystemMedia::ActiveMediaInfo QuerySmtcInfo(
+    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager& manager,
+    const std::wstring& prevTrackKey,
+    const std::vector<uint8_t>& prevThumbBytes,
+    uint64_t& thumbVersionCounter,
+    std::wstring& outTrackKey) {
+    using namespace winrt::Windows::Media::Control;
+
+    SystemMedia::ActiveMediaInfo result;
+    outTrackKey.clear();
+
+    if (!manager) {
+        manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+    }
+    if (!manager) return result;
+
+    auto current = manager.GetCurrentSession();
+    std::wstring currentId;
+    if (current) {
+        try { currentId = current.SourceAppUserModelId().c_str(); } catch (...) {}
+    }
+
+    struct Candidate {
+        GlobalSystemMediaTransportControlsSession session;
+        int priority;
+        bool isPlaying;
+    };
+    std::vector<Candidate> candidates;
+
+    auto scoreSession = [&](const GlobalSystemMediaTransportControlsSession& s, bool isCurrent) {
+        try {
+            auto info = s.GetPlaybackInfo();
+            auto status = info ? info.PlaybackStatus() : GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+            if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) return;
+            int prio = 1;
+            bool playing = false;
+            if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                prio = 30;
+                playing = true;
+            } else if (status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing ||
+                       status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused ||
+                       status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened) {
+                prio = 20;
+            } else {
+                prio = 10;
+            }
+            if (isCurrent) prio += 5;
+            candidates.push_back({s, prio, playing});
+        } catch (...) {}
+    };
+
+    try {
+        auto sessions = manager.GetSessions();
+        for (uint32_t i = 0; i < sessions.Size(); ++i) {
+            auto s = sessions.GetAt(i);
+            bool isCur = false;
+            if (current) {
+                try {
+                    isCur = (std::wstring(s.SourceAppUserModelId().c_str()) == currentId);
+                } catch (...) {}
+            }
+            scoreSession(s, isCur);
+        }
+    } catch (...) {}
+
+    if (candidates.empty() && current) {
+        scoreSession(current, true);
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [](const Candidate& a, const Candidate& b) { return a.priority > b.priority; });
+
+    SystemMedia::ActiveMediaInfo playingAppFallback;
+    for (const auto& cand : candidates) {
+        try {
+            std::wstring appName = FriendlyAppName(cand.session.SourceAppUserModelId().c_str());
+            auto props = cand.session.TryGetMediaPropertiesAsync().get();
+            if (props) {
+                std::wstring title = CleanMediaTitle(props.Title().c_str());
+                std::wstring artist = TrimStr(props.Artist().c_str());
+                if (!title.empty() || !artist.empty()) {
+                    result.hasMedia = true;
+                    result.isPlaying = cand.isPlaying;
+                    result.title = !title.empty() ? title : artist;
+                    result.artist = (!title.empty() && !artist.empty()) ? artist : L"";
+                    result.sourceApp = appName;
+
+                    outTrackKey = result.title + L"|" + result.artist + L"|" + result.sourceApp;
+                    if (outTrackKey == prevTrackKey && !prevThumbBytes.empty()) {
+                        result.thumbnailBytes = prevThumbBytes;
+                        result.thumbnailVersion = thumbVersionCounter;
+                    } else {
+                        result.thumbnailBytes = ReadThumbnailBytes(props.Thumbnail());
+                        if (result.thumbnailBytes != prevThumbBytes) {
+                            ++thumbVersionCounter;
+                        }
+                        result.thumbnailVersion = thumbVersionCounter;
+                    }
+                    return result;
+                }
+            }
+            if (cand.isPlaying && !playingAppFallback.hasMedia && !appName.empty()) {
+                playingAppFallback.hasMedia = true;
+                playingAppFallback.isPlaying = true;
+                playingAppFallback.title = appName;
+                playingAppFallback.sourceApp = appName;
+            }
+        } catch (...) {}
+    }
+
+    if (playingAppFallback.hasMedia) {
+        if (!prevThumbBytes.empty()) ++thumbVersionCounter;
+        playingAppFallback.thumbnailVersion = thumbVersionCounter;
+        return playingAppFallback;
+    }
+
+    if (!prevThumbBytes.empty()) ++thumbVersionCounter;
+    result.thumbnailVersion = thumbVersionCounter;
+    return result;
+}
+
+class SmtcWorker {
+public:
+    static SmtcWorker& Instance() {
+        static SmtcWorker inst;
+        return inst;
+    }
+
+    SystemMedia::ActiveMediaInfo GetInfo() {
+        EnsureStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_mtx);
+            ULONGLONG now = GetTickCount64();
+            if (!m_invalidated.load() && (now - m_lastTick) < 250) {
+                return m_cachedInfo;
+            }
+        }
+        if (m_reqEvent && m_doneEvent) {
+            ResetEvent(m_doneEvent);
+            SetEvent(m_reqEvent);
+            WaitForSingleObject(m_doneEvent, 350);
+        }
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_cachedInfo;
+    }
+
+    void Invalidate() {
+        m_invalidated.store(true);
+    }
+
+    void Shutdown() {
+        if (!m_started.exchange(false)) return;
+        if (m_stopEvent) SetEvent(m_stopEvent);
+        if (m_thread.joinable()) m_thread.join();
+        if (m_reqEvent) { CloseHandle(m_reqEvent); m_reqEvent = nullptr; }
+        if (m_doneEvent) { CloseHandle(m_doneEvent); m_doneEvent = nullptr; }
+        if (m_stopEvent) { CloseHandle(m_stopEvent); m_stopEvent = nullptr; }
+    }
+
+private:
+    void EnsureStarted() {
+        if (m_started.load()) return;
+        std::lock_guard<std::mutex> lock(m_initMtx);
+        if (m_started.load()) return;
+        m_reqEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        m_doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        m_started.store(true);
+        m_thread = std::thread([this]() { Run(); });
+    }
+
+    void Run() {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager manager{nullptr};
+        std::wstring lastTrackKey;
+        std::vector<uint8_t> lastThumbBytes;
+        uint64_t thumbVersion = 1;
+
+        HANDLE waits[2] = {m_stopEvent, m_reqEvent};
+        while (true) {
+            DWORD r = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
+            if (r == WAIT_OBJECT_0 + 1) {
+                SystemMedia::ActiveMediaInfo info;
+                std::wstring newTrackKey;
+                try {
+                    info = QuerySmtcInfo(manager, lastTrackKey, lastThumbBytes, thumbVersion, newTrackKey);
+                } catch (...) {
+                    manager = nullptr;
+                    try {
+                        info = QuerySmtcInfo(manager, lastTrackKey, lastThumbBytes, thumbVersion, newTrackKey);
+                    } catch (...) {
+                        manager = nullptr;
+                    }
+                }
+                lastTrackKey = std::move(newTrackKey);
+                lastThumbBytes = info.thumbnailBytes;
+                {
+                    std::lock_guard<std::mutex> lock(m_mtx);
+                    m_cachedInfo = std::move(info);
+                    m_lastTick = GetTickCount64();
+                    m_invalidated.store(false);
+                }
+                SetEvent(m_doneEvent);
+            }
+        }
+
+        manager = nullptr;
+        winrt::uninit_apartment();
+    }
+
+    std::mutex m_initMtx;
+    std::mutex m_mtx;
+    SystemMedia::ActiveMediaInfo m_cachedInfo;
+    ULONGLONG m_lastTick = 0;
+    std::atomic<bool> m_invalidated{true};
+    std::atomic<bool> m_started{false};
+    HANDLE m_reqEvent = nullptr;
+    HANDLE m_doneEvent = nullptr;
+    HANDLE m_stopEvent = nullptr;
+    std::thread m_thread;
+};
+
+std::wstring TryGetCoreAudioActiveMediaTitle() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return {};
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) {
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+            return {};
+        }
+    }
+    ComPtr<IAudioSessionManager2> mgr;
+    if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(mgr.GetAddressOf()))) || !mgr) {
+        return {};
+    }
+    ComPtr<IAudioSessionEnumerator> sessionEnum;
+    if (FAILED(mgr->GetSessionEnumerator(&sessionEnum)) || !sessionEnum) {
+        return {};
+    }
+    int count = 0;
+    if (FAILED(sessionEnum->GetCount(&count)) || count <= 0) {
+        return {};
+    }
+
+    std::wstring fallbackApp;
+    for (int i = 0; i < count; ++i) {
+        ComPtr<IAudioSessionControl> ctrl;
+        if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+
+        AudioSessionState state = AudioSessionStateInactive;
+        if (FAILED(ctrl->GetState(&state)) || state != AudioSessionStateActive) continue;
+
+        ComPtr<IAudioSessionControl2> ctrl2;
+        if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+        if (ctrl2->IsSystemSoundsSession() == S_OK) continue;
+
+        DWORD pid = 0;
+        ctrl2->GetProcessId(&pid);
+        if (pid != 0) {
+            std::wstring winTitle = CleanMediaTitle(FindWindowTitleForPid(pid));
+            if (!winTitle.empty() && winTitle != L"Spotify Free" && winTitle != L"Spotify Premium") {
+                return winTitle;
+            }
+            if (fallbackApp.empty()) {
+                std::wstring exe = GetProcessExeName(pid);
+                fallbackApp = FriendlyAppName(exe);
+            }
+        }
+        if (fallbackApp.empty()) {
+            LPWSTR disp = nullptr;
+            if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
+                std::wstring d = TrimStr(disp);
+                CoTaskMemFree(disp);
+                if (!d.empty() && d[0] != L'@') fallbackApp = d;
+            }
+        }
+    }
+    return fallbackApp;
+}
+
+std::wstring TryGetWindowFallbackMediaTitle() {
+    struct Ctx { std::wstring best; };
+    Ctx ctx;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        wchar_t title[256] = {};
+        if (GetWindowTextW(hwnd, title, 256) <= 0) return TRUE;
+        std::wstring t = TrimStr(title);
+        if (t.empty()) return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        std::wstring exeLow = ToLowerStr(GetProcessExeName(pid));
+        bool isKnownPlayerExe = (exeLow == L"spotify.exe" || exeLow == L"vlc.exe" ||
+                                 exeLow == L"foobar2000.exe" || exeLow == L"musicbee.exe" ||
+                                 exeLow == L"aimp.exe" || exeLow == L"mpv.exe" ||
+                                 exeLow == L"potplayermini64.exe" || exeLow == L"potplayermini.exe");
+
+        auto has = [&](const wchar_t* sub) { return t.find(sub) != std::wstring::npos; };
+        if (isKnownPlayerExe || has(L" - YouTube") || has(L"YouTube Music") || has(L"Spotify") ||
+            has(L"VLC media player") || has(L"SoundCloud") || has(L"Apple Music")) {
+            if (t == L"Spotify Free" || t == L"Spotify Premium" || t == L"Spotify" ||
+                t == L"Default IME" || t == L"MSCTFIME UI") {
+                return TRUE;
+            }
+            c->best = CleanMediaTitle(std::move(t));
+            if (!c->best.empty()) return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.best;
+}
+
+} // namespace
+
+namespace SystemMedia {
+
+int GetVolumePercent() {
+    int pct = 0;
+    WithMasterVolume([&](IAudioEndpointVolume* v) {
+        float scalar = 0.0f;
+        if (SUCCEEDED(v->GetMasterVolumeLevelScalar(&scalar))) {
+            pct = static_cast<int>(scalar * 100.0f + 0.5f);
+        }
+    });
+    return std::clamp(pct, 0, 100);
+}
+
+bool SetVolumePercent(int percent) {
+    percent = std::clamp(percent, 0, 100);
+    return WithMasterVolume([&](IAudioEndpointVolume* v) {
+        v->SetMasterVolumeLevelScalar(static_cast<float>(percent) / 100.0f, nullptr);
+        if (percent > 0) v->SetMute(FALSE, nullptr);
+    });
+}
+
+int AdjustVolume(int deltaPercent) {
+    int cur = GetVolumePercent();
+    int next = std::clamp(cur + deltaPercent, 0, 100);
+    SetVolumePercent(next);
+    return next;
+}
+
+bool IsMuted() {
+    BOOL muted = FALSE;
+    WithMasterVolume([&](IAudioEndpointVolume* v) { v->GetMute(&muted); });
+    return muted != FALSE;
+}
+
+bool ToggleMute() {
+    bool newState = false;
+    WithMasterVolume([&](IAudioEndpointVolume* v) {
+        BOOL cur = FALSE;
+        v->GetMute(&cur);
+        newState = (cur == FALSE);
+        v->SetMute(newState ? TRUE : FALSE, nullptr);
+    });
+    return newState;
+}
+
+int GetBrightnessPercent() {
+    int pct = g_cachedBrightness;
+    if (TryGetLcdBrightness(pct) || TryGetDdcBrightness(pct)) {
+        g_cachedBrightness = std::clamp(pct, 0, 100);
+    }
+    return g_cachedBrightness;
+}
+
+bool SetBrightnessPercent(int percent) {
+    percent = std::clamp(percent, 0, 100);
+    g_cachedBrightness = percent;
+    bool okLcd = TrySetLcdBrightness(percent);
+    bool okDdc = TrySetDdcBrightness(percent);
+    return okLcd || okDdc;
+}
+
+int AdjustBrightness(int deltaPercent) {
+    int cur = GetBrightnessPercent();
+    int next = std::clamp(cur + deltaPercent, 0, 100);
+    SetBrightnessPercent(next);
+    return next;
+}
+
+void MediaPlayPause() {
+    SmtcWorker::Instance().Invalidate();
+    SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+}
+
+void MediaNextTrack() {
+    SmtcWorker::Instance().Invalidate();
+    SendMediaKey(VK_MEDIA_NEXT_TRACK);
+}
+
+void MediaPrevTrack() {
+    SmtcWorker::Instance().Invalidate();
+    SendMediaKey(VK_MEDIA_PREV_TRACK);
+}
+
+ActiveMediaInfo GetActiveMediaInfo() {
+    // 1. Windows System Media Transport Controls (background browser tabs, minimized Spotify, UWP/Win32 players + cover art)
+    ActiveMediaInfo info = SmtcWorker::Instance().GetInfo();
+    if (info.hasMedia) return info;
+
+    // 2. Core Audio active render session fallback (apps playing audio without SMTC)
+    std::wstring title = TryGetCoreAudioActiveMediaTitle();
+    if (!title.empty()) {
+        info.hasMedia = true;
+        info.isPlaying = true;
+        info.title = std::move(title);
+        return info;
+    }
+
+    // 3. Window title fallback (including minimized known players)
+    title = TryGetWindowFallbackMediaTitle();
+    if (!title.empty()) {
+        info.hasMedia = true;
+        info.isPlaying = false;
+        info.title = std::move(title);
+        return info;
+    }
+
+    info.hasMedia = false;
+    info.title = L"Aktif Medya Yok";
+    return info;
+}
+
+std::wstring GetActiveMediaTitle() {
+    ActiveMediaInfo info = GetActiveMediaInfo();
+    if (!info.hasMedia) return L"Aktif Medya Yok";
+    if (!info.artist.empty()) {
+        std::wstring lowTitle = ToLowerStr(info.title);
+        std::wstring lowArtist = ToLowerStr(info.artist);
+        if (lowTitle.find(lowArtist) == std::wstring::npos) {
+            return info.title + L" - " + info.artist;
+        }
+    }
+    return info.title.empty() ? L"Aktif Medya Yok" : info.title;
+}
+
+void Shutdown() {
+    SmtcWorker::Instance().Shutdown();
+}
+
+} // namespace SystemMedia

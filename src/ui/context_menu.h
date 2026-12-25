@@ -1,0 +1,63 @@
+#pragma once
+#include "core/d2d_renderer.h"
+#include "hooks/shell_inspector.h"
+#include <functional>
+#include <string>
+#include <vector>
+#include <windows.h>
+
+struct DarkMenuItem {
+    std::wstring label;
+    std::wstring shortcut;
+    std::wstring iconGlyph;
+    bool isSeparator = false;
+    bool isAccent = false;
+    bool isDanger = false;
+    bool enabled = true;
+    std::function<void()> action;
+    std::function<void()> rightClickAction;
+
+    static DarkMenuItem Separator() {
+        DarkMenuItem item;
+        item.isSeparator = true;
+        return item;
+    }
+};
+
+class DarkContextMenu {
+public:
+    static DarkContextMenu& Instance();
+
+    void Show(POINT screenPt, std::vector<DarkMenuItem> items);
+    void Hide();
+    bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
+
+    // Builds and shows a full shell context menu for Desktop / Explorer / Custom File Explorer
+    void ShowForFiles(POINT screenPt,
+                      const std::wstring& currentDir,
+                      const std::vector<std::wstring>& selectedPaths,
+                      bool showNativeFallback,
+                      std::function<void(const std::wstring&)> onOpenInCustomExplorer,
+                      std::function<void()> onRefresh,
+                      std::function<void()> onOpenControlCenter,
+                      std::vector<DarkMenuItem> extraTopItems = {});
+
+    // Quick dark popup to pick a custom icon & color for a folder
+    void ShowFolderIconPicker(POINT screenPt, const std::wstring& folderPath, std::function<void()> onChanged);
+
+private:
+    DarkContextMenu() = default;
+    void EnsureWindow();
+    void Paint();
+    int HitTest(float dipX, float dipY) const;
+    void ExecuteItem(int index);
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    HWND m_hwnd = nullptr;
+    D2DRenderer m_d2d;
+    std::vector<DarkMenuItem> m_items;
+    std::vector<D2D1_RECT_F> m_itemRects;
+    int m_hoverIndex = -1;
+    bool m_trackingMouse = false;
+};

@@ -1,0 +1,96 @@
+#pragma once
+#include "core/d2d_renderer.h"
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+#include <windows.h>
+
+struct StartAppEntry {
+    std::wstring name;
+    std::wstring target;   // path, executable, URI (ms-settings:), or "builtin:..."
+    std::wstring iconGlyph;
+};
+
+class CustomStartMenu {
+public:
+    static CustomStartMenu& Instance();
+
+    void SetCallbacks(std::function<void()> onOpenExplorer, std::function<void()> onOpenControlCenter);
+    void Toggle();
+    void Show();
+    void Hide();
+    void ApplyConfig();
+    void RefreshTheme();
+    bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
+    static const wchar_t* PositionName(int pos);
+
+    bool IsPinned(const std::wstring& target);
+    void PinApp(const StartAppEntry& app);
+    void UnpinApp(const std::wstring& target);
+
+private:
+    CustomStartMenu() = default;
+    void EnsureWindow();
+    void UpdateWindowBounds(bool showWindow);
+    void LoadPins();
+    void SavePins() const;
+    void IndexInstalledApps();
+    void UpdateFilteredList();
+    void SyncSearchQueryFromEdit();
+    int GetListRowCount() const;
+    void EnsureSelectedRowVisible();
+    void LaunchApp(const StartAppEntry& app);
+    void SearchOnGoogle(const std::wstring& query);
+    ID2D1Bitmap* GetAppIconBitmap(const StartAppEntry& app);
+
+    void Paint();
+    void HandleClick(float x, float y);
+    void HandleRightClick(float x, float y, POINT screenPt);
+    void ShowPowerMenu(POINT screenPt);
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK SearchEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                   UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+
+    HWND m_hwnd = nullptr;
+    HWND m_searchEdit = nullptr;
+    HFONT m_searchFont = nullptr;
+    HBRUSH m_searchBgBrush = nullptr;
+    D2DRenderer m_d2d;
+
+    std::vector<StartAppEntry> m_pins;
+    bool m_pinsLoaded = false;
+    std::vector<StartAppEntry> m_allApps;
+    std::vector<size_t> m_filteredIndices;
+    bool m_appsIndexed = false;
+
+    std::wstring m_searchQuery;
+    bool m_showAllApps = false;
+    bool m_suppressDeactivate = false;
+    float m_scrollY = 0.0f;
+    int m_selectedListIdx = 0;
+
+    // Hover states
+    int m_hoverPin = -1;
+    int m_hoverPinRemove = -1;
+    int m_hoverListRow = -1;
+    int m_hoverListPinBtn = -1;
+    int m_hoverHeaderBtn = -1; // 0=Pinned tab, 1=All Apps tab, 2=+Add
+    int m_hoverFooterBtn = -1; // 0=Explorer, 1=Lock, 2=Sleep, 3=Power
+    bool m_trackingMouse = false;
+
+    // Cached layout rects
+    D2D1_RECT_F m_searchBoxRect{};
+    D2D1_RECT_F m_headerBtns[3]{};
+    D2D1_RECT_F m_contentRect{};
+    D2D1_RECT_F m_footerBtns[4]{};
+    std::vector<D2D1_RECT_F> m_pinRects;
+    std::vector<D2D1_RECT_F> m_pinRemoveRects;
+
+    std::function<void()> m_onOpenExplorer;
+    std::function<void()> m_onOpenControlCenter;
+
+    std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
+    ID2D1HwndRenderTarget* m_iconCacheTarget = nullptr;
+};

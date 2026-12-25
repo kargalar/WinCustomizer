@@ -1,0 +1,253 @@
+#pragma once
+#include "core/d2d_renderer.h"
+#include "core/explorer_store.h"
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <windows.h>
+#include <shellapi.h>
+
+struct FileEntry {
+    std::wstring name;
+    std::wstring fullPath;
+    std::wstring extLower;
+    std::wstring extUpper;
+    std::wstring typeLabel;
+    std::wstring dateStr;
+    std::wstring createdDateStr;
+    std::wstring attrStr;
+    std::wstring sizeStr;
+    uint64_t sizeBytes = 0;
+    uint64_t modTime64 = 0;
+    uint64_t createdTime64 = 0;
+    uint64_t duration100ns = 0;
+    std::wstring durationStr;
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    std::wstring dimensionsStr;
+    uint32_t frameRateMilli = 0;
+    std::wstring frameRateStr;
+    uint32_t bitrateBps = 0;
+    std::wstring bitrateStr;
+    std::wstring artistStr;
+    bool isDir = false;
+    bool isHidden = false;
+    bool selected = false;
+    bool sizeCalculated = false;
+    bool metaLoaded = false;
+    mutable int sysIconIndex = -2; // -2 = not queried yet, -1 = failed
+    FolderIconStyle folderIcon;
+};
+
+struct DriveInfo {
+    std::wstring root;
+    std::wstring label;
+    uint64_t totalBytes = 0;
+    uint64_t freeBytes = 0;
+};
+
+struct ExplorerTab {
+    std::wstring path;
+    std::vector<std::wstring> history;
+    int historyIndex = -1;
+    std::vector<FileEntry> allEntries;
+    std::vector<size_t> visibleIndices;
+    std::wstring searchQuery;
+    FolderViewSettings view;
+    float scrollY = 0.0f;
+    float scrollX = 0.0f;
+    int lastClickedIdx = -1;
+};
+
+class ExplorerWindow {
+public:
+    explicit ExplorerWindow(std::function<void()> onOpenControlCenter,
+                            std::function<void(ExplorerWindow*)> onDestroyed);
+    ~ExplorerWindow();
+
+    bool CreateAndOpen(const std::wstring& path, int cascadeIndex);
+    void RefreshActiveTab();
+    void ReloadQuickAccess();
+    void Invalidate();
+    HWND Hwnd() const { return m_hwnd; }
+
+private:
+    void LoadDrivesAndQuickAccess();
+    void NavigateTab(int tabIdx, const std::wstring& path, bool pushHistory = true);
+    void ReloadTabEntries(int tabIdx);
+    void StartAsyncFolderSizes(int tabIdx);
+    void ApplyPendingFolderSizes();
+    void StartAsyncMediaMeta(int tabIdx);
+    void ApplyPendingMediaMeta();
+    void ApplyFilterAndSort(ExplorerTab& tab);
+    void OpenNewTab(const std::wstring& path);
+    void CloseTab(int tabIdx);
+
+    bool IsInQuickAccess(const std::wstring& path) const;
+    void AddToQuickAccess(const std::wstring& path);
+    void RemoveFromQuickAccess(const std::wstring& path);
+    void ShowColumnPickerMenu(POINT screenPt);
+
+    ID2D1Bitmap* GetFileIconBitmap(const FileEntry& fe);
+    ID2D1Bitmap* GetPathShellIconBitmap(const std::wstring& path, int& cachedSysIdx);
+    ID2D1Bitmap* GetCustomIconBitmap(const std::wstring& iconPath);
+
+    void BeginInlineEdit(bool isSearch);
+    void EndInlineEdit(bool commit);
+
+    void Paint();
+    int HitTestItemIndex(float x, float y) const;
+    int HitTestColumnDivider(float x, float y) const;
+    bool HitTestSidebarDivider(float x, float y) const;
+    void HandleClick(float x, float y, bool isDouble, bool ctrl, bool shift);
+    void HandleRightClick(float x, float y, POINT screenPt);
+    void HandleKeyDown(WPARAM vk);
+    void OpenSelectedItems();
+    void GoUp();
+    std::vector<std::wstring> GetSelectedPaths() const;
+
+    // Drag & Drop helpers
+    enum class DropTargetKind { None, PinQuickAccess, QuickAccessFolder, Drive, FolderItem, Breadcrumb, Tab };
+    void UpdateDragTarget(float x, float y);
+    void CompleteDrag(float x, float y);
+    void CancelDrag();
+    void HandleExternalDrop(HDROP hDrop);
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK InlineEditSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                                   UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+
+    HWND m_hwnd = nullptr;
+    HWND m_inlineEdit = nullptr;
+    HFONT m_editFont = nullptr;
+    HBRUSH m_editBgBrush = nullptr;
+    bool m_editingSearch = false;
+    bool m_inlineEditActive = false;
+
+    D2DRenderer m_d2d;
+    std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
+    std::map<int, ComPtr<ID2D1Bitmap>> m_sysIconCache;
+
+    std::vector<ExplorerTab> m_tabs;
+    int m_activeTab = 0;
+
+    std::vector<QuickAccessItem> m_quickAccess;
+    std::vector<FolderIconStyle> m_quickIcons;
+    std::vector<int> m_quickSysIconIdx;
+    std::vector<DriveInfo> m_drives;
+
+    ExplorerColumn m_sortCol = ExplorerColumn::Name;
+    bool m_sortAsc = true;
+
+    struct FolderSizeResult {
+        uint64_t gen = 0;
+        std::wstring fullPath;
+        uint64_t bytes = 0;
+    };
+    std::shared_ptr<std::atomic<uint64_t>> m_sizeGen;
+    std::shared_ptr<std::mutex> m_sizeMutex;
+    std::shared_ptr<std::vector<FolderSizeResult>> m_sizeResults;
+
+    struct MediaMetaResult {
+        uint64_t gen = 0;
+        std::wstring fullPath;
+        uint64_t duration100ns = 0;
+        uint32_t widthPx = 0;
+        uint32_t heightPx = 0;
+        uint32_t frameRateMilli = 0;
+        uint32_t bitrateBps = 0;
+        std::wstring artistStr;
+    };
+    std::shared_ptr<std::atomic<uint64_t>> m_metaGen;
+    std::shared_ptr<std::mutex> m_metaMutex;
+    std::shared_ptr<std::vector<MediaMetaResult>> m_metaResults;
+
+    float m_sidebarW = 212.0f;
+    bool m_resizingSidebar = false;
+    bool m_hoverSidebarDivider = false;
+    int m_resizingCol = -1;
+    float m_resizeStartX = 0.0f;
+    float m_resizeOrigWidth = 0.0f;
+
+    // Quick Access drag-reorder state
+    bool m_quickDragPending = false;
+    bool m_isReorderingQuick = false;
+    int m_quickDragIdx = -1;
+    int m_quickDropInsertIdx = -1;
+    float m_quickDragStartY = 0.0f;
+
+    int m_hoverTab = -1;
+    int m_hoverTabClose = -1;
+    int m_hoverSidebar = -1;
+    int m_hoverQuickRemove = -1;
+    bool m_hoverQuickAdd = false;
+    int m_hoverItem = -1;
+    int m_hoverToolbarBtn = -1;
+    int m_hoverBreadcrumb = -1;
+    bool m_hoverNewTab = false;
+    bool m_trackingMouse = false;
+
+    struct BreadcrumbSeg { std::wstring label; std::wstring fullPath; D2D1_RECT_F rect; };
+    std::vector<BreadcrumbSeg> m_breadcrumbs;
+    std::vector<D2D1_RECT_F> m_tabRects;
+    std::vector<D2D1_RECT_F> m_tabCloseRects;
+    D2D1_RECT_F m_newTabRect{};
+    D2D1_RECT_F m_toolbarBtns[8]{};
+    D2D1_RECT_F m_addressRect{};
+    D2D1_RECT_F m_searchRect{};
+    D2D1_RECT_F m_quickHeaderRect{};
+    D2D1_RECT_F m_quickAddRect{};
+    D2D1_RECT_F m_quickPinDropRect{};
+    std::vector<D2D1_RECT_F> m_quickRects;
+    std::vector<D2D1_RECT_F> m_quickRemoveRects;
+    std::vector<D2D1_RECT_F> m_driveRects;
+    D2D1_RECT_F m_headerBarRect{};
+    D2D1_RECT_F m_colRects[kExplorerColCount]{};
+    bool m_colVisible[kExplorerColCount]{};
+    float m_totalColsWidth = 0.0f;
+    D2D1_RECT_F m_listRect{};
+    int m_gridCols = 5;
+
+    // Drag & Drop state
+    bool m_dragPending = false;
+    bool m_isDragging = false;
+    bool m_dragHasFolder = false;
+    int m_deferSingleSelectIdx = -1;
+    float m_dragStartX = 0.0f;
+    float m_dragStartY = 0.0f;
+    float m_dragCurX = 0.0f;
+    float m_dragCurY = 0.0f;
+    std::vector<std::wstring> m_dragPaths;
+    DropTargetKind m_dropKind = DropTargetKind::None;
+    int m_dropTargetIndex = -1;
+    std::wstring m_dropTargetPath;
+    std::wstring m_dropTargetLabel;
+
+    std::function<void()> m_onOpenControlCenter;
+    std::function<void(ExplorerWindow*)> m_onDestroyed;
+};
+
+// Multi-window coordinator (replaces single-window singleton cleanly)
+class CustomFileExplorer {
+public:
+    static CustomFileExplorer& Instance();
+
+    void SetOnOpenControlCenter(std::function<void()> cb) { m_onOpenControlCenter = std::move(cb); }
+    // Opens a brand new File Explorer window (just like Windows Explorer!)
+    void OpenPath(const std::wstring& path = L"", bool /*newTab*/ = false);
+    void RefreshActiveTab();
+    void ReloadQuickAccess();
+    void RefreshTheme();
+    bool IsVisible() const { return !m_windows.empty(); }
+
+private:
+    CustomFileExplorer() = default;
+    void OnWindowDestroyed(ExplorerWindow* win);
+
+    std::vector<std::unique_ptr<ExplorerWindow>> m_windows;
+    std::function<void()> m_onOpenControlCenter;
+};
