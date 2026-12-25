@@ -59,14 +59,20 @@ bool SetAutoStart(bool enable) {
 }
 
 bool SetDefaultFolderHandler(bool enable) {
-    const wchar_t* subKey = L"Software\\Classes\\Directory\\shell\\open\\command";
-    const wchar_t* verbKey = L"Software\\Classes\\Directory\\shell";
+    const wchar_t* dirCmdKey   = L"Software\\Classes\\Directory\\shell\\open\\command";
+    const wchar_t* dirVerbKey  = L"Software\\Classes\\Directory\\shell";
+    const wchar_t* rbCmdKey    = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open\\command";
+    const wchar_t* rbVerbKey   = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell";
+    const wchar_t* rbOpenKey   = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open";
     if (enable) {
+        std::wstring exe = GetExePath();
+
+        // 1. Standard file-system folders (Directory)
         HKEY hKey = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, subKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, dirCmdKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
             return false;
         }
-        std::wstring cmd = L"\"" + GetExePath() + L"\" --open \"%1\"";
+        std::wstring cmd = L"\"" + exe + L"\" --open \"%1\"";
         LSTATUS st = RegSetValueExW(hKey, nullptr, 0, REG_SZ,
                                     reinterpret_cast<const BYTE*>(cmd.c_str()),
                                     static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
@@ -74,16 +80,41 @@ bool SetDefaultFolderHandler(bool enable) {
 
         // Also ensure default verb is "open"
         HKEY hVerb = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, verbKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hVerb, nullptr) == ERROR_SUCCESS) {
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, dirVerbKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hVerb, nullptr) == ERROR_SUCCESS) {
             const wchar_t* defVerb = L"open";
             RegSetValueExW(hVerb, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(defVerb), sizeof(L"open"));
             RegCloseKey(hVerb);
         }
+
+        // 2. Recycle Bin shell namespace CLSID ({645FF040-5081-101B-9F08-00AA002F954E})
+        HKEY hRbCmd = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, rbCmdKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hRbCmd, nullptr) == ERROR_SUCCESS) {
+            std::wstring rbCmd = L"\"" + exe + L"\" --open \"" + std::wstring(kRecycleBinPath) + L"\"";
+            RegSetValueExW(hRbCmd, nullptr, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(rbCmd.c_str()),
+                           static_cast<DWORD>((rbCmd.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hRbCmd);
+        }
+        HKEY hRbVerb = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, rbVerbKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hRbVerb, nullptr) == ERROR_SUCCESS) {
+            const wchar_t* defVerb = L"open";
+            RegSetValueExW(hRbVerb, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(defVerb), sizeof(L"open"));
+            RegCloseKey(hRbVerb);
+        }
+
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return st == ERROR_SUCCESS;
     } else {
-        // Cleanly remove our HKCU override so Windows HKCR/HKLM Explorer takes back control immediately
+        // Cleanly remove our HKCU overrides so Windows HKCR/HKLM Explorer takes back control immediately
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\open");
+        RegDeleteTreeW(HKEY_CURRENT_USER, rbOpenKey);
+        HKEY hRbVerb = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, rbVerbKey, 0, KEY_SET_VALUE, &hRbVerb) == ERROR_SUCCESS) {
+            RegDeleteValueW(hRbVerb, nullptr);
+            RegCloseKey(hRbVerb);
+        }
+        RegDeleteKeyW(HKEY_CURRENT_USER, rbVerbKey);
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}");
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return true;
     }
@@ -132,6 +163,44 @@ void SetNumLockState(bool enable) {
     inputs[1].ki.wVk = VK_NUMLOCK;
     inputs[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
     SendInput(2, inputs, sizeof(INPUT));
+}
+
+bool IsRecycleBinPath(const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring s = path;
+    while (!s.empty() && (std::iswspace(s.front()) || s.front() == L'"')) s.erase(s.begin());
+    while (!s.empty() && (std::iswspace(s.back()) || s.back() == L'"' || s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    if (s.empty()) return false;
+
+    std::wstring low = s;
+    std::transform(low.begin(), low.end(), low.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (low == L"shell:recyclebinfolder" ||
+        low == L"::{645ff040-5081-101b-9f08-00aa002f954e}" ||
+        low == L"{645ff040-5081-101b-9f08-00aa002f954e}" ||
+        low == L"recycle bin" ||
+        low == L"recyclebin" ||
+        low == L"geri dönüşüm kutusu" ||
+        low == L"geri donusum kutusu") {
+        return true;
+    }
+    return low.find(L"{645ff040-5081-101b-9f08-00aa002f954e}") != std::wstring::npos;
+}
+
+bool ShowRecycleBinProperties(HWND owner) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &pidl)) || !pidl) {
+        return false;
+    }
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.hwnd = owner;
+    sei.lpVerb = L"properties";
+    sei.lpIDList = pidl;
+    sei.nShow = SW_SHOW;
+    sei.fMask = SEE_MASK_IDLIST | SEE_MASK_INVOKEIDLIST;
+    BOOL ok = ShellExecuteExW(&sei);
+    CoTaskMemFree(pidl);
+    return ok != FALSE;
 }
 
 std::wstring GetKnownFolder(REFKNOWNFOLDERID id) {

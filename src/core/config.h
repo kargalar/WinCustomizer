@@ -73,6 +73,16 @@ struct AppConfig {
     bool explorerShowSettingsBtn = false;
     bool explorerShowTerminalBtn = false;
     int  explorerSidebarWidth = 140; // 140..420
+    bool explorerUseCustomToolbarBg   = false;
+    COLORREF explorerToolbarBgColor   = RGB(18, 18, 18);
+    bool explorerUseCustomSidebarBg   = false;
+    COLORREF explorerSidebarBgColor   = RGB(18, 18, 18);
+    bool explorerUseCustomHeaderBg    = false;
+    COLORREF explorerHeaderBgColor    = RGB(9, 9, 9);
+    bool explorerUseCustomContentBg   = false;
+    COLORREF explorerContentBgColor   = RGB(9, 9, 9);
+    bool explorerUseCustomStatusBarBg = false;
+    COLORREF explorerStatusBarBgColor = RGB(18, 18, 18);
 
     bool contextMenuEnabled   = true;
     bool contextMenuDesktop   = true;

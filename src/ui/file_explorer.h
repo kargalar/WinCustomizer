@@ -35,6 +35,7 @@ struct FileEntry {
     uint32_t bitrateBps = 0;
     std::wstring bitrateStr;
     std::wstring artistStr;
+    std::wstring originalLocation;
     bool isDir = false;
     bool isHidden = false;
     bool selected = false;
@@ -80,6 +81,11 @@ public:
 
 private:
     void LoadDrivesAndQuickAccess();
+    bool IsRecycleBin() const;
+    void LoadRecycleBinEntries();
+    bool InvokeRecycleBinVerb(const std::vector<std::wstring>& parsingPaths, const char* verb);
+    void RestoreAllRecycleBinItems();
+    void EmptyRecycleBin();
     void Navigate(const std::wstring& path, bool pushHistory = true);
     void ReloadEntries(bool showErrorDialog = false);
     void StartAsyncFolderSizes();
@@ -126,7 +132,7 @@ private:
     void EndMarqueeSelection();
 
     // Drag & Drop helpers
-    enum class DropTargetKind { None, PinQuickAccess, QuickAccessFolder, Drive, FolderItem, Breadcrumb };
+    enum class DropTargetKind { None, PinQuickAccess, QuickAccessFolder, RecycleBin, Drive, FolderItem, Breadcrumb };
     void UpdateDragTarget(float x, float y);
     void CompleteDrag(float x, float y);
     void CancelDrag();

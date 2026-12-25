@@ -276,6 +276,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     AppConfig::Instance().Load();
     ContextMenuConfig::Instance().Load();
+    if (AppConfig::Instance().explorerEnabled && AppConfig::Instance().registerFolderOpen) {
+        WinUtils::SetDefaultFolderHandler(true);
+    }
     if (AppConfig::Instance().startupNumLock == 1) {
         WinUtils::SetNumLockState(true);
     } else if (AppConfig::Instance().startupNumLock == 2) {

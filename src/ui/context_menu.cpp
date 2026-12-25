@@ -249,6 +249,28 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
 
     bool hasSelection = !selectedPaths.empty();
     bool singleSelection = selectedPaths.size() == 1;
+    if (singleSelection && WinUtils::IsRecycleBinPath(selectedPaths[0])) {
+        SHQUERYRBINFO rbi{};
+        rbi.cbSize = sizeof(rbi);
+        bool hasItems = (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi)) && rbi.i64NumItems > 0);
+        std::vector<DarkMenuItem> rbItems;
+        rbItems.push_back({Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
+                           [onOpenInCustomExplorer]() {
+                               if (onOpenInCustomExplorer) onOpenInCustomExplorer(WinUtils::kRecycleBinPath);
+                               else CustomFileExplorer::Instance().OpenPath(WinUtils::kRecycleBinPath);
+                           }});
+        rbItems.push_back({Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt"), L"", L"\uE74D", false, false, true, hasItems,
+                           [onRefresh]() {
+                               SHEmptyRecycleBinW(nullptr, nullptr, 0);
+                               CustomFileExplorer::Instance().ReloadQuickAccess();
+                               if (onRefresh) onRefresh();
+                           }});
+        rbItems.push_back(DarkMenuItem::Separator());
+        rbItems.push_back({Loc(L"Properties", L"Özellikler"), L"", L"\uE946", false, false, false, true,
+                           []() { WinUtils::ShowRecycleBinProperties(nullptr); }});
+        Show(screenPt, std::move(rbItems));
+        return;
+    }
     bool singleIsDir = singleSelection && WinUtils::IsDirectory(selectedPaths[0]);
     std::wstring effectiveDir = !currentDir.empty() ? currentDir : WinUtils::GetDesktopPath();
 

@@ -179,6 +179,17 @@ enum ZoneId {
     Z_EXPLORER_RECYCLE_BIN,
     Z_EXPLORER_SETTINGS_BTN,
     Z_EXPLORER_TERMINAL_BTN,
+    Z_EXPLORER_TB_BG_PICK,
+    Z_EXPLORER_TB_BG_RESET,
+    Z_EXPLORER_SB_BG_PICK,
+    Z_EXPLORER_SB_BG_RESET,
+    Z_EXPLORER_HDR_BG_PICK,
+    Z_EXPLORER_HDR_BG_RESET,
+    Z_EXPLORER_CNT_BG_PICK,
+    Z_EXPLORER_CNT_BG_RESET,
+    Z_EXPLORER_ST_BG_PICK,
+    Z_EXPLORER_ST_BG_RESET,
+    Z_EXPLORER_COLORS_RESET_ALL,
 
     Z_CTX_MASTER = 400,
     Z_CTX_DESKTOP,
@@ -1149,6 +1160,123 @@ void ControlCenter::Paint() {
         drawSubToggleRow(card.left + 12.0f, sy + 190.0f, w - 24.0f, Loc(L"Show Open in Terminal button on toolbar", L"Araç çubuğunda Terminalde Aç butonunu göster"), cfg.explorerShowTerminalBtn, Z_EXPLORER_TERMINAL_BTN, cfg.explorerEnabled);
 
         y += cardH + 14.0f;
+
+        // CARD 2B: File Explorer Panel Colors
+        bool en = cfg.explorerEnabled;
+        bool anyCustomColor = cfg.explorerUseCustomToolbarBg || cfg.explorerUseCustomSidebarBg ||
+                              cfg.explorerUseCustomHeaderBg || cfg.explorerUseCustomContentBg ||
+                              cfg.explorerUseCustomStatusBarBg;
+        float colCardH = 382.0f;
+        D2D1_RECT_F colCard = D2D1::RectF(pad, y, pad + w, y + colCardH);
+        m_d2d.FillRoundRect(colCard, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(colCard, 12.0f, Theme::BorderSubtle, 1.0f);
+
+        m_d2d.DrawTextStr(L"\uE790", D2D1::RectF(colCard.left + 16.0f, colCard.top + 15.0f, colCard.left + 38.0f, colCard.top + 39.0f),
+                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"Panel Colors", L"Panel Renkleri"),
+                          D2D1::RectF(colCard.left + 46.0f, colCard.top + 12.0f, colCard.right - 130.0f, colCard.top + 34.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+        m_d2d.DrawTextStr(Loc(L"Customize the background color of each File Explorer panel", L"Dosya Yöneticisindeki her panelin arkaplan rengini özelleştirin"),
+                          D2D1::RectF(colCard.left + 46.0f, colCard.top + 33.0f, colCard.right - 130.0f, colCard.top + 51.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+
+        D2D1_RECT_F resetAllBtn = D2D1::RectF(colCard.right - 118.0f, colCard.top + 15.0f, colCard.right - 14.0f, colCard.top + 43.0f);
+        m_d2d.DrawButton(resetAllBtn, Loc(L"Reset All", L"Tümünü Sıfırla"), false, en && anyCustomColor && m_hoverZoneId == Z_EXPLORER_COLORS_RESET_ALL, !en || !anyCustomColor);
+        if (en && anyCustomColor) m_zones.push_back({Z_EXPLORER_COLORS_RESET_ALL, resetAllBtn});
+
+        m_d2d.DrawLine(colCard.left + 14.0f, colCard.top + 60.0f, colCard.right - 14.0f, colCard.top + 60.0f, Theme::BorderSubtle, 1.0f);
+
+        auto formatHex = [](COLORREF c) -> std::wstring {
+            wchar_t buf[16] = {};
+            swprintf_s(buf, L"#%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
+            return buf;
+        };
+
+        auto drawPanelColorRow = [&](float ry, const wchar_t* label, bool isCustom, COLORREF colorVal, D2D1_COLOR_F defCol, int pickZone, int resetZone) {
+            m_d2d.DrawTextStr(label, D2D1::RectF(colCard.left + 20.0f, ry, colCard.left + 190.0f, ry + 28.0f),
+                              m_d2d.FontBody(), en ? Theme::TextPrimary : Theme::TextMuted);
+
+            D2D1_RECT_F swatch = D2D1::RectF(colCard.left + 196.0f, ry + 3.0f, colCard.left + 224.0f, ry + 25.0f);
+            D2D1_COLOR_F previewCol = isCustom ? ToD2D(colorVal) : defCol;
+            m_d2d.FillRoundRect(swatch, 5.0f, previewCol);
+            m_d2d.StrokeRoundRect(swatch, 5.0f, (en && m_hoverZoneId == pickZone) ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+
+            std::wstring valStr = isCustom ? formatHex(colorVal) : Loc(L"Default", L"Varsayılan");
+            m_d2d.DrawTextStr(valStr, D2D1::RectF(colCard.left + 232.0f, ry, colCard.right - 184.0f, ry + 28.0f),
+                              isCustom ? m_d2d.FontMono() : m_d2d.FontSmall(),
+                              (en && isCustom) ? Theme::TextSecondary : Theme::TextMuted);
+
+            D2D1_RECT_F pickBtn = D2D1::RectF(colCard.right - 178.0f, ry + 1.0f, colCard.right - 90.0f, ry + 27.0f);
+            m_d2d.DrawButton(pickBtn, Loc(L"Pick Color", L"Renk Seç"), false, en && m_hoverZoneId == pickZone, !en);
+
+            D2D1_RECT_F resetBtn = D2D1::RectF(colCard.right - 84.0f, ry + 1.0f, colCard.right - 16.0f, ry + 27.0f);
+            m_d2d.DrawButton(resetBtn, Loc(L"Reset", L"Sıfırla"), false, en && isCustom && m_hoverZoneId == resetZone, !en || !isCustom);
+
+            if (en) {
+                m_zones.push_back({pickZone, swatch});
+                m_zones.push_back({pickZone, pickBtn});
+                if (isCustom) m_zones.push_back({resetZone, resetBtn});
+            }
+        };
+
+        D2D1_COLOR_F pvContent = cfg.explorerUseCustomContentBg   ? ToD2D(cfg.explorerContentBgColor)   : Theme::BgBase;
+        D2D1_COLOR_F pvToolbar = cfg.explorerUseCustomToolbarBg   ? ToD2D(cfg.explorerToolbarBgColor)   : Theme::BgSurface;
+        D2D1_COLOR_F pvSidebar = cfg.explorerUseCustomSidebarBg   ? ToD2D(cfg.explorerSidebarBgColor)   : Theme::BgSurface;
+        D2D1_COLOR_F pvHeader  = cfg.explorerUseCustomHeaderBg    ? ToD2D(cfg.explorerHeaderBgColor)    : pvContent;
+        D2D1_COLOR_F pvStatus  = cfg.explorerUseCustomStatusBarBg ? ToD2D(cfg.explorerStatusBarBgColor) : Theme::BgSurface;
+
+        float ry = colCard.top + 70.0f;
+        drawPanelColorRow(ry,          Loc(L"Toolbar", L"Üst Araç Çubuğu"),        cfg.explorerUseCustomToolbarBg,   cfg.explorerToolbarBgColor,   Theme::BgSurface, Z_EXPLORER_TB_BG_PICK,  Z_EXPLORER_TB_BG_RESET);
+        drawPanelColorRow(ry + 36.0f,  Loc(L"Sidebar", L"Sol Kenar Çubuğu"),       cfg.explorerUseCustomSidebarBg,   cfg.explorerSidebarBgColor,   Theme::BgSurface, Z_EXPLORER_SB_BG_PICK,  Z_EXPLORER_SB_BG_RESET);
+        drawPanelColorRow(ry + 72.0f,  Loc(L"Column Header", L"Sütun Başlığı"),    cfg.explorerUseCustomHeaderBg,    cfg.explorerHeaderBgColor,    pvContent,        Z_EXPLORER_HDR_BG_PICK, Z_EXPLORER_HDR_BG_RESET);
+        drawPanelColorRow(ry + 108.0f, Loc(L"File List Area", L"Dosya Alanı"),     cfg.explorerUseCustomContentBg,   cfg.explorerContentBgColor,   Theme::BgBase,    Z_EXPLORER_CNT_BG_PICK, Z_EXPLORER_CNT_BG_RESET);
+        drawPanelColorRow(ry + 144.0f, Loc(L"Status Bar", L"Durum Çubuğu"),        cfg.explorerUseCustomStatusBarBg, cfg.explorerStatusBarBgColor, Theme::BgSurface, Z_EXPLORER_ST_BG_PICK,  Z_EXPLORER_ST_BG_RESET);
+
+        // Live Interactive Mini Preview of Explorer Panels
+        float pvTop = ry + 186.0f;
+        D2D1_RECT_F pvBox = D2D1::RectF(colCard.left + 20.0f, pvTop, colCard.right - 20.0f, colCard.bottom - 14.0f);
+        float pvTbH = 22.0f;
+        float pvStH = 18.0f;
+        float pvSbW = std::min(130.0f, (pvBox.right - pvBox.left) * 0.26f);
+        float pvHdrH = 18.0f;
+
+        D2D1_RECT_F pvTbR  = D2D1::RectF(pvBox.left, pvBox.top, pvBox.right, pvBox.top + pvTbH);
+        D2D1_RECT_F pvSbR  = D2D1::RectF(pvBox.left, pvTbR.bottom, pvBox.left + pvSbW, pvBox.bottom - pvStH);
+        D2D1_RECT_F pvHdrR = D2D1::RectF(pvSbR.right, pvTbR.bottom, pvBox.right, pvTbR.bottom + pvHdrH);
+        D2D1_RECT_F pvCntR = D2D1::RectF(pvSbR.right, pvHdrR.bottom, pvBox.right, pvBox.bottom - pvStH);
+        D2D1_RECT_F pvStR  = D2D1::RectF(pvBox.left, pvBox.bottom - pvStH, pvBox.right, pvBox.bottom);
+
+        m_d2d.FillRoundRect(pvTbR,  0.0f, pvToolbar);
+        m_d2d.FillRoundRect(pvSbR,  0.0f, pvSidebar);
+        m_d2d.FillRoundRect(pvHdrR, 0.0f, pvHeader);
+        m_d2d.FillRoundRect(pvCntR, 0.0f, pvContent);
+        m_d2d.FillRoundRect(pvStR,  0.0f, pvStatus);
+
+        m_d2d.DrawLine(pvBox.left, pvTbR.bottom, pvBox.right, pvTbR.bottom, Theme::BorderSubtle, 1.0f);
+        m_d2d.DrawLine(pvSbR.right, pvTbR.bottom, pvSbR.right, pvStR.top, Theme::BorderSubtle, 1.0f);
+        m_d2d.DrawLine(pvSbR.right, pvHdrR.bottom, pvBox.right, pvHdrR.bottom, Theme::BorderSubtle, 1.0f);
+        m_d2d.DrawLine(pvBox.left, pvStR.top, pvBox.right, pvStR.top, Theme::BorderSubtle, 1.0f);
+        m_d2d.StrokeRoundRect(pvBox, 6.0f, Theme::BorderSubtle, 1.0f);
+
+        auto pvLabelCol = [](D2D1_COLOR_F bg) -> D2D1_COLOR_F {
+            float lum = 0.2126f * bg.r + 0.7152f * bg.g + 0.0722f * bg.b;
+            return (lum > 0.55f) ? D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.85f) : Theme::TextSecondary;
+        };
+        m_d2d.DrawTextStr(Loc(L"Toolbar", L"Üst Araç Çubuğu"),      pvTbR,  m_d2d.FontSmall(), pvLabelCol(pvToolbar), DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"Sidebar", L"Kenar Çubuğu"),         pvSbR,  m_d2d.FontSmall(), pvLabelCol(pvSidebar), DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"Column Header", L"Sütun Başlığı"),  pvHdrR, m_d2d.FontSmall(), pvLabelCol(pvHeader),  DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"File List Area", L"Dosya Alanı"),   pvCntR, m_d2d.FontSmall(), pvLabelCol(pvContent), DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(Loc(L"Status Bar", L"Durum Çubuğu"),      pvStR,  m_d2d.FontSmall(), pvLabelCol(pvStatus),  DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        if (en) {
+            m_zones.push_back({Z_EXPLORER_TB_BG_PICK,  pvTbR});
+            m_zones.push_back({Z_EXPLORER_SB_BG_PICK,  pvSbR});
+            m_zones.push_back({Z_EXPLORER_HDR_BG_PICK, pvHdrR});
+            m_zones.push_back({Z_EXPLORER_CNT_BG_PICK, pvCntR});
+            m_zones.push_back({Z_EXPLORER_ST_BG_PICK,  pvStR});
+        }
+
+        y += colCardH + 14.0f;
     } break;
 
     case TAB_CTX:
@@ -2376,6 +2504,79 @@ void ControlCenter::HandleClick(float x, float y) {
             break;
         case Z_EXPLORER_TERMINAL_BTN:
             cfg.explorerShowTerminalBtn = !cfg.explorerShowTerminalBtn;
+            break;
+        case Z_EXPLORER_TB_BG_PICK: {
+            COLORREF picked = cfg.explorerUseCustomToolbarBg ? cfg.explorerToolbarBgColor : Theme::ColorRefSurface;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.explorerToolbarBgColor = picked;
+                cfg.explorerUseCustomToolbarBg = true;
+            }
+            break;
+        }
+        case Z_EXPLORER_TB_BG_RESET:
+            cfg.explorerUseCustomToolbarBg = false;
+            cfg.explorerToolbarBgColor = Theme::ColorRefSurface;
+            break;
+        case Z_EXPLORER_SB_BG_PICK: {
+            COLORREF picked = cfg.explorerUseCustomSidebarBg ? cfg.explorerSidebarBgColor : Theme::ColorRefSurface;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.explorerSidebarBgColor = picked;
+                cfg.explorerUseCustomSidebarBg = true;
+            }
+            break;
+        }
+        case Z_EXPLORER_SB_BG_RESET:
+            cfg.explorerUseCustomSidebarBg = false;
+            cfg.explorerSidebarBgColor = Theme::ColorRefSurface;
+            break;
+        case Z_EXPLORER_HDR_BG_PICK: {
+            COLORREF defHdr = cfg.explorerUseCustomContentBg ? cfg.explorerContentBgColor : Theme::ColorRefBase;
+            COLORREF picked = cfg.explorerUseCustomHeaderBg ? cfg.explorerHeaderBgColor : defHdr;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.explorerHeaderBgColor = picked;
+                cfg.explorerUseCustomHeaderBg = true;
+            }
+            break;
+        }
+        case Z_EXPLORER_HDR_BG_RESET:
+            cfg.explorerUseCustomHeaderBg = false;
+            cfg.explorerHeaderBgColor = Theme::ColorRefBase;
+            break;
+        case Z_EXPLORER_CNT_BG_PICK: {
+            COLORREF picked = cfg.explorerUseCustomContentBg ? cfg.explorerContentBgColor : Theme::ColorRefBase;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.explorerContentBgColor = picked;
+                cfg.explorerUseCustomContentBg = true;
+            }
+            break;
+        }
+        case Z_EXPLORER_CNT_BG_RESET:
+            cfg.explorerUseCustomContentBg = false;
+            cfg.explorerContentBgColor = Theme::ColorRefBase;
+            break;
+        case Z_EXPLORER_ST_BG_PICK: {
+            COLORREF picked = cfg.explorerUseCustomStatusBarBg ? cfg.explorerStatusBarBgColor : Theme::ColorRefSurface;
+            if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                cfg.explorerStatusBarBgColor = picked;
+                cfg.explorerUseCustomStatusBarBg = true;
+            }
+            break;
+        }
+        case Z_EXPLORER_ST_BG_RESET:
+            cfg.explorerUseCustomStatusBarBg = false;
+            cfg.explorerStatusBarBgColor = Theme::ColorRefSurface;
+            break;
+        case Z_EXPLORER_COLORS_RESET_ALL:
+            cfg.explorerUseCustomToolbarBg = false;
+            cfg.explorerToolbarBgColor = Theme::ColorRefSurface;
+            cfg.explorerUseCustomSidebarBg = false;
+            cfg.explorerSidebarBgColor = Theme::ColorRefSurface;
+            cfg.explorerUseCustomHeaderBg = false;
+            cfg.explorerHeaderBgColor = Theme::ColorRefBase;
+            cfg.explorerUseCustomContentBg = false;
+            cfg.explorerContentBgColor = Theme::ColorRefBase;
+            cfg.explorerUseCustomStatusBarBg = false;
+            cfg.explorerStatusBarBgColor = Theme::ColorRefSurface;
             break;
         case Z_CTX_MASTER:
             cfg.contextMenuEnabled = !cfg.contextMenuEnabled;

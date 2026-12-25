@@ -60,6 +60,16 @@ void AppConfig::Load() {
     explorerShowSettingsBtn = ReadBool(L"Explorer", L"ShowSettingsBtn", false, path);
     explorerShowTerminalBtn = ReadBool(L"Explorer", L"ShowTerminalBtn", false, path);
     explorerSidebarWidth = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Explorer", L"SidebarWidth", 140, path.c_str())), 140, 420);
+    explorerUseCustomToolbarBg   = ReadBool(L"Explorer", L"UseCustomToolbarBg", false, path);
+    explorerToolbarBgColor       = static_cast<COLORREF>(GetPrivateProfileIntW(L"Explorer", L"ToolbarBgColor", RGB(18, 18, 18), path.c_str()));
+    explorerUseCustomSidebarBg   = ReadBool(L"Explorer", L"UseCustomSidebarBg", false, path);
+    explorerSidebarBgColor       = static_cast<COLORREF>(GetPrivateProfileIntW(L"Explorer", L"SidebarBgColor", RGB(18, 18, 18), path.c_str()));
+    explorerUseCustomHeaderBg    = ReadBool(L"Explorer", L"UseCustomHeaderBg", false, path);
+    explorerHeaderBgColor        = static_cast<COLORREF>(GetPrivateProfileIntW(L"Explorer", L"HeaderBgColor", RGB(9, 9, 9), path.c_str()));
+    explorerUseCustomContentBg   = ReadBool(L"Explorer", L"UseCustomContentBg", false, path);
+    explorerContentBgColor       = static_cast<COLORREF>(GetPrivateProfileIntW(L"Explorer", L"ContentBgColor", RGB(9, 9, 9), path.c_str()));
+    explorerUseCustomStatusBarBg = ReadBool(L"Explorer", L"UseCustomStatusBarBg", false, path);
+    explorerStatusBarBgColor     = static_cast<COLORREF>(GetPrivateProfileIntW(L"Explorer", L"StatusBarBgColor", RGB(18, 18, 18), path.c_str()));
 
     contextMenuEnabled   = ReadBool(L"ContextMenu", L"Enabled", true, path);
     contextMenuDesktop   = ReadBool(L"ContextMenu", L"Desktop", true, path);
@@ -296,6 +306,16 @@ void AppConfig::Save() const {
     WriteBool(L"Explorer", L"ShowSettingsBtn", explorerShowSettingsBtn, path);
     WriteBool(L"Explorer", L"ShowTerminalBtn", explorerShowTerminalBtn, path);
     WritePrivateProfileStringW(L"Explorer", L"SidebarWidth", std::to_wstring(explorerSidebarWidth).c_str(), path.c_str());
+    WriteBool(L"Explorer", L"UseCustomToolbarBg", explorerUseCustomToolbarBg, path);
+    WritePrivateProfileStringW(L"Explorer", L"ToolbarBgColor", std::to_wstring(static_cast<unsigned long>(explorerToolbarBgColor)).c_str(), path.c_str());
+    WriteBool(L"Explorer", L"UseCustomSidebarBg", explorerUseCustomSidebarBg, path);
+    WritePrivateProfileStringW(L"Explorer", L"SidebarBgColor", std::to_wstring(static_cast<unsigned long>(explorerSidebarBgColor)).c_str(), path.c_str());
+    WriteBool(L"Explorer", L"UseCustomHeaderBg", explorerUseCustomHeaderBg, path);
+    WritePrivateProfileStringW(L"Explorer", L"HeaderBgColor", std::to_wstring(static_cast<unsigned long>(explorerHeaderBgColor)).c_str(), path.c_str());
+    WriteBool(L"Explorer", L"UseCustomContentBg", explorerUseCustomContentBg, path);
+    WritePrivateProfileStringW(L"Explorer", L"ContentBgColor", std::to_wstring(static_cast<unsigned long>(explorerContentBgColor)).c_str(), path.c_str());
+    WriteBool(L"Explorer", L"UseCustomStatusBarBg", explorerUseCustomStatusBarBg, path);
+    WritePrivateProfileStringW(L"Explorer", L"StatusBarBgColor", std::to_wstring(static_cast<unsigned long>(explorerStatusBarBgColor)).c_str(), path.c_str());
 
     WriteBool(L"ContextMenu", L"Enabled", contextMenuEnabled, path);
     WriteBool(L"ContextMenu", L"Desktop", contextMenuDesktop, path);

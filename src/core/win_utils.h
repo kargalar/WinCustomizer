@@ -16,7 +16,10 @@ bool SetDefaultFolderHandler(bool enable);
 bool SetStartupNumLock(bool enable);
 void SetNumLockState(bool enable);
 
-// Known folders
+// Known folders & virtual shell locations
+constexpr const wchar_t* kRecycleBinPath = L"shell:RecycleBinFolder";
+bool IsRecycleBinPath(const std::wstring& path);
+bool ShowRecycleBinProperties(HWND owner = nullptr);
 std::wstring GetKnownFolder(REFKNOWNFOLDERID id);
 std::wstring GetDesktopPath();
 std::wstring GetUserProfilePath();

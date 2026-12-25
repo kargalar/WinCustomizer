@@ -76,6 +76,12 @@ void QueryFolderViewSelection(IFolderView* fv, std::wstring& outDir, std::vector
                 if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &pszPath)) && pszPath) {
                     outSelected.emplace_back(pszPath);
                     CoTaskMemFree(pszPath);
+                } else if (SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &pszPath)) && pszPath) {
+                    std::wstring parsed(pszPath);
+                    CoTaskMemFree(pszPath);
+                    if (WinUtils::IsRecycleBinPath(parsed)) {
+                        outSelected.emplace_back(WinUtils::kRecycleBinPath);
+                    }
                 }
             }
         }
