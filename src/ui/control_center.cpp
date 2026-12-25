@@ -211,6 +211,8 @@ enum ZoneId {
     Z_TB_BG_RESET,
     Z_TB_START,
     Z_TB_EXPLORER,
+    Z_TB_WEATHER,
+    Z_TB_AI_LIMITS,
     Z_TB_TRAY,
     Z_TB_SHOW_VOL,
     Z_TB_SHOW_DISP,
@@ -1330,7 +1332,7 @@ void ControlCenter::Paint() {
     case TAB_TASKBAR:
     // CARD 3B: Custom Dark Taskbar
     {
-        float cardH = 578.0f;
+        float cardH = 650.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.taskbarEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
@@ -1418,8 +1420,10 @@ void ControlCenter::Paint() {
 
         drawSubToggleRow(card.left + 12.0f, sy,         w - 24.0f, Loc(L"Show Start button", L"Başlat butonunu göster"), cfg.taskbarShowStart, Z_TB_START, en);
         drawSubToggleRow(card.left + 12.0f, sy + 36.0f, w - 24.0f, Loc(L"Show Custom File Explorer button", L"Özel Dosya Yöneticisi butonunu göster"), cfg.taskbarShowExplorer, Z_TB_EXPLORER, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 72.0f, w - 24.0f, Loc(L"Show system tray app icons (^)", L"Sistem tepsisi uygulama simgeleri (^) göster"), cfg.taskbarShowTrayIcons, Z_TB_TRAY, en);
-        sy += 112.0f;
+        drawSubToggleRow(card.left + 12.0f, sy + 72.0f, w - 24.0f, Loc(L"Show Weather widget on left", L"Solda Hava Durumu göstergesini göster"), cfg.taskbarShowWeather, Z_TB_WEATHER, en);
+        drawSubToggleRow(card.left + 12.0f, sy + 108.0f, w - 24.0f, Loc(L"Show AI Limits widget on left (Gemini & GPT)", L"Solda AI Limitleri göstergesini göster (Gemini & GPT)"), cfg.taskbarShowAiLimits, Z_TB_AI_LIMITS, en);
+        drawSubToggleRow(card.left + 12.0f, sy + 144.0f, w - 24.0f, Loc(L"Show system tray app icons (^)", L"Sistem tepsisi uygulama simgeleri (^) göster"), cfg.taskbarShowTrayIcons, Z_TB_TRAY, en);
+        sy += 184.0f;
 
         // Individual right-side taskbar item toggles
         m_d2d.DrawLine(card.left + 14.0f, sy, card.right - 14.0f, sy, Theme::BorderSubtle, 1.0f);
@@ -2214,8 +2218,17 @@ void ControlCenter::Paint() {
 void ControlCenter::HandleClick(float x, float y) {
     if (y < kHeaderH) return;
     auto& cfg = AppConfig::Instance();
-    for (const auto& z : m_zones) {
-        if (!PtIn(z.rect, x, y)) continue;
+    ClickZone z{};
+    bool found = false;
+    for (const auto& candidate : m_zones) {
+        if (PtIn(candidate.rect, x, y)) {
+            z = candidate;
+            found = true;
+            break;
+        }
+    }
+    if (!found) return;
+    {
 
         if (z.id >= Z_TAB_BASE && z.id < Z_TAB_BASE + TAB_COUNT) {
             int newTab = static_cast<int>(kTabs[z.id - Z_TAB_BASE].id);
@@ -2269,7 +2282,7 @@ void ControlCenter::HandleClick(float x, float y) {
         if (z.id >= Z_TB_GRP_COLOR_BASE && z.id < Z_TB_GRP_COLOR_BASE + 100) {
             int gi = z.id - Z_TB_GRP_COLOR_BASE;
             if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
-                const auto& gn = m_trayGroupNamesCache[gi];
+                std::wstring gn = m_trayGroupNamesCache[gi];
                 COLORREF picked = CustomTaskbar::Instance().GetTrayGroupColor(gn);
                 if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
                     CustomTaskbar::Instance().SetTrayGroupColor(gn, picked);
@@ -2317,7 +2330,9 @@ void ControlCenter::HandleClick(float x, float y) {
         if (z.id >= Z_TB_GRP_APP_BASE && z.id < Z_TB_GRP_APP_BASE + 300) {
             int ai = z.id - Z_TB_GRP_APP_BASE;
             if (ai >= 0 && ai < static_cast<int>(m_trayAppKeysCache.size())) {
-                OpenTrayAppGroupPicker(m_trayAppKeysCache[ai].first, m_trayAppKeysCache[ai].second, z.rect);
+                std::wstring appKey = m_trayAppKeysCache[ai].first;
+                std::wstring curGroup = m_trayAppKeysCache[ai].second;
+                OpenTrayAppGroupPicker(appKey, curGroup, z.rect);
             }
             return;
         }
@@ -2735,6 +2750,12 @@ void ControlCenter::HandleClick(float x, float y) {
             break;
         case Z_TB_EXPLORER:
             cfg.taskbarShowExplorer = !cfg.taskbarShowExplorer;
+            break;
+        case Z_TB_WEATHER:
+            cfg.taskbarShowWeather = !cfg.taskbarShowWeather;
+            break;
+        case Z_TB_AI_LIMITS:
+            cfg.taskbarShowAiLimits = !cfg.taskbarShowAiLimits;
             break;
         case Z_TB_TRAY:
             cfg.taskbarShowTrayIcons = !cfg.taskbarShowTrayIcons;

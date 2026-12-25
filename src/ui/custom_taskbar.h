@@ -139,6 +139,8 @@ private:
     void ClearIconCache();
 
     void Paint();
+    RECT GetWeatherAnchorScreenRect() const;
+    RECT GetAiLimitsAnchorScreenRect() const;
     TaskbarZone GetZoneForX(float x) const;
     bool IsPointOnTaskbarItem(float x, float y) const;
     bool ExecuteTaskbarAction(const TaskbarActionBinding& binding, POINT screenPt);
@@ -208,6 +210,8 @@ private:
 
     // Hover states
     int m_hoverLeftBtn = -1; // 0=Start, 1=Explorer, 2=ControlCenter
+    bool m_hoverWeather = false;
+    bool m_hoverAiLimits = false;
     int m_hoverAppIdx = -1;
     int m_hoverBgAppIdx = -1;
     bool m_hoverChevron = false;
@@ -236,6 +240,8 @@ private:
 
     // Layout rects
     D2D1_RECT_F m_leftBtns[3]{};
+    D2D1_RECT_F m_weatherRect{};
+    D2D1_RECT_F m_aiLimitsRect{};
     D2D1_RECT_F m_chevronRect{};
     D2D1_RECT_F m_trayBtns[3]{};
     D2D1_RECT_F m_notifBadgeRect{};

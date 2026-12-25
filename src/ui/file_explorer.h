@@ -84,6 +84,7 @@ private:
     bool IsRecycleBin() const;
     void LoadRecycleBinEntries();
     bool InvokeRecycleBinVerb(const std::vector<std::wstring>& parsingPaths, const char* verb);
+    void DeleteRecycleBinItems(const std::vector<std::wstring>& parsingPaths);
     void RestoreAllRecycleBinItems();
     void EmptyRecycleBin();
     void Navigate(const std::wstring& path, bool pushHistory = true);
@@ -164,9 +165,6 @@ private:
     std::vector<FolderIconStyle> m_quickIcons;
     std::vector<int> m_quickSysIconIdx;
     std::vector<DriveInfo> m_drives;
-
-    ExplorerColumn m_sortCol = ExplorerColumn::Name;
-    bool m_sortAsc = true;
 
     // Keyboard type-ahead search state
     std::wstring m_typeAheadQuery;

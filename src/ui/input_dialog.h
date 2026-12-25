@@ -22,6 +22,18 @@ public:
                      std::function<void()> onAction = nullptr);
 };
 
+// Modern dark modal confirmation dialog (Yes / No)
+class DarkConfirmDialog {
+public:
+    static bool Show(HWND parent,
+                     const std::wstring& title,
+                     const std::wstring& message,
+                     const std::wstring& detail = L"",
+                     const std::wstring& confirmLabel = L"",
+                     const std::wstring& cancelLabel = L"",
+                     const wchar_t* iconGlyph = L"\uE74D");
+};
+
 // Lightweight modern dark modal input dialog (for Rename / New Folder / etc.)
 class DarkInputDialog {
 public:

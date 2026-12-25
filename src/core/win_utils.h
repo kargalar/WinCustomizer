@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <shlobj.h>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -28,14 +29,17 @@ std::wstring GetUserProfilePath();
 bool CopyTextToClipboard(const std::wstring& text, HWND owner = nullptr);
 bool CopyFilesToClipboard(const std::vector<std::wstring>& paths, bool isCut, HWND owner = nullptr);
 bool ClipboardHasFiles();
-bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner = nullptr);
+bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner = nullptr,
+                             std::function<void(bool)> onComplete = nullptr);
 
 // File operations
 bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog = false, HWND owner = nullptr);
 bool ShowFileProperties(const std::wstring& path, HWND owner = nullptr);
 bool OpenTerminalAt(const std::wstring& dirPath);
-bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner = nullptr);
-bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool isCopy, HWND owner = nullptr);
+bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner = nullptr,
+                 std::function<void(bool)> onComplete = nullptr);
+bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool isCopy, HWND owner = nullptr,
+                     std::function<void(bool)> onComplete = nullptr);
 bool StartShellDragDrop(const std::vector<std::wstring>& paths);
 bool RenameFileOrFolder(const std::wstring& oldPath, const std::wstring& newName, std::wstring* outNewPath = nullptr, HWND owner = nullptr);
 bool CreateNewFolder(const std::wstring& parentDir, const std::wstring& name, std::wstring* outPath = nullptr, HWND owner = nullptr);

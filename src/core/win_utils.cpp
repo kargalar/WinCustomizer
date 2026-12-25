@@ -3,6 +3,7 @@
 #include "core/i18n.h"
 #include "modules/file_locksmith.h"
 #include "ui/file_dialog.h"
+#include "ui/file_op_progress.h"
 #include "ui/input_dialog.h"
 #include "core/theme.h"
 #include <algorithm>
@@ -379,7 +380,8 @@ bool ClipboardHasFiles() {
     return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
 }
 
-bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner) {
+bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner,
+                             std::function<void(bool)> onComplete) {
     if (!ClipboardHasFiles()) return false;
     if (!OpenClipboard(owner)) return false;
 
@@ -409,31 +411,21 @@ bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner) {
 
     if (files.empty()) return false;
 
-    std::wstring fromBuf;
-    for (const auto& f : files) {
-        fromBuf += f;
-        fromBuf.push_back(L'\0');
-    }
-    fromBuf.push_back(L'\0');
-
-    std::wstring toBuf = destDir;
-    toBuf.push_back(L'\0');
-    toBuf.push_back(L'\0');
-
-    SHFILEOPSTRUCTW op{};
-    op.hwnd = owner;
-    op.wFunc = isCut ? FO_MOVE : FO_COPY;
-    op.pFrom = fromBuf.c_str();
-    op.pTo = toBuf.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOERRORUI;
-    int res = SHFileOperationW(&op);
-    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
-        ShowFileErrorDialog(owner,
-                            isCut ? Loc(L"Move Error", L"Taşıma Hatası") : Loc(L"Paste Error", L"Yapıştırma Hatası"),
-                            isCut ? Loc(L"Could not move the selected items.", L"Seçili öğeler taşınamadı.") : Loc(L"Could not paste the selected items.", L"Seçili öğeler yapıştırılamadı."),
-                            static_cast<DWORD>(res), files, true);
-    }
-    return res == 0 && !op.fAnyOperationsAborted;
+    FileOpProgressManager::Instance().StartOperation(
+        isCut ? FileOpKind::Move : FileOpKind::Copy,
+        std::move(files),
+        destDir,
+        owner,
+        [isCut, onComplete = std::move(onComplete)](bool ok) {
+            if (ok && isCut) {
+                if (OpenClipboard(nullptr)) {
+                    EmptyClipboard();
+                    CloseClipboard();
+                }
+            }
+            if (onComplete) onComplete(ok);
+        });
+    return true;
 }
 
 bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog, HWND owner) {
@@ -537,82 +529,28 @@ bool OpenTerminalAt(const std::wstring& dirPath) {
     return ShellExecuteExW(&sei) != FALSE;
 }
 
-bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner) {
+bool DeleteFiles(const std::vector<std::wstring>& paths, bool permanent, HWND owner,
+                 std::function<void(bool)> onComplete) {
     if (paths.empty()) return false;
-    std::wstring fromBuf;
-    for (const auto& p : paths) {
-        fromBuf += p;
-        fromBuf.push_back(L'\0');
-    }
-    fromBuf.push_back(L'\0');
-
-    SHFILEOPSTRUCTW op{};
-    op.hwnd = owner;
-    op.wFunc = FO_DELETE;
-    op.pFrom = fromBuf.c_str();
-    op.fFlags = (permanent ? FOF_NOCONFIRMATION : (FOF_ALLOWUNDO | FOF_NOCONFIRMATION)) | FOF_NOERRORUI;
-    int res = SHFileOperationW(&op);
-    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
-        std::wstring summary = (paths.size() == 1)
-                                   ? Loc(L"Could not delete the selected item.", L"Seçili öğe silinemedi.")
-                                   : Loc(L"Some or all of the selected items could not be deleted.", L"Seçili öğelerin bazıları veya tamamı silinemedi.");
-        ShowFileErrorDialog(owner, Loc(L"Delete Error", L"Silme Hatası"), summary, static_cast<DWORD>(res), paths, true);
-    }
-    return res == 0 && !op.fAnyOperationsAborted;
+    FileOpProgressManager::Instance().StartOperation(
+        permanent ? FileOpKind::DeletePermanent : FileOpKind::DeleteRecycle,
+        paths,
+        L"",
+        owner,
+        std::move(onComplete));
+    return true;
 }
 
-bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool isCopy, HWND owner) {
+bool MoveOrCopyFiles(const std::vector<std::wstring>& sources, const std::wstring& destDir, bool isCopy, HWND owner,
+                     std::function<void(bool)> onComplete) {
     if (sources.empty() || destDir.empty() || !IsDirectory(destDir)) return false;
-
-    auto normLower = [](std::wstring s) {
-        while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
-        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-        return s;
-    };
-
-    std::wstring destNorm = normLower(destDir);
-    std::wstring fromBuf;
-    size_t validCount = 0;
-
-    for (const auto& src : sources) {
-        if (src.empty()) continue;
-        std::wstring srcNorm = normLower(src);
-        // Never move/copy a folder into itself or into one of its own descendants
-        if (srcNorm == destNorm) continue;
-        if (destNorm.size() > srcNorm.size() &&
-            destNorm.compare(0, srcNorm.size(), srcNorm) == 0 &&
-            destNorm[srcNorm.size()] == L'\\') {
-            continue;
-        }
-        // Moving into the exact same parent directory is a no-op
-        if (!isCopy && normLower(GetParentDir(src)) == destNorm) {
-            continue;
-        }
-        fromBuf += src;
-        fromBuf.push_back(L'\0');
-        ++validCount;
-    }
-    if (validCount == 0) return false;
-    fromBuf.push_back(L'\0');
-
-    std::wstring toBuf = destDir;
-    toBuf.push_back(L'\0');
-    toBuf.push_back(L'\0');
-
-    SHFILEOPSTRUCTW op{};
-    op.hwnd = owner;
-    op.wFunc = isCopy ? FO_COPY : FO_MOVE;
-    op.pFrom = fromBuf.c_str();
-    op.pTo = toBuf.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION | FOF_NOERRORUI;
-    int res = SHFileOperationW(&op);
-    if (res != 0 && !op.fAnyOperationsAborted && res != ERROR_CANCELLED) {
-        ShowFileErrorDialog(owner,
-                            isCopy ? Loc(L"Copy Error", L"Kopyalama Hatası") : Loc(L"Move Error", L"Taşıma Hatası"),
-                            isCopy ? Loc(L"Could not copy the item.", L"Öğe kopyalanamadı.") : Loc(L"Could not move the item.", L"Öğe taşınamadı."),
-                            static_cast<DWORD>(res), sources, true);
-    }
-    return res == 0 && !op.fAnyOperationsAborted;
+    FileOpProgressManager::Instance().StartOperation(
+        isCopy ? FileOpKind::Copy : FileOpKind::Move,
+        sources,
+        destDir,
+        owner,
+        std::move(onComplete));
+    return true;
 }
 
 namespace {

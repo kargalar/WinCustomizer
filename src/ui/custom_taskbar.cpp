@@ -9,10 +9,14 @@
 #include "ui/volume_mixer.h"
 #include "ui/notification_center.h"
 #include "ui/start_menu.h"
+#include "ui/weather_popup.h"
+#include "ui/ai_limits_popup.h"
 #include "modules/monitor_switcher.h"
 #include "modules/notification_manager.h"
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
+#include "modules/weather_service.h"
+#include "modules/ai_limits_service.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/system_media.h"
@@ -30,6 +34,7 @@
 #include <set>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <thread>
 #include <tlhelp32.h>
 #include <unordered_map>
 #include <wincodec.h>
@@ -38,7 +43,14 @@ namespace {
 constexpr UINT_PTR kTimerTaskbarRefresh = 6201;
 constexpr UINT_PTR kTimerTraySync       = 6202;
 constexpr UINT_PTR kTimerAutoHide       = 6203;
+constexpr UINT_PTR kTimerWeatherHover   = 6204;
+constexpr UINT_PTR kTimerWeatherRefresh = 6205;
+constexpr UINT_PTR kTimerAiLimitsHover  = 6206;
+constexpr UINT_PTR kTimerAiLimitsRefresh = 6207;
 constexpr UINT WM_APP_APPBAR_CALLBACK   = WM_APP + 260;
+constexpr UINT WM_APP_TRAY_REFRESH      = WM_APP + 261;
+constexpr UINT WM_APP_WEATHER_UPDATED   = WM_APP + 262;
+constexpr UINT WM_APP_AI_LIMITS_UPDATED = WM_APP + 263;
 constexpr uint32_t kShellTraySignature  = 0x34753423;
 
 #pragma pack(push, 1)
@@ -133,6 +145,8 @@ bool IsTaskbarAppWindow(HWND hwnd) {
         _wcsicmp(cls, L"WinCustomizer_TrayOverflow") == 0 || _wcsicmp(cls, L"WinCustomizer_TrayDragGhost") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_StartMenu") == 0 || _wcsicmp(cls, L"WinCustomizer_MediaFlyout") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_VolumeMixer") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_WeatherPopup") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_AiLimitsPopup") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_NotificationToast") == 0 || _wcsicmp(cls, L"WinCustomizer_NotificationCenter") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_ZoneOverlay") == 0 || _wcsicmp(cls, L"WinCustomizer_DarkContextMenu") == 0) {
         return false;
@@ -292,6 +306,24 @@ void CustomTaskbar::ApplyConfig() {
             RegisterAppBar(); // Reposition if height, width, or dock mode changed
             ApplyWindowAppearance();
             if (!cfg.taskbarShowGpu) ShutdownGpuMonitor();
+            if (cfg.taskbarShowWeather) {
+                WeatherService::Instance().SetNotifyTarget(m_hwnd, WM_APP_WEATHER_UPDATED);
+                WeatherService::Instance().RefreshAsync(false);
+                SetTimer(m_hwnd, kTimerWeatherRefresh, 900000, nullptr);
+            } else {
+                KillTimer(m_hwnd, kTimerWeatherRefresh);
+                KillTimer(m_hwnd, kTimerWeatherHover);
+                WeatherPopup::Instance().Hide();
+            }
+            if (cfg.taskbarShowAiLimits) {
+                AiLimitsService::Instance().SetNotifyTarget(m_hwnd, WM_APP_AI_LIMITS_UPDATED);
+                AiLimitsService::Instance().RefreshAsync(false);
+                SetTimer(m_hwnd, kTimerAiLimitsRefresh, 180000, nullptr);
+            } else {
+                KillTimer(m_hwnd, kTimerAiLimitsRefresh);
+                KillTimer(m_hwnd, kTimerAiLimitsHover);
+                AiLimitsPopup::Instance().Hide();
+            }
             RefreshResourceStats();
             InvalidateRect(m_hwnd, nullptr, FALSE);
             if (m_overflowHwnd && IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
@@ -309,6 +341,8 @@ void CustomTaskbar::Shutdown() {
 void CustomTaskbar::RefreshTheme() {
     if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
     if (m_overflowHwnd && IsWindowVisible(m_overflowHwnd)) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
+    WeatherPopup::Instance().Refresh();
+    AiLimitsPopup::Instance().Refresh();
 }
 
 void CustomTaskbar::EnsureWindow() {
@@ -422,6 +456,8 @@ void CustomTaskbar::UpdateFullscreenState() {
     m_fullscreenHidden = fs;
     if (fs) {
         HideTrayOverflowPopup();
+        WeatherPopup::Instance().Hide();
+        AiLimitsPopup::Instance().Hide();
         ShowWindow(m_hwnd, SW_HIDE);
     } else {
         SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -441,6 +477,8 @@ void CustomTaskbar::AutoHideTick() {
     bool keep = pt.y >= screenH - 1;
     if (m_autoHideShown && PtInRect(&wr, pt)) keep = true;
     if (m_autoHideShown && (IsOverflowVisible() || m_dragActive || m_dragPending ||
+                            WeatherPopup::Instance().IsVisible() ||
+                            AiLimitsPopup::Instance().IsVisible() ||
                             DarkContextMenu::Instance().IsVisible() ||
                             CustomStartMenu::Instance().IsVisible() ||
                             FindWindowW(L"#32768", nullptr) != nullptr)) keep = true;
@@ -744,28 +782,107 @@ void CustomTaskbar::ShowFallbackTrayAppMenu(const TrayAppIcon& copy, POINT scree
         }
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Close App", L"Uygulamayı Kapat"), L"", L"\uE8BB", false, false, true, true,
-                         [this, pid = copy.pid]() {
-                             struct CloseCtx { DWORD pid; int sent = 0; };
-                             CloseCtx c{pid, 0};
-                             EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-                                 auto* ctx = reinterpret_cast<CloseCtx*>(lp);
-                                 DWORD wpid = 0;
-                                 GetWindowThreadProcessId(hwnd, &wpid);
-                                 if (wpid == ctx->pid && GetWindow(hwnd, GW_OWNER) == nullptr) {
-                                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                                     ctx->sent++;
+                         [pid = copy.pid, exePath = copy.exePath, taskbarHwnd = m_hwnd]() {
+                             std::thread([pid, exePath, taskbarHwnd]() {
+                                 auto isSharedHost = [](const std::wstring& lowPath) -> bool {
+                                     std::wstring name = ToLowerStr(WinUtils::GetFileName(lowPath));
+                                     static const wchar_t* kShared[] = {
+                                         L"svchost.exe", L"explorer.exe", L"rundll32.exe", L"dllhost.exe",
+                                         L"conhost.exe", L"cmd.exe", L"powershell.exe", L"pwsh.exe",
+                                         L"javaw.exe", L"java.exe", L"python.exe", L"pythonw.exe",
+                                         L"node.exe", L"wscript.exe", L"cscript.exe", L"mshta.exe",
+                                         L"applicationframehost.exe", L"backgroundtaskhost.exe"
+                                     };
+                                     for (const wchar_t* s : kShared) {
+                                         if (name == s) return true;
+                                     }
+                                     return false;
+                                 };
+
+                                 const DWORD selfPid = GetCurrentProcessId();
+                                 std::set<DWORD> targetPids;
+                                 if (pid != 0 && pid != selfPid) {
+                                     targetPids.insert(pid);
                                  }
-                                 return TRUE;
-                             }, reinterpret_cast<LPARAM>(&c));
-                             if (c.sent == 0) {
-                                 HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
-                                 if (hProc) {
-                                     TerminateProcess(hProc, 0);
-                                     CloseHandle(hProc);
+
+                                 std::wstring lowExe = ToLowerStr(exePath);
+                                 if (!lowExe.empty() && !isSharedHost(lowExe)) {
+                                     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                                     if (hSnap != INVALID_HANDLE_VALUE) {
+                                         PROCESSENTRY32W pe{sizeof(pe)};
+                                         if (Process32FirstW(hSnap, &pe)) {
+                                             do {
+                                                 if (pe.th32ProcessID != 0 && pe.th32ProcessID != selfPid) {
+                                                     std::wstring pExe = ToLowerStr(QueryExePathForPid(pe.th32ProcessID));
+                                                     if (!pExe.empty() && pExe == lowExe) {
+                                                         targetPids.insert(pe.th32ProcessID);
+                                                     }
+                                                 }
+                                             } while (Process32NextW(hSnap, &pe));
+                                         }
+                                         CloseHandle(hSnap);
+                                     }
                                  }
-                             }
-                             RefreshSystemTrayIcons();
-                             if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+
+                                 if (targetPids.empty()) {
+                                     if (taskbarHwnd && IsWindow(taskbarHwnd)) {
+                                         PostMessageW(taskbarHwnd, WM_APP_TRAY_REFRESH, 0, 0);
+                                     }
+                                     return;
+                                 }
+
+                                 // 1. Try graceful close on visible top-level windows first
+                                 struct CloseCtx { const std::set<DWORD>* pids; int sent = 0; };
+                                 CloseCtx ctx{&targetPids, 0};
+                                 EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+                                     auto* c = reinterpret_cast<CloseCtx*>(lp);
+                                     if (!IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != nullptr) {
+                                         return TRUE;
+                                     }
+                                     DWORD wpid = 0;
+                                     GetWindowThreadProcessId(hwnd, &wpid);
+                                     if (c->pids->count(wpid)) {
+                                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                                         c->sent++;
+                                     }
+                                     return TRUE;
+                                 }, reinterpret_cast<LPARAM>(&ctx));
+
+                                 // 2. Open handles to check exit & terminate if the app stays alive in tray
+                                 std::vector<HANDLE> procs;
+                                 procs.reserve(targetPids.size());
+                                 for (DWORD tpid : targetPids) {
+                                     HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, tpid);
+                                     if (!h) h = OpenProcess(PROCESS_TERMINATE, FALSE, tpid);
+                                     if (h) procs.push_back(h);
+                                 }
+
+                                 if (ctx.sent > 0 && !procs.empty()) {
+                                     DWORD waitCount = static_cast<DWORD>(std::min<size_t>(procs.size(), MAXIMUM_WAIT_OBJECTS));
+                                     WaitForMultipleObjects(waitCount, procs.data(), TRUE, 500);
+                                 }
+
+                                 // 3. Force-terminate any process still running (tray apps typically hide on WM_CLOSE)
+                                 bool terminatedAny = false;
+                                 for (HANDLE h : procs) {
+                                     if (WaitForSingleObject(h, 0) != WAIT_OBJECT_0) {
+                                         if (TerminateProcess(h, 0)) {
+                                             terminatedAny = true;
+                                         }
+                                     }
+                                 }
+                                 if (terminatedAny && !procs.empty()) {
+                                     DWORD waitCount = static_cast<DWORD>(std::min<size_t>(procs.size(), MAXIMUM_WAIT_OBJECTS));
+                                     WaitForMultipleObjects(waitCount, procs.data(), TRUE, 250);
+                                 }
+                                 for (HANDLE h : procs) {
+                                     CloseHandle(h);
+                                 }
+
+                                 if (taskbarHwnd && IsWindow(taskbarHwnd)) {
+                                     PostMessageW(taskbarHwnd, WM_APP_TRAY_REFRESH, 0, 0);
+                                 }
+                             }).detach();
                          }});
     }
     items.push_back(DarkMenuItem::Separator());
@@ -793,6 +910,8 @@ void CustomTaskbar::SuppressNativeTaskbar() {
     // steal Z-order above an open native tray right-click menu or popup.
     if (nativeReappeared && m_hwnd && IsWindowVisible(m_hwnd) && !m_fullscreenHidden &&
         !IsOverflowVisible() &&
+        !WeatherPopup::Instance().IsVisible() &&
+        !AiLimitsPopup::Instance().IsVisible() &&
         !DarkContextMenu::Instance().IsVisible() &&
         !CustomStartMenu::Instance().IsVisible() &&
         FindWindowW(L"#32768", nullptr) == nullptr) {
@@ -830,6 +949,16 @@ void CustomTaskbar::Enable() {
     RefreshResourceStats();
     m_lastStatsTick = GetTickCount64();
     SetTimer(m_hwnd, kTimerTaskbarRefresh, 400, nullptr);
+    WeatherService::Instance().SetNotifyTarget(m_hwnd, WM_APP_WEATHER_UPDATED);
+    if (AppConfig::Instance().taskbarShowWeather) {
+        WeatherService::Instance().RefreshAsync(false);
+        SetTimer(m_hwnd, kTimerWeatherRefresh, 900000, nullptr);
+    }
+    AiLimitsService::Instance().SetNotifyTarget(m_hwnd, WM_APP_AI_LIMITS_UPDATED);
+    if (AppConfig::Instance().taskbarShowAiLimits) {
+        AiLimitsService::Instance().RefreshAsync(false);
+        SetTimer(m_hwnd, kTimerAiLimitsRefresh, 180000, nullptr);
+    }
     m_autoHideShown = true;
     m_autoHideLeaveTick = GetTickCount();
     if (AppConfig::Instance().taskbarAutoHide) SetTimer(m_hwnd, kTimerAutoHide, 80, nullptr);
@@ -842,6 +971,8 @@ void CustomTaskbar::Disable() {
     UiTooltip::Instance().Hide(m_overflowHwnd);
     CancelDrag();
     HideTrayOverflowPopup();
+    WeatherPopup::Instance().Hide();
+    AiLimitsPopup::Instance().Hide();
     VolumeMixerPopup::Instance().Hide();
     ShutdownGpuMonitor();
     m_stats.hasCpuSample = false;
@@ -854,6 +985,10 @@ void CustomTaskbar::Disable() {
         KillTimer(m_hwnd, kTimerTaskbarRefresh);
         KillTimer(m_hwnd, kTimerTraySync);
         KillTimer(m_hwnd, kTimerAutoHide);
+        KillTimer(m_hwnd, kTimerWeatherHover);
+        KillTimer(m_hwnd, kTimerWeatherRefresh);
+        KillTimer(m_hwnd, kTimerAiLimitsHover);
+        KillTimer(m_hwnd, kTimerAiLimitsRefresh);
         m_fullscreenHidden = false;
         UnregisterAppBar();
         ShowWindow(m_hwnd, SW_HIDE);
@@ -1762,14 +1897,18 @@ COLORREF CustomTaskbar::GetTrayGroupColor(const std::wstring& name) {
 
 void CustomTaskbar::SetTrayGroupColor(const std::wstring& name, COLORREF color) {
     if (!m_trayGroupsLoaded) LoadTrayGroups();
-    m_trayGroupColors[ToLowerStr(name)] = color;
+    std::wstring key = ToLowerStr(TrimTrayGroupName(name));
+    if (key.empty()) return;
+    m_trayGroupColors[key] = color;
     SaveTrayGroups();
     if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
 }
 
 void CustomTaskbar::ResetTrayGroupColor(const std::wstring& name) {
     if (!m_trayGroupsLoaded) LoadTrayGroups();
-    m_trayGroupColors.erase(ToLowerStr(name));
+    std::wstring key = ToLowerStr(TrimTrayGroupName(name));
+    if (key.empty()) return;
+    m_trayGroupColors.erase(key);
     SaveTrayGroups();
     if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
 }
@@ -2540,9 +2679,11 @@ void CustomTaskbar::Paint() {
     float btnSz = std::min(h - 6.0f, iconSz + 14.0f);
     float btnY = (h - btnSz) * 0.5f;
 
-    // 1. LEFT ZONE (Start, Explorer, Control Center)
+    // 1. LEFT ZONE (Start, Explorer, Weather, AI Limits)
     float lx = 10.0f;
     for (int i = 0; i < 3; ++i) m_leftBtns[i] = D2D1::RectF(0, 0, 0, 0);
+    m_weatherRect = D2D1::RectF(0, 0, 0, 0);
+    m_aiLimitsRect = D2D1::RectF(0, 0, 0, 0);
 
     if (cfg.taskbarShowStart) {
         m_leftBtns[0] = D2D1::RectF(lx, btnY, lx + btnSz, btnY + btnSz);
@@ -2555,6 +2696,110 @@ void CustomTaskbar::Paint() {
         if (m_hoverLeftBtn == 1) m_d2d.FillRoundRect(m_leftBtns[1], 8.0f, Theme::BgHover);
         m_d2d.DrawFolderGlyph(m_leftBtns[1].left + (btnSz - 18.0f) * 0.5f, m_leftBtns[1].top + (btnSz - 18.0f) * 0.5f, 18.0f, Theme::FolderColor);
         lx += btnSz + 6.0f;
+    }
+    if (cfg.taskbarShowWeather) {
+        WeatherData wd = WeatherService::Instance().GetData();
+        wchar_t tempBuf[16] = L"--°";
+        if (wd.valid) {
+            swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(wd.temperatureC)));
+        }
+        float tempTextW = 28.0f;
+        if (D2DRenderer::WriteFactory() && m_d2d.FontHeading()) {
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                    tempBuf, static_cast<UINT32>(wcslen(tempBuf)), m_d2d.FontHeading(), 80.0f, 36.0f, &tl)) && tl) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                    tempTextW = std::ceil(tm.widthIncludingTrailingWhitespace);
+                }
+            }
+        }
+        float wIconSz = std::min(20.0f, h - 14.0f);
+        float wH = std::min(h - 6.0f, 30.0f);
+        float wY = (h - wH) * 0.5f;
+        float wW = 8.0f + wIconSz + 5.0f + tempTextW + 8.0f;
+        m_weatherRect = D2D1::RectF(lx, wY, lx + wW, wY + wH);
+
+        if (m_hoverWeather || WeatherPopup::Instance().IsVisible()) {
+            m_d2d.FillRoundRect(m_weatherRect, 7.0f, Theme::BgHover);
+        }
+
+        D2D1_RECT_F icR = D2D1::RectF(
+            m_weatherRect.left + 8.0f,
+            (m_weatherRect.top + m_weatherRect.bottom - wIconSz) * 0.5f,
+            m_weatherRect.left + 8.0f + wIconSz,
+            (m_weatherRect.top + m_weatherRect.bottom + wIconSz) * 0.5f);
+        WeatherIconKind kind = wd.valid
+            ? WeatherService::IconKindFromWmo(wd.weatherCode, wd.isDay)
+            : WeatherIconKind::PartlyCloudy;
+        WeatherService::DrawWeatherIcon(m_d2d, icR, kind);
+
+        D2D1_RECT_F txtR = D2D1::RectF(icR.right + 5.0f, m_weatherRect.top, m_weatherRect.right - 6.0f, m_weatherRect.bottom);
+        m_d2d.DrawTextStr(tempBuf, txtR, m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        lx += wW + 6.0f;
+    }
+    if (cfg.taskbarShowAiLimits) {
+        AiLimitsData ai = AiLimitsService::Instance().GetData();
+        wchar_t gemBuf[16] = L"--";
+        wchar_t gptBuf[16] = L"--";
+        if (ai.gemini.available && ai.gemini.summaryRemainingPct >= 0) {
+            swprintf_s(gemBuf, L"%d%%", ai.gemini.summaryRemainingPct);
+        }
+        if (ai.gpt.available && ai.gpt.summaryRemainingPct >= 0) {
+            swprintf_s(gptBuf, L"%d%%", ai.gpt.summaryRemainingPct);
+        }
+
+        auto measureChipTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
+            if (!txt || !fmt || !D2DRenderer::WriteFactory()) return 22.0f;
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                    txt, static_cast<UINT32>(wcslen(txt)), fmt, 80.0f, 36.0f, &tl)) && tl) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                    return std::ceil(tm.widthIncludingTrailingWhitespace);
+                }
+            }
+            return 22.0f;
+        };
+
+        float gemTextW = measureChipTextW(gemBuf, m_d2d.FontSmall());
+        float gptTextW = measureChipTextW(gptBuf, m_d2d.FontSmall());
+        float icSz = std::min(14.0f, h - 18.0f);
+        if (icSz < 11.0f) icSz = 11.0f;
+        float pillH = std::min(h - 6.0f, 30.0f);
+        float pillY = (h - pillH) * 0.5f;
+        float pillW = 8.0f + icSz + 4.0f + gemTextW + 10.0f + icSz + 4.0f + gptTextW + 8.0f;
+        m_aiLimitsRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
+
+        if (m_hoverAiLimits || AiLimitsPopup::Instance().IsVisible()) {
+            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
+        }
+
+        float curX = m_aiLimitsRect.left + 8.0f;
+        float icTop = (m_aiLimitsRect.top + m_aiLimitsRect.bottom - icSz) * 0.5f;
+        D2D1_RECT_F gemIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
+        AiLimitsService::DrawGeminiIcon(m_d2d, gemIcR);
+        curX = gemIcR.right + 4.0f;
+
+        D2D1_COLOR_F gemCol = ai.gemini.available ? AiLimitsService::ColorForRemainingPct(ai.gemini.summaryRemainingPct) : Theme::TextMuted;
+        m_d2d.DrawTextStr(gemBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gemTextW + 2.0f, m_aiLimitsRect.bottom),
+                          m_d2d.FontSmall(), gemCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+        curX += gemTextW + 5.0f;
+
+        // Subtle vertical separator
+        m_d2d.DrawLine(curX, m_aiLimitsRect.top + 8.0f, curX, m_aiLimitsRect.bottom - 8.0f, Theme::BorderSubtle, 1.0f);
+        curX += 5.0f;
+
+        D2D1_RECT_F gptIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
+        AiLimitsService::DrawGptIcon(m_d2d, gptIcR);
+        curX = gptIcR.right + 4.0f;
+
+        D2D1_COLOR_F gptCol = ai.gpt.available ? AiLimitsService::ColorForRemainingPct(ai.gpt.summaryRemainingPct) : Theme::TextMuted;
+        m_d2d.DrawTextStr(gptBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gptTextW + 2.0f, m_aiLimitsRect.bottom),
+                          m_d2d.FontSmall(), gptCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        lx += pillW + 6.0f;
     }
 
     // 2. RIGHT ZONE (Clock on far right, Gray Tray Icons to the left of Clock)
@@ -2860,12 +3105,40 @@ void CustomTaskbar::Paint() {
     m_d2d.EndDraw();
 }
 
+RECT CustomTaskbar::GetWeatherAnchorScreenRect() const {
+    RECT rc{};
+    if (!m_hwnd) return rc;
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    rc.left   = wr.left + WinUtils::Scale(static_cast<int>(m_weatherRect.left), scale);
+    rc.top    = wr.top  + WinUtils::Scale(static_cast<int>(m_weatherRect.top), scale);
+    rc.right  = wr.left + WinUtils::Scale(static_cast<int>(m_weatherRect.right), scale);
+    rc.bottom = wr.top  + WinUtils::Scale(static_cast<int>(m_weatherRect.bottom), scale);
+    return rc;
+}
+
+RECT CustomTaskbar::GetAiLimitsAnchorScreenRect() const {
+    RECT rc{};
+    if (!m_hwnd) return rc;
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    rc.left   = wr.left + WinUtils::Scale(static_cast<int>(m_aiLimitsRect.left), scale);
+    rc.top    = wr.top  + WinUtils::Scale(static_cast<int>(m_aiLimitsRect.top), scale);
+    rc.right  = wr.left + WinUtils::Scale(static_cast<int>(m_aiLimitsRect.right), scale);
+    rc.bottom = wr.top  + WinUtils::Scale(static_cast<int>(m_aiLimitsRect.bottom), scale);
+    return rc;
+}
+
 TaskbarZone CustomTaskbar::GetZoneForX(float x) const {
     return (x < m_barWidthDip * 0.5f) ? TaskbarZone::Left : TaskbarZone::Right;
 }
 
 bool CustomTaskbar::IsPointOnTaskbarItem(float x, float y) const {
     for (int i = 0; i < 3; ++i) if (PtIn(m_leftBtns[i], x, y)) return true;
+    if (PtIn(m_weatherRect, x, y)) return true;
+    if (PtIn(m_aiLimitsRect, x, y)) return true;
     if (PtIn(m_chevronRect, x, y)) return true;
     for (int i = 0; i < 3; ++i) if (PtIn(m_trayBtns[i], x, y)) return true;
     if (PtIn(m_notifBadgeRect, x, y)) return true;
@@ -3059,6 +3332,28 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
 
     if (PtIn(m_leftBtns[0], x, y)) { if (m_onStart) m_onStart(); return; }
     if (PtIn(m_leftBtns[1], x, y)) { if (m_onExplorer) m_onExplorer(); return; }
+    if (PtIn(m_weatherRect, x, y)) {
+        KillTimer(m_hwnd, kTimerWeatherHover);
+        AiLimitsPopup::Instance().Hide();
+        if (WeatherPopup::Instance().IsVisible()) {
+            WeatherPopup::Instance().Hide();
+        } else {
+            WeatherPopup::Instance().ShowAnchored(GetWeatherAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (PtIn(m_aiLimitsRect, x, y)) {
+        KillTimer(m_hwnd, kTimerAiLimitsHover);
+        WeatherPopup::Instance().Hide();
+        if (AiLimitsPopup::Instance().IsVisible()) {
+            AiLimitsPopup::Instance().Hide();
+        } else {
+            AiLimitsPopup::Instance().ShowAnchored(GetAiLimitsAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
 
     for (const auto& t : m_trayApps) {
         if (PtIn(t.rect, x, y)) {
@@ -3308,6 +3603,34 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         return;
     }
+    if (PtIn(m_weatherRect, x, y)) {
+        KillTimer(m_hwnd, kTimerWeatherHover);
+        WeatherPopup::Instance().Hide();
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Set Location...", L"Konum Ayarla..."), L"", L"\uE707", false, true, false, true,
+                         [this]() { WeatherPopup::Instance().PromptSetLocation(m_hwnd); }});
+        items.push_back({Loc(L"Auto-Detect Location", L"Otomatik Konum Algıla"), L"", L"\uE81D", false, false, false, true,
+                         []() { WeatherService::Instance().DetectAutoLocationAsync(); }});
+        items.push_back({Loc(L"Refresh Weather", L"Hava Durumunu Yenile"), L"", L"\uE72C", false, false, false, true,
+                         []() { WeatherService::Instance().RefreshAsync(true); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_aiLimitsRect, x, y)) {
+        KillTimer(m_hwnd, kTimerAiLimitsHover);
+        AiLimitsPopup::Instance().Hide();
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Refresh Limits", L"Limitleri Yenile"), L"", L"\uE72C", false, true, false, true,
+                         []() { AiLimitsService::Instance().RefreshAsync(true); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
     if (PtIn(m_notifBadgeRect, x, y)) {
         std::vector<DarkMenuItem> items;
         items.push_back({Loc(L"Open Notification Center", L"Bildirim Merkezini Aç"), L"Win+N", L"\uEA8F", false, false, false, true,
@@ -3387,6 +3710,28 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         } else if (wParam == kTimerAutoHide) {
             self->UpdateFullscreenState();
             self->AutoHideTick();
+        } else if (wParam == kTimerWeatherHover) {
+            KillTimer(hwnd, kTimerWeatherHover);
+            if (self->m_hoverWeather && AppConfig::Instance().taskbarShowWeather) {
+                AiLimitsPopup::Instance().Hide();
+                WeatherPopup::Instance().ShowAnchored(self->GetWeatherAnchorScreenRect());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kTimerWeatherRefresh) {
+            if (AppConfig::Instance().taskbarShowWeather) {
+                WeatherService::Instance().RefreshAsync(false);
+            }
+        } else if (wParam == kTimerAiLimitsHover) {
+            KillTimer(hwnd, kTimerAiLimitsHover);
+            if (self->m_hoverAiLimits && AppConfig::Instance().taskbarShowAiLimits) {
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().ShowAnchored(self->GetAiLimitsAnchorScreenRect());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kTimerAiLimitsRefresh) {
+            if (AppConfig::Instance().taskbarShowAiLimits) {
+                AiLimitsService::Instance().RefreshAsync(false);
+            }
         } else if (wParam == kTimerTaskbarRefresh) {
             self->UpdateFullscreenState();
             if (self->m_fullscreenHidden) return 0;
@@ -3413,6 +3758,18 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     case WM_APP_APPBAR_CALLBACK:
         if (wParam == ABN_POSCHANGED) self->RegisterAppBar();
+        return 0;
+    case WM_APP_TRAY_REFRESH:
+        self->RefreshSystemTrayIcons();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_APP_WEATHER_UPDATED:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        WeatherPopup::Instance().Refresh();
+        return 0;
+    case WM_APP_AI_LIMITS_UPDATED:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        AiLimitsPopup::Instance().Refresh();
         return 0;
     case WM_DISPLAYCHANGE:
         if (self->m_active) self->RegisterAppBar();
@@ -3480,6 +3837,8 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
         int hL = -1, hA = -1, hBg = -1, hT = -1;
+        bool hW = PtIn(self->m_weatherRect, x, y);
+        bool hAi = PtIn(self->m_aiLimitsRect, x, y);
         bool hC = PtIn(self->m_clockRect, x, y);
         bool hNb = PtIn(self->m_notifBadgeRect, x, y);
         bool hCh = PtIn(self->m_chevronRect, x, y);
@@ -3489,10 +3848,29 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         for (int i = 0; i < static_cast<int>(self->m_trayApps.size()); ++i) if (PtIn(self->m_trayApps[i].rect, x, y)) { hBg = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_apps.size()); ++i) if (PtIn(self->m_apps[i].rect, x, y)) { hA = i; break; }
 
-        if (hL != self->m_hoverLeftBtn || hA != self->m_hoverAppIdx || hBg != self->m_hoverBgAppIdx ||
+        if (hW != self->m_hoverWeather) {
+            if (hW) {
+                if (!WeatherPopup::Instance().IsVisible()) {
+                    SetTimer(hwnd, kTimerWeatherHover, 160, nullptr);
+                }
+            } else {
+                KillTimer(hwnd, kTimerWeatherHover);
+            }
+        }
+        if (hAi != self->m_hoverAiLimits) {
+            if (hAi) {
+                if (!AiLimitsPopup::Instance().IsVisible()) {
+                    SetTimer(hwnd, kTimerAiLimitsHover, 160, nullptr);
+                }
+            } else {
+                KillTimer(hwnd, kTimerAiLimitsHover);
+            }
+        }
+
+        if (hL != self->m_hoverLeftBtn || hW != self->m_hoverWeather || hAi != self->m_hoverAiLimits || hA != self->m_hoverAppIdx || hBg != self->m_hoverBgAppIdx ||
             hCh != self->m_hoverChevron || hT != self->m_hoverTrayIdx || hC != self->m_hoverClock ||
             hNb != self->m_hoverNotifBadge || hSt != self->m_hoverStats) {
-            self->m_hoverLeftBtn = hL; self->m_hoverAppIdx = hA; self->m_hoverBgAppIdx = hBg;
+            self->m_hoverLeftBtn = hL; self->m_hoverWeather = hW; self->m_hoverAiLimits = hAi; self->m_hoverAppIdx = hA; self->m_hoverBgAppIdx = hBg;
             self->m_hoverChevron = hCh; self->m_hoverTrayIdx = hT; self->m_hoverClock = hC;
             self->m_hoverNotifBadge = hNb; self->m_hoverStats = hSt;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3526,9 +3904,11 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
+        KillTimer(hwnd, kTimerWeatherHover);
+        KillTimer(hwnd, kTimerAiLimitsHover);
         UiTooltip::Instance().Hide(hwnd);
         self->m_hoverLeftBtn = self->m_hoverAppIdx = self->m_hoverBgAppIdx = self->m_hoverTrayIdx = -1;
-        self->m_hoverChevron = self->m_hoverClock = self->m_hoverNotifBadge = self->m_hoverStats = false;
+        self->m_hoverWeather = self->m_hoverAiLimits = self->m_hoverChevron = self->m_hoverClock = self->m_hoverNotifBadge = self->m_hoverStats = false;
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDBLCLK: {

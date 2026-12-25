@@ -19,6 +19,7 @@
 #include "ui/control_center.h"
 #include "ui/custom_taskbar.h"
 #include "ui/file_explorer.h"
+#include "ui/file_op_progress.h"
 #include "ui/media_flyout.h"
 #include "ui/monitor_preset_editor.h"
 #include "ui/notification_center.h"
@@ -410,6 +411,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         CustomStartMenu::Instance().RefreshTheme();
         CustomTaskbar::Instance().RefreshTheme();
         CustomFileExplorer::Instance().RefreshTheme();
+        FileOpProgressManager::Instance().RefreshTheme();
         ClipboardHistory::Instance().RefreshTheme();
         NotificationToast::Instance().RefreshTheme();
         NotificationCenter::Instance().RefreshTheme();
@@ -440,6 +442,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     HookManager::Instance().Shutdown();
     ShortcutManager::Instance().StopAllAutomations();
+    FileOpProgressManager::Instance().Shutdown();
     ClipboardHistory::Instance().Shutdown();
     NotificationToast::Instance().Shutdown();
     NotificationCenter::Instance().Shutdown();

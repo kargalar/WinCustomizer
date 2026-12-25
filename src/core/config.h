@@ -195,6 +195,8 @@ struct AppConfig {
     COLORREF taskbarTrayGroupLineColor = RGB(120, 160, 255);
     bool taskbarShowStart       = false;
     bool taskbarShowExplorer    = false;
+    bool taskbarShowWeather     = true;
+    bool taskbarShowAiLimits    = true;
     bool taskbarShowTrayIcons   = true;
     bool taskbarShowVolume      = true;
     bool taskbarShowDisplay     = true;
@@ -207,6 +209,10 @@ struct AppConfig {
     bool taskbarShowNet         = true;
     int  taskbarStatsIntervalSec = 1;     // 1..30 seconds
     bool taskbarAutoHide        = false;
+    std::wstring weatherCity;
+    double weatherLat           = 0.0;
+    double weatherLon           = 0.0;
+    bool weatherAutoLocation    = true;
     int  taskbarRightWheelAction = 3; // Legacy (migrated to taskbarActions)
     int  taskbarRightClickAction = 0; // Legacy (migrated to taskbarActions)
     TaskbarActionBinding taskbarActions[static_cast<int>(TaskbarZone::COUNT)][static_cast<int>(TaskbarGesture::COUNT)]{};

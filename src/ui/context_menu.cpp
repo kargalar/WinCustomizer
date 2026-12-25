@@ -1,6 +1,7 @@
 #include "ui/context_menu.h"
 #include "ui/control_center.h"
 #include "ui/file_explorer.h"
+#include "ui/file_op_progress.h"
 #include "modules/file_locksmith.h"
 #include "ui/folder_icon_picker.h"
 #include "ui/input_dialog.h"
@@ -261,9 +262,47 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                            }});
         rbItems.push_back({Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt"), L"", L"\uE74D", false, false, true, hasItems,
                            [onRefresh]() {
-                               SHEmptyRecycleBinW(nullptr, nullptr, 0);
-                               CustomFileExplorer::Instance().ReloadQuickAccess();
-                               if (onRefresh) onRefresh();
+                               SHQUERYRBINFO info{};
+                               info.cbSize = sizeof(info);
+                               int64_t count = 0;
+                               int64_t bytes = 0;
+                               if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info))) {
+                                   count = info.i64NumItems;
+                                   bytes = info.i64Size;
+                               }
+                               if (count <= 0) return;
+
+                               std::wstring title = Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt");
+                               std::wstring msg = (count == 1)
+                                                      ? Loc(L"Are you sure you want to permanently delete this item?",
+                                                            L"Geri Dönüşüm Kutusundaki bu öğeyi kalıcı olarak silmek istediğinize emin misiniz?")
+                                                      : (std::wstring(Loc(L"Are you sure you want to permanently delete all ",
+                                                                          L"Geri Dönüşüm Kutusundaki tüm ")) +
+                                                         std::to_wstring(count) +
+                                                         Loc(L" items in the Recycle Bin?",
+                                                             L" öğeyi kalıcı olarak silmek istediğinize emin misiniz?"));
+                               std::wstring detail = std::to_wstring(count) + L" " + Loc(L"items", L"öğe");
+                               if (bytes > 0) detail += L"  •  " + WinUtils::FormatFileSize(static_cast<uint64_t>(bytes));
+                               detail += L"\n" + std::wstring(Loc(L"This action cannot be undone.", L"Bu işlem geri alınamaz."));
+
+                               if (!DarkConfirmDialog::Show(nullptr, title, msg, detail,
+                                                            Loc(L"Yes, Empty", L"Evet, Boşalt"),
+                                                            Loc(L"No", L"Hayır"), L"\uE74D")) {
+                                   return;
+                               }
+
+                               FileOpProgressManager::Instance().StartOperation(
+                                   FileOpKind::EmptyRecycleBin,
+                                   {},
+                                   L"",
+                                   nullptr,
+                                   [onRefresh](bool ok) {
+                                       if (ok) {
+                                           CustomFileExplorer::Instance().ReloadQuickAccess();
+                                           CustomFileExplorer::Instance().RefreshActiveTab();
+                                           if (onRefresh) onRefresh();
+                                       }
+                                   });
                            }});
         rbItems.push_back(DarkMenuItem::Separator());
         rbItems.push_back({Loc(L"Properties", L"Özellikler"), L"", L"\uE946", false, false, false, true,
@@ -532,8 +571,9 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             std::wstring targetDir = singleIsDir ? selectedPaths[0] : effectiveDir;
             out = {Loc(L"Paste", L"Yapıştır"), L"Ctrl+V", L"\uE77F", false, false, false, true,
                    [targetDir, onRefresh]() {
-                       WinUtils::PasteFilesFromClipboard(targetDir);
-                       if (onRefresh) onRefresh();
+                       WinUtils::PasteFilesFromClipboard(targetDir, nullptr, [onRefresh](bool ok) {
+                           if (ok && onRefresh) onRefresh();
+                       });
                    }};
             applyOverrides(out);
             return true;
@@ -578,8 +618,9 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             if (!hasSelection) return false;
             out = {Loc(L"Delete", L"Sil"), L"Del", L"\uE74D", false, false, true, true,
                    [selectedPaths, onRefresh]() {
-                       WinUtils::DeleteFiles(selectedPaths, false);
-                       if (onRefresh) onRefresh();
+                       WinUtils::DeleteFiles(selectedPaths, false, nullptr, [onRefresh](bool ok) {
+                           if (ok && onRefresh) onRefresh();
+                       });
                    }};
             applyOverrides(out);
             return true;

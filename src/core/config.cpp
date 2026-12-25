@@ -213,6 +213,8 @@ void AppConfig::Load() {
     taskbarTrayGroupLineColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Taskbar", L"TrayGroupLineColor", RGB(120, 160, 255), path.c_str()));
     taskbarShowStart        = ReadBool(L"Taskbar", L"ShowStart", false, path);
     taskbarShowExplorer     = ReadBool(L"Taskbar", L"ShowExplorer", false, path);
+    taskbarShowWeather      = ReadBool(L"Taskbar", L"ShowWeather", true, path);
+    taskbarShowAiLimits     = ReadBool(L"Taskbar", L"ShowAiLimits", true, path);
     taskbarShowTrayIcons    = ReadBool(L"Taskbar", L"ShowTrayIcons", true, path);
     taskbarShowVolume       = ReadBool(L"Taskbar", L"ShowVolume", true, path);
     taskbarShowDisplay      = ReadBool(L"Taskbar", L"ShowDisplay", true, path);
@@ -225,6 +227,17 @@ void AppConfig::Load() {
     taskbarShowNet          = ReadBool(L"Taskbar", L"ShowNet", true, path);
     taskbarStatsIntervalSec = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"StatsIntervalSec", 1, path.c_str())), 1, 30);
     taskbarAutoHide         = ReadBool(L"Taskbar", L"AutoHide", false, path);
+    {
+        wchar_t cityBuf[128] = {};
+        GetPrivateProfileStringW(L"Weather", L"City", L"", cityBuf, 128, path.c_str());
+        weatherCity = cityBuf;
+        wchar_t latBuf[64] = {}, lonBuf[64] = {};
+        GetPrivateProfileStringW(L"Weather", L"Lat", L"0", latBuf, 64, path.c_str());
+        GetPrivateProfileStringW(L"Weather", L"Lon", L"0", lonBuf, 64, path.c_str());
+        try { weatherLat = std::stod(latBuf); } catch (...) { weatherLat = 0.0; }
+        try { weatherLon = std::stod(lonBuf); } catch (...) { weatherLon = 0.0; }
+        weatherAutoLocation = ReadBool(L"Weather", L"AutoLocation", weatherCity.empty(), path);
+    }
     int rawLegacyWheel      = GetPrivateProfileIntW(L"Taskbar", L"RightWheelAction", -1, path.c_str());
     int rawLegacyClick      = GetPrivateProfileIntW(L"Taskbar", L"RightClickAction", -1, path.c_str());
     taskbarRightWheelAction = (rawLegacyWheel >= 0) ? rawLegacyWheel : 3;
@@ -439,6 +452,8 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"Taskbar", L"TrayGroupLineColor", std::to_wstring(static_cast<unsigned long>(taskbarTrayGroupLineColor)).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowStart", taskbarShowStart, path);
     WriteBool(L"Taskbar", L"ShowExplorer", taskbarShowExplorer, path);
+    WriteBool(L"Taskbar", L"ShowWeather", taskbarShowWeather, path);
+    WriteBool(L"Taskbar", L"ShowAiLimits", taskbarShowAiLimits, path);
     WriteBool(L"Taskbar", L"ShowTrayIcons", taskbarShowTrayIcons, path);
     WriteBool(L"Taskbar", L"ShowVolume", taskbarShowVolume, path);
     WriteBool(L"Taskbar", L"ShowDisplay", taskbarShowDisplay, path);
@@ -451,6 +466,10 @@ void AppConfig::Save() const {
     WriteBool(L"Taskbar", L"ShowNet", taskbarShowNet, path);
     WritePrivateProfileStringW(L"Taskbar", L"StatsIntervalSec", std::to_wstring(taskbarStatsIntervalSec).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"AutoHide", taskbarAutoHide, path);
+    WritePrivateProfileStringW(L"Weather", L"City", weatherCity.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Weather", L"Lat", std::to_wstring(weatherLat).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Weather", L"Lon", std::to_wstring(weatherLon).c_str(), path.c_str());
+    WriteBool(L"Weather", L"AutoLocation", weatherAutoLocation, path);
     WritePrivateProfileStringW(L"Taskbar", L"RightWheelAction", std::to_wstring(taskbarRightWheelAction).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"RightClickAction", std::to_wstring(taskbarRightClickAction).c_str(), path.c_str());
 

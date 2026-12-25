@@ -1186,3 +1186,299 @@ void DarkMessageDialog::Show(HWND parent,
         st.onAction();
     }
 }
+
+namespace {
+
+struct ConfirmDlgState {
+    std::wstring message;
+    std::wstring detail;
+    std::wstring confirmLabel;
+    std::wstring cancelLabel;
+    const wchar_t* iconGlyph = L"\uE74D";
+    bool confirmed = false;
+    bool closed = false;
+    int hoverBtn = -1; // 0=Cancel, 1=Confirm
+    bool trackingMouse = false;
+    D2DRenderer d2d;
+    ComPtr<IDWriteTextFormat> fmtWrapBody;
+    ComPtr<IDWriteTextFormat> fmtWrapDetail;
+    D2D1_RECT_F cancelRect{};
+    D2D1_RECT_F confirmRect{};
+};
+
+void EnsureConfirmWrapFormats(ConfirmDlgState& st) {
+    auto* dw = D2DRenderer::WriteFactory();
+    if (!dw) return;
+    if (!st.fmtWrapBody) {
+        dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             13.5f, L"tr-TR", &st.fmtWrapBody);
+        if (st.fmtWrapBody) {
+            st.fmtWrapBody->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            st.fmtWrapBody->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            st.fmtWrapBody->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+    }
+    if (!st.fmtWrapDetail) {
+        dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                             DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                             12.0f, L"tr-TR", &st.fmtWrapDetail);
+        if (st.fmtWrapDetail) {
+            st.fmtWrapDetail->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            st.fmtWrapDetail->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            st.fmtWrapDetail->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        }
+    }
+}
+
+LRESULT CALLBACK ConfirmDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* st = reinterpret_cast<ConfirmDlgState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_CREATE: {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        st = reinterpret_cast<ConfirmDlgState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        Theme::ApplyDarkWindowChrome(hwnd, false);
+        st->d2d.Attach(hwnd);
+        EnsureConfirmWrapFormats(*st);
+        return 0;
+    }
+    case WM_SIZE:
+        if (st) st->d2d.Resize(LOWORD(lParam), HIWORD(lParam));
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        if (st && st->d2d.BeginDraw()) {
+            auto* rt = st->d2d.Target();
+            D2D1_SIZE_F sz = rt->GetSize();
+            rt->Clear(Theme::BgBase);
+
+            float pad = 18.0f;
+            float iconSize = 36.0f;
+            D2D1_RECT_F iconBox = D2D1::RectF(pad, pad, pad + iconSize, pad + iconSize);
+
+            st->d2d.FillRoundRect(iconBox, 9.0f, Theme::AccentSoft);
+            st->d2d.StrokeRoundRect(iconBox, 9.0f, Theme::BorderAccent, 1.0f);
+            st->d2d.DrawTextStr(st->iconGlyph ? st->iconGlyph : L"\uE74D", iconBox,
+                                st->d2d.FontIcon(), Theme::Accent,
+                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            float textLeft = pad + iconSize + 14.0f;
+            float textRight = sz.width - pad;
+            float btnH = 32.0f;
+            float btnY = sz.height - pad - btnH;
+
+            float msgH = std::max(22.0f, MeasureWrappedHeight(st->fmtWrapBody.Get(), st->message, textRight - textLeft));
+            D2D1_RECT_F msgRect = D2D1::RectF(textLeft, pad + 2.0f, textRight, pad + 2.0f + msgH + 4.0f);
+            if (st->fmtWrapBody) {
+                rt->DrawTextW(st->message.c_str(), static_cast<UINT32>(st->message.size()),
+                              st->fmtWrapBody.Get(), msgRect, st->d2d.Brush(Theme::TextPrimary),
+                              D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+
+            if (!st->detail.empty()) {
+                float cardTop = std::max(iconBox.bottom, msgRect.bottom) + 12.0f;
+                float cardBot = btnY - 14.0f;
+                if (cardBot > cardTop + 20.0f) {
+                    D2D1_RECT_F card = D2D1::RectF(pad, cardTop, textRight, cardBot);
+                    st->d2d.FillRoundRect(card, 8.0f, Theme::BgSurface);
+                    st->d2d.StrokeRoundRect(card, 8.0f, Theme::BorderSubtle, 1.0f);
+                    D2D1_RECT_F detRect = D2D1::RectF(card.left + 12.0f, card.top + 10.0f,
+                                                      card.right - 12.0f, card.bottom - 10.0f);
+                    if (st->fmtWrapDetail) {
+                        rt->DrawTextW(st->detail.c_str(), static_cast<UINT32>(st->detail.size()),
+                                      st->fmtWrapDetail.Get(), detRect, st->d2d.Brush(Theme::TextSecondary),
+                                      D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
+                }
+            }
+
+            float confirmW = std::clamp(static_cast<float>(st->confirmLabel.size()) * 8.0f + 32.0f, 92.0f, 160.0f);
+            float cancelW  = std::clamp(static_cast<float>(st->cancelLabel.size()) * 8.0f + 32.0f, 92.0f, 140.0f);
+            st->cancelRect  = D2D1::RectF(textRight - cancelW, btnY, textRight, btnY + btnH);
+            st->confirmRect = D2D1::RectF(st->cancelRect.left - 10.0f - confirmW, btnY,
+                                          st->cancelRect.left - 10.0f, btnY + btnH);
+
+            st->d2d.DrawButton(st->confirmRect, st->confirmLabel, true, st->hoverBtn == 1);
+            st->d2d.DrawButton(st->cancelRect, st->cancelLabel, false, st->hoverBtn == 0);
+
+            st->d2d.EndDraw();
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!st) break;
+        if (!st->trackingMouse) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+            st->trackingMouse = true;
+        }
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        int hBtn = -1;
+        if (PtInRectF(st->cancelRect, x, y)) hBtn = 0;
+        else if (PtInRectF(st->confirmRect, x, y)) hBtn = 1;
+        if (hBtn != st->hoverBtn) {
+            st->hoverBtn = hBtn;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (st) {
+            st->trackingMouse = false;
+            st->hoverBtn = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        if (!st) break;
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (PtInRectF(st->confirmRect, x, y)) {
+            st->confirmed = true;
+            st->closed = true;
+            DestroyWindow(hwnd);
+        } else if (PtInRectF(st->cancelRect, x, y)) {
+            st->confirmed = false;
+            st->closed = true;
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    case WM_CLOSE:
+        if (st) {
+            st->confirmed = false;
+            st->closed = true;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        if (st) {
+            st->fmtWrapBody.Reset();
+            st->fmtWrapDetail.Reset();
+            st->d2d.Detach();
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+} // namespace
+
+bool DarkConfirmDialog::Show(HWND parent,
+                             const std::wstring& title,
+                             const std::wstring& message,
+                             const std::wstring& detail,
+                             const std::wstring& confirmLabel,
+                             const std::wstring& cancelLabel,
+                             const wchar_t* iconGlyph) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = ConfirmDlgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"WinCustomizer_DarkConfirmDialog";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    ConfirmDlgState st;
+    st.message = message;
+    st.detail = detail;
+    st.confirmLabel = confirmLabel.empty() ? std::wstring(Loc(L"Yes", L"Evet")) : confirmLabel;
+    st.cancelLabel  = cancelLabel.empty()  ? std::wstring(Loc(L"No", L"Hayır")) : cancelLabel;
+    st.iconGlyph = iconGlyph;
+    EnsureConfirmWrapFormats(st);
+
+    float wDip = 468.0f;
+    float pad = 18.0f;
+    float msgMaxW = wDip - pad * 2.0f - 36.0f - 14.0f;
+    float msgH = std::max(36.0f, MeasureWrappedHeight(st.fmtWrapBody.Get(), st.message, msgMaxW));
+
+    float clientH = pad + msgH + 14.0f + 32.0f + pad;
+    if (!st.detail.empty()) {
+        float detMaxW = wDip - pad * 2.0f - 24.0f;
+        float detH = std::clamp(MeasureWrappedHeight(st.fmtWrapDetail.Get(), st.detail, detMaxW), 24.0f, 160.0f);
+        clientH = pad + msgH + 12.0f + (detH + 20.0f) + 14.0f + 32.0f + pad;
+    }
+    clientH = std::clamp(clientH, 136.0f, 340.0f);
+
+    float scale = WinUtils::GetDpiScale(parent);
+    RECT adj{0, 0, WinUtils::Scale(static_cast<int>(wDip), scale),
+             WinUtils::Scale(static_cast<int>(clientH), scale)};
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+    AdjustWindowRectExForDpi(&adj, style, FALSE, exStyle, static_cast<UINT>(scale * 96.0f));
+    int w = adj.right - adj.left;
+    int h = adj.bottom - adj.top;
+
+    int x = 0, y = 0;
+    if (parent && IsWindow(parent) && IsWindowVisible(parent)) {
+        RECT pr{};
+        GetWindowRect(parent, &pr);
+        x = pr.left + ((pr.right - pr.left) - w) / 2;
+        y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    } else {
+        POINT pt{};
+        GetCursorPos(&pt);
+        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfoW(mon, &mi);
+        x = (mi.rcWork.left + mi.rcWork.right - w) / 2;
+        y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
+    }
+
+    HMONITOR mon = MonitorFromPoint({x + w / 2, y + h / 2}, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(mon, &mi)) {
+        x = std::clamp(x, static_cast<int>(mi.rcWork.left), static_cast<int>(mi.rcWork.right - w));
+        y = std::clamp(y, static_cast<int>(mi.rcWork.top), static_cast<int>(mi.rcWork.bottom - h));
+    }
+
+    HWND hwnd = CreateWindowExW(exStyle,
+                                L"WinCustomizer_DarkConfirmDialog", title.c_str(),
+                                style, x, y, w, h, parent, nullptr, GetModuleHandleW(nullptr), &st);
+    if (!hwnd) return false;
+
+    bool parentWasEnabled = false;
+    if (parent && IsWindow(parent) && IsWindowEnabled(parent)) {
+        EnableWindow(parent, FALSE);
+        parentWasEnabled = true;
+    }
+    SetForegroundWindow(hwnd);
+
+    MSG msg;
+    while (!st.closed && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            st.confirmed = true;
+            st.closed = true;
+            DestroyWindow(hwnd);
+            continue;
+        }
+        if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            st.confirmed = false;
+            st.closed = true;
+            DestroyWindow(hwnd);
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (parentWasEnabled && IsWindow(parent)) {
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+    }
+
+    return st.confirmed;
+}

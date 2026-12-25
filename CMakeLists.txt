@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(WINCUSTOMIZER_VERSION "1.0.1" CACHE STRING "Application semantic version (major.minor.patch)")
+set(WINCUSTOMIZER_VERSION "1.0.2" CACHE STRING "Application semantic version (major.minor.patch)")
 project(WinCustomizer VERSION ${WINCUSTOMIZER_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -26,6 +26,8 @@ add_executable(WinCustomizer WIN32
     src/modules/shortcut_manager.cpp
     src/modules/text_capture.cpp
     src/modules/notification_manager.cpp
+    src/modules/weather_service.cpp
+    src/modules/ai_limits_service.cpp
     src/ui/input_dialog.cpp
     src/ui/file_dialog.cpp
     src/ui/folder_icon_picker.cpp
@@ -33,6 +35,7 @@ add_executable(WinCustomizer WIN32
     src/ui/color_picker_popup.cpp
     src/ui/context_menu_editor.cpp
     src/ui/file_explorer.cpp
+    src/ui/file_op_progress.cpp
     src/ui/start_menu.cpp
     src/ui/clipboard_history.cpp
     src/ui/zone_overlay.cpp
@@ -43,6 +46,8 @@ add_executable(WinCustomizer WIN32
     src/ui/monitor_preset_editor.cpp
     src/ui/shortcut_editor.cpp
     src/ui/custom_taskbar.cpp
+    src/ui/weather_popup.cpp
+    src/ui/ai_limits_popup.cpp
     src/ui/control_center.cpp
     src/ui/tray_icon.cpp
     resources/app.rc

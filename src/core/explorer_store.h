@@ -24,6 +24,8 @@ inline constexpr int kExplorerColCount = static_cast<int>(ExplorerColumn::Count)
 
 struct FolderViewSettings {
     bool isGrid = false; // Default: List view
+    ExplorerColumn sortCol = ExplorerColumn::Name;
+    bool sortAsc = true;
     bool colVisible[kExplorerColCount] = {
         true,  // Name (always visible)
         true,  // DateModified
@@ -77,7 +79,7 @@ struct FolderIconStyle {
 
 namespace ExplorerStore {
 
-// Per-folder view settings (Grid/List, visible columns, column widths)
+// Per-folder view settings (Grid/List, sort column/order, visible columns, column widths)
 FolderViewSettings LoadFolderView(const std::wstring& folderPath);
 void SaveFolderView(const std::wstring& folderPath, const FolderViewSettings& s);
 

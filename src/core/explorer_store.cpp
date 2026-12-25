@@ -93,6 +93,13 @@ FolderViewSettings LoadFolderView(const std::wstring& folderPath) {
         return s;
     }
     s.isGrid = GetPrivateProfileIntW(sec.c_str(), L"IsGrid", 0, ini.c_str()) != 0;
+    int sortColInt = GetPrivateProfileIntW(sec.c_str(), L"SortCol", static_cast<int>(ExplorerColumn::Name), ini.c_str());
+    if (sortColInt >= 0 && sortColInt < kExplorerColCount) {
+        s.sortCol = static_cast<ExplorerColumn>(sortColInt);
+    } else {
+        s.sortCol = ExplorerColumn::Name;
+    }
+    s.sortAsc = GetPrivateProfileIntW(sec.c_str(), L"SortAsc", 1, ini.c_str()) != 0;
     s.colVisible[0] = true;
     s.colVisible[1] = GetPrivateProfileIntW(sec.c_str(), L"ShowDate", 1, ini.c_str()) != 0;
     s.colVisible[2] = GetPrivateProfileIntW(sec.c_str(), L"ShowType", 1, ini.c_str()) != 0;
@@ -118,6 +125,8 @@ void SaveFolderView(const std::wstring& folderPath, const FolderViewSettings& s)
     std::wstring sec = HashSectionName(NormalizePathKey(folderPath));
     WritePrivateProfileStringW(sec.c_str(), L"Exists", L"1", ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"IsGrid", s.isGrid ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"SortCol", std::to_wstring(static_cast<int>(s.sortCol)).c_str(), ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"SortAsc", s.sortAsc ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"ShowDate", s.colVisible[1] ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"ShowType", s.colVisible[2] ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(sec.c_str(), L"ShowSize", s.colVisible[3] ? L"1" : L"0", ini.c_str());

@@ -1,4 +1,5 @@
 #include "ui/file_explorer.h"
+#include "ui/file_op_progress.h"
 #include "ui/context_menu.h"
 #include "ui/control_center.h"
 #include "ui/input_dialog.h"
@@ -958,6 +959,62 @@ bool ExplorerWindow::InvokeRecycleBinVerb(const std::vector<std::wstring>& parsi
     return ok;
 }
 
+void ExplorerWindow::DeleteRecycleBinItems(const std::vector<std::wstring>& parsingPaths) {
+    if (parsingPaths.empty()) return;
+
+    std::wstring title = Loc(L"Delete Permanently", L"Kalıcı Olarak Sil");
+    std::wstring msg;
+    std::wstring detail;
+
+    if (parsingPaths.size() == 1) {
+        const FileEntry* matched = nullptr;
+        std::wstring targetLower = ToLower(parsingPaths[0]);
+        for (const auto& fe : m_tab.allEntries) {
+            if (ToLower(fe.fullPath) == targetLower) {
+                matched = &fe;
+                break;
+            }
+        }
+        bool isDir = matched ? matched->isDir : WinUtils::IsDirectory(parsingPaths[0]);
+        title = isDir ? Loc(L"Delete Folder", L"Klasörü Sil") : Loc(L"Delete File", L"Dosyayı Sil");
+        msg = isDir ? Loc(L"Are you sure you want to permanently delete this folder?",
+                          L"Bu klasörü kalıcı olarak silmek istediğinize emin misiniz?")
+                    : Loc(L"Are you sure you want to permanently delete this file?",
+                          L"Bu dosyayı kalıcı olarak silmek istediğinize emin misiniz?");
+
+        std::wstring name = matched ? matched->name : WinUtils::GetFileName(parsingPaths[0]);
+        detail = name;
+        if (matched && !matched->dateStr.empty()) {
+            detail += L"\n" + std::wstring(Loc(L"Date deleted: ", L"Silinme tarihi: ")) + matched->dateStr;
+        }
+        if (matched && !matched->originalLocation.empty()) {
+            detail += L"\n" + std::wstring(Loc(L"Original location: ", L"Özgün konum: ")) + matched->originalLocation;
+        }
+    } else {
+        title = Loc(L"Delete Multiple Items", L"Birden Çok Öğeyi Sil");
+        msg = std::wstring(Loc(L"Are you sure you want to permanently delete these ",
+                               L"Seçili ")) +
+              std::to_wstring(parsingPaths.size()) +
+              Loc(L" items?", L" öğeyi kalıcı olarak silmek istediğinize emin misiniz?");
+        detail = Loc(L"This action cannot be undone.", L"Bu işlem geri alınamaz.");
+    }
+
+    if (!DarkConfirmDialog::Show(m_hwnd, title, msg, detail,
+                                 Loc(L"Yes, Delete", L"Evet, Sil"),
+                                 Loc(L"No", L"Hayır"), L"\uE74D")) {
+        return;
+    }
+
+    FileOpProgressManager::Instance().StartOperation(
+        FileOpKind::DeleteRecycleBinItems,
+        parsingPaths,
+        L"",
+        m_hwnd,
+        [](bool ok) {
+            if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+        });
+}
+
 void ExplorerWindow::RestoreAllRecycleBinItems() {
     if (!IsRecycleBin() || m_tab.allEntries.empty()) return;
     std::vector<std::wstring> allPaths;
@@ -969,8 +1026,43 @@ void ExplorerWindow::RestoreAllRecycleBinItems() {
 }
 
 void ExplorerWindow::EmptyRecycleBin() {
-    SHEmptyRecycleBinW(m_hwnd, nullptr, 0);
-    CustomFileExplorer::Instance().RefreshActiveTab();
+    SHQUERYRBINFO rbi{};
+    rbi.cbSize = sizeof(rbi);
+    int64_t count = m_recycleItemCount;
+    int64_t bytes = m_recycleSizeBytes;
+    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
+        count = rbi.i64NumItems;
+        bytes = rbi.i64Size;
+    }
+    if (count <= 0) return;
+
+    std::wstring title = Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt");
+    std::wstring msg = (count == 1)
+                           ? Loc(L"Are you sure you want to permanently delete this item?",
+                                 L"Geri Dönüşüm Kutusundaki bu öğeyi kalıcı olarak silmek istediğinize emin misiniz?")
+                           : (std::wstring(Loc(L"Are you sure you want to permanently delete all ",
+                                               L"Geri Dönüşüm Kutusundaki tüm ")) +
+                              std::to_wstring(count) +
+                              Loc(L" items in the Recycle Bin?",
+                                  L" öğeyi kalıcı olarak silmek istediğinize emin misiniz?"));
+    std::wstring detail = std::to_wstring(count) + L" " + Loc(L"items", L"öğe");
+    if (bytes > 0) detail += L"  •  " + WinUtils::FormatFileSize(static_cast<uint64_t>(bytes));
+    detail += L"\n" + std::wstring(Loc(L"This action cannot be undone.", L"Bu işlem geri alınamaz."));
+
+    if (!DarkConfirmDialog::Show(m_hwnd, title, msg, detail,
+                                 Loc(L"Yes, Empty", L"Evet, Boşalt"),
+                                 Loc(L"No", L"Hayır"), L"\uE74D")) {
+        return;
+    }
+
+    FileOpProgressManager::Instance().StartOperation(
+        FileOpKind::EmptyRecycleBin,
+        {},
+        L"",
+        m_hwnd,
+        [](bool ok) {
+            if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+        });
 }
 
 void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
@@ -1372,7 +1464,7 @@ void ExplorerWindow::ApplyPendingFolderSizes() {
     if (anyFinal) UpdateSizeSpinnerTimer();
 
     if (updated) {
-        if (anyFinal && m_sortCol == ExplorerColumn::Size) ApplyFilterAndSort();
+        if (anyFinal && m_tab.view.sortCol == ExplorerColumn::Size) ApplyFilterAndSort();
         Invalidate();
     }
 }
@@ -1508,9 +1600,10 @@ void ExplorerWindow::ApplyPendingMediaMeta() {
     }
 
     if (updated) {
-        if (m_sortCol == ExplorerColumn::Duration || m_sortCol == ExplorerColumn::Dimensions ||
-            m_sortCol == ExplorerColumn::FrameRate || m_sortCol == ExplorerColumn::Bitrate ||
-            m_sortCol == ExplorerColumn::Artist) {
+        const ExplorerColumn sortCol = m_tab.view.sortCol;
+        if (sortCol == ExplorerColumn::Duration || sortCol == ExplorerColumn::Dimensions ||
+            sortCol == ExplorerColumn::FrameRate || sortCol == ExplorerColumn::Bitrate ||
+            sortCol == ExplorerColumn::Artist) {
             ApplyFilterAndSort();
         }
         Invalidate();
@@ -1636,7 +1729,7 @@ void ExplorerWindow::ApplyFilterAndSort() {
         if (!isRb && a.isDir != b.isDir) return a.isDir > b.isDir;
 
         int res = 0;
-        switch (m_sortCol) {
+        switch (tab.view.sortCol) {
         case ExplorerColumn::Name:
             res = _wcsicmp(a.name.c_str(), b.name.c_str());
             break;
@@ -1693,7 +1786,7 @@ void ExplorerWindow::ApplyFilterAndSort() {
         default:
             break;
         }
-        return m_sortAsc ? (res < 0) : (res > 0);
+        return tab.view.sortAsc ? (res < 0) : (res > 0);
     };
 
     std::sort(tab.visibleIndices.begin(), tab.visibleIndices.end(), cmp);
@@ -1771,8 +1864,12 @@ void ExplorerWindow::ShowColumnPickerMenu(POINT screenPt) {
                      [this]() {
                          auto& t = m_tab;
                          bool keepGrid = t.view.isGrid;
+                         ExplorerColumn keepSortCol = t.view.sortCol;
+                         bool keepSortAsc = t.view.sortAsc;
                          t.view = FolderViewSettings{};
                          t.view.isGrid = keepGrid;
+                         t.view.sortCol = keepSortCol;
+                         t.view.sortAsc = keepSortAsc;
                          t.scrollX = 0.0f;
                          ExplorerStore::SaveFolderView(t.path, t.view);
                          Invalidate();
@@ -2552,9 +2649,9 @@ void ExplorerWindow::Paint() {
             } else {
                 lbl = ColumnTitle(c);
             }
-            if (static_cast<int>(m_sortCol) == c) lbl += m_sortAsc ? L"  ▲" : L"  ▼";
+            if (static_cast<int>(vs.sortCol) == c) lbl += vs.sortAsc ? L"  ▲" : L"  ▼";
             m_d2d.DrawTextStr(lbl, D2D1::RectF(m_colRects[c].left + 4.0f, contentTop, m_colRects[c].right - 8.0f, contentTop + kHeaderH),
-                              m_d2d.FontSmall(), static_cast<int>(m_sortCol) == c ? Theme::TextPrimary : Theme::TextMuted,
+                              m_d2d.FontSmall(), static_cast<int>(vs.sortCol) == c ? Theme::TextPrimary : Theme::TextMuted,
                               ColumnRightAligned(c) ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
             m_d2d.DrawLine(m_colRects[c].right, contentTop + 6.0f, m_colRects[c].right, contentTop + kHeaderH - 6.0f, Theme::BorderSubtle, 1.0f);
             cx += vs.colWidth[c];
@@ -3095,8 +3192,9 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
         for (int c = 0; c < kExplorerColCount; ++c) {
             if (m_colVisible[c] && PtIn(m_colRects[c], x, y)) {
                 ExplorerColumn clicked = static_cast<ExplorerColumn>(c);
-                if (m_sortCol == clicked) m_sortAsc = !m_sortAsc;
-                else { m_sortCol = clicked; m_sortAsc = true; }
+                if (tab.view.sortCol == clicked) tab.view.sortAsc = !tab.view.sortAsc;
+                else { tab.view.sortCol = clicked; tab.view.sortAsc = true; }
+                if (!IsRecycleBin()) ExplorerStore::SaveFolderView(tab.path, tab.view);
                 ApplyFilterAndSort();
                 Invalidate();
                 return;
@@ -3365,16 +3463,16 @@ void ExplorerWindow::CompleteDrag(float x, float y) {
     }
 
     if (kind == DropTargetKind::RecycleBin) {
-        if (WinUtils::DeleteFiles(paths, false, m_hwnd)) {
-            CustomFileExplorer::Instance().RefreshActiveTab();
-        }
+        WinUtils::DeleteFiles(paths, false, m_hwnd, [](bool ok) {
+            if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+        });
         return;
     }
 
     if (kind != DropTargetKind::None && !dest.empty()) {
-        if (WinUtils::MoveOrCopyFiles(paths, dest, isCopy, m_hwnd)) {
-            CustomFileExplorer::Instance().RefreshActiveTab();
-        }
+        WinUtils::MoveOrCopyFiles(paths, dest, isCopy, m_hwnd, [](bool ok) {
+            if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+        });
     }
 }
 
@@ -3436,9 +3534,9 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
     // Dropping onto Recycle Bin sidebar item or into an open Recycle Bin window moves files to Recycle Bin
     if ((AppConfig::Instance().explorerShowRecycleBin && PtIn(m_recycleBinRect, x, y)) ||
         (IsRecycleBin() && PtIn(m_listRect, x, y))) {
-        if (WinUtils::DeleteFiles(files, false, m_hwnd)) {
-            CustomFileExplorer::Instance().RefreshActiveTab();
-        }
+        WinUtils::DeleteFiles(files, false, m_hwnd, [](bool ok) {
+            if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+        });
         return;
     }
 
@@ -3475,9 +3573,9 @@ void ExplorerWindow::HandleExternalDrop(HDROP hDrop) {
                       files[0][1] == L':' && destDir[1] == L':');
     bool isCopy = ctrl ? true : (shift ? false : !sameDrive);
 
-    if (WinUtils::MoveOrCopyFiles(files, destDir, isCopy, m_hwnd)) {
-        CustomFileExplorer::Instance().RefreshActiveTab();
-    }
+    WinUtils::MoveOrCopyFiles(files, destDir, isCopy, m_hwnd, [](bool ok) {
+        if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+    });
 }
 
 void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
@@ -3560,9 +3658,7 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
                                  }
                              }});
             items.push_back({Loc(L"Delete Permanently", L"Kalıcı Olarak Sil"), L"Del", L"\uE74D", false, false, true, true, [this, sel]() {
-                                 if (InvokeRecycleBinVerb(sel, "delete")) {
-                                     CustomFileExplorer::Instance().RefreshActiveTab();
-                                 }
+                                 DeleteRecycleBinItems(sel);
                              }});
             items.push_back(DarkMenuItem::Separator());
             items.push_back({Loc(L"Properties", L"Özellikler"), L"Enter", L"\uE946", false, false, false, true, [this, sel]() {
@@ -3665,16 +3761,45 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
     if (ctrl && vk == 'C') { if (!IsRecycleBin()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), false, m_hwnd); return; }
     if (ctrl && vk == 'X') { if (!IsRecycleBin()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), true, m_hwnd); return; }
     if (ctrl && vk == 'V') {
-        if (!IsRecycleBin() && WinUtils::PasteFilesFromClipboard(tab.path, m_hwnd)) RefreshActiveTab();
+        if (!IsRecycleBin()) {
+            WinUtils::PasteFilesFromClipboard(tab.path, m_hwnd, [](bool ok) {
+                if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+            });
+        }
         return;
     }
     if (vk == VK_DELETE) {
         auto sel = GetSelectedPaths();
         if (sel.empty()) return;
         if (IsRecycleBin()) {
-            if (InvokeRecycleBinVerb(sel, "delete")) CustomFileExplorer::Instance().RefreshActiveTab();
-        } else if (WinUtils::DeleteFiles(sel, shift, m_hwnd)) {
-            RefreshActiveTab();
+            DeleteRecycleBinItems(sel);
+        } else {
+            if (shift) {
+                bool singleDir = (sel.size() == 1 && WinUtils::IsDirectory(sel[0]));
+                std::wstring title = (sel.size() == 1)
+                                         ? (singleDir ? Loc(L"Delete Folder", L"Klasörü Sil") : Loc(L"Delete File", L"Dosyayı Sil"))
+                                         : Loc(L"Delete Multiple Items", L"Birden Çok Öğeyi Sil");
+                std::wstring msg = (sel.size() == 1)
+                                       ? (singleDir ? Loc(L"Are you sure you want to permanently delete this folder?",
+                                                          L"Bu klasörü kalıcı olarak silmek istediğinize emin misiniz?")
+                                                    : Loc(L"Are you sure you want to permanently delete this file?",
+                                                          L"Bu dosyayı kalıcı olarak silmek istediğinize emin misiniz?"))
+                                       : (std::wstring(Loc(L"Are you sure you want to permanently delete these ",
+                                                           L"Seçili ")) +
+                                          std::to_wstring(sel.size()) +
+                                          Loc(L" items?", L" öğeyi kalıcı olarak silmek istediğinize emin misiniz?"));
+                std::wstring detail = (sel.size() == 1)
+                                          ? (WinUtils::GetFileName(sel[0]) + L"\n" + WinUtils::GetParentDir(sel[0]))
+                                          : std::wstring(Loc(L"This action cannot be undone.", L"Bu işlem geri alınamaz."));
+                if (!DarkConfirmDialog::Show(m_hwnd, title, msg, detail,
+                                             Loc(L"Yes, Delete", L"Evet, Sil"),
+                                             Loc(L"No", L"Hayır"), L"\uE74D")) {
+                    return;
+                }
+            }
+            WinUtils::DeleteFiles(sel, shift, m_hwnd, [](bool ok) {
+                if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
+            });
         }
         return;
     }
