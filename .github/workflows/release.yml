@@ -26,8 +26,10 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') {
             $ver = $Matches[1]
           }
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWINCUSTOMIZER_VERSION=$ver
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DWINCUSTOMIZER_VERSION=$ver"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Package Release Archive
         shell: pwsh
