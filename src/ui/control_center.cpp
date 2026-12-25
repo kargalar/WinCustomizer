@@ -320,7 +320,8 @@ enum ZoneId {
     Z_TB_GRP_DOWN_BASE = 900,
     Z_TB_GRP_RENAME_BASE = 1000,
     Z_TB_GRP_DEL_BASE = 1100,
-    Z_TB_GRP_APP_BASE = 1200
+    Z_TB_GRP_APP_BASE = 1200,
+    Z_TB_GRP_COLOR_BASE = 1600
 };
 
 struct CtxItemMeta {
@@ -1612,7 +1613,7 @@ void ControlCenter::Paint() {
         // Group separator line color row
         D2D1_RECT_F lcSwatch = D2D1::RectF(tgCard.right - 148.0f, ty + 4.0f, tgCard.right - 124.0f, ty + 24.0f);
         D2D1_RECT_F lcPickBtn = D2D1::RectF(tgCard.right - 118.0f, ty + 1.0f, tgCard.right - 16.0f, ty + 27.0f);
-        m_d2d.DrawTextStr(Loc(L"Group separator line color", L"Grup ayırıcı çizgi rengi"),
+        m_d2d.DrawTextStr(Loc(L"Default group line color", L"Varsayılan grup çizgi rengi"),
                           D2D1::RectF(tgCard.left + 18.0f, ty, lcSwatch.left - 10.0f, ty + 28.0f),
                           m_d2d.FontBody(), Theme::TextPrimary);
         m_d2d.FillRoundRect(lcSwatch, 5.0f, ToD2D(cfg.taskbarTrayGroupLineColor));
@@ -1653,6 +1654,14 @@ void ControlCenter::Paint() {
                 D2D1_RECT_F renBtn = D2D1::RectF(delBtn.left - 78.0f, rowR.top + 3.0f, delBtn.left - 4.0f, rowR.bottom - 3.0f);
                 D2D1_RECT_F dnBtn  = D2D1::RectF(renBtn.left - 30.0f, rowR.top + 3.0f, renBtn.left - 4.0f, rowR.bottom - 3.0f);
                 D2D1_RECT_F upBtn  = D2D1::RectF(dnBtn.left - 30.0f,  rowR.top + 3.0f, dnBtn.left - 4.0f,  rowR.bottom - 3.0f);
+                D2D1_RECT_F colBtn = D2D1::RectF(upBtn.left - 34.0f,  rowR.top + 5.0f, upBtn.left - 8.0f,  rowR.bottom - 5.0f);
+                {
+                    COLORREF gc = CustomTaskbar::Instance().GetTrayGroupColor(gname);
+                    bool hov = m_hoverZoneId == Z_TB_GRP_COLOR_BASE + gi;
+                    m_d2d.FillRoundRect(colBtn, 5.0f, ToD2D(gc));
+                    m_d2d.StrokeRoundRect(colBtn, 5.0f, hov ? Theme::BorderAccent : Theme::BorderSubtle, hov ? 1.8f : 1.0f);
+                    m_zones.push_back({Z_TB_GRP_COLOR_BASE + gi, colBtn});
+                }
 
                 int upId = Z_TB_GRP_UP_BASE + gi;
                 int dnId = Z_TB_GRP_DOWN_BASE + gi;
@@ -2211,6 +2220,18 @@ void ControlCenter::HandleClick(float x, float y) {
             if (DarkInputDialog::Show(m_hwnd, Loc(L"New Tray Group", L"Yeni Tepsi Grubu"), Loc(L"Group name:", L"Grup adı:"), L"", name) && !name.empty()) {
                 CustomTaskbar::Instance().AddTrayGroup(name);
                 InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_GRP_COLOR_BASE && z.id < Z_TB_GRP_COLOR_BASE + 100) {
+            int gi = z.id - Z_TB_GRP_COLOR_BASE;
+            if (gi >= 0 && gi < static_cast<int>(m_trayGroupNamesCache.size())) {
+                const auto& gn = m_trayGroupNamesCache[gi];
+                COLORREF picked = CustomTaskbar::Instance().GetTrayGroupColor(gn);
+                if (WinUtils::PickCustomColor(m_hwnd, picked, picked)) {
+                    CustomTaskbar::Instance().SetTrayGroupColor(gn, picked);
+                    InvalidateRect(m_hwnd, nullptr, FALSE);
+                }
             }
             return;
         }
@@ -3329,6 +3350,8 @@ LRESULT CALLBACK ControlCenter::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             std::wstring tip;
             if (hov >= Z_TB_ACT_CLEAR_0 && hov <= Z_TB_ACT_CLEAR_5) {
                 tip = Loc(L"Clear Action", L"Eylemi Temizle");
+            } else if (hov >= Z_TB_GRP_COLOR_BASE && hov < Z_TB_GRP_COLOR_BASE + 100) {
+                tip = Loc(L"Group line color", L"Grup çizgi rengi");
             } else if (hov >= Z_TB_GRP_UP_BASE && hov < Z_TB_GRP_DOWN_BASE) {
                 tip = Loc(L"Move Up", L"Yukarı Taşı");
             } else if (hov >= Z_TB_GRP_DOWN_BASE && hov < Z_TB_GRP_RENAME_BASE) {

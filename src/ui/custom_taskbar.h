@@ -31,6 +31,10 @@ public:
     void DeleteTrayGroup(const std::wstring& name);
     void MoveTrayGroup(const std::wstring& name, int delta);
     void SetTrayAppGroupByKey(const std::wstring& key, const std::wstring& group);
+    COLORREF GetTrayGroupColor(const std::wstring& name);   // falls back to global line color
+    bool HasTrayGroupColor(const std::wstring& name);
+    void SetTrayGroupColor(const std::wstring& name, COLORREF color);
+    void ResetTrayGroupColor(const std::wstring& name);
 
     static const wchar_t* WheelActionName(int idx);
     static const wchar_t* ClickActionName(int idx);
@@ -84,7 +88,7 @@ private:
     void StartTrayProxy();
     void StopTrayProxy();
     HWND FindNativeShellTrayWnd() const;
-    void HandleTrayCopyData(WPARAM wParam, LPARAM lParam);
+    void HandleTrayCopyData(WPARAM wParam, LPARAM lParam, bool* duplicateAdd = nullptr);
     bool OpenNativeTrayContextMenu(const TrayAppIcon& app, POINT screenPt);
     void ShowFallbackTrayAppMenu(const TrayAppIcon& app, POINT screenPt);
     void SuppressNativeTaskbar();
@@ -171,6 +175,7 @@ private:
     std::vector<std::wstring> m_trayOrder;
     std::vector<std::wstring> m_trayGroupNames;
     std::map<std::wstring, std::wstring> m_trayGroups; // app key -> group name
+    std::map<std::wstring, COLORREF> m_trayGroupColors; // lowercase group name -> color
     bool m_trayGroupsLoaded = false;
     std::vector<std::pair<std::wstring, D2D1_RECT_F>> m_overflowHeaders;
     std::map<HICON, ComPtr<ID2D1Bitmap>> m_iconCache;

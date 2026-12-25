@@ -16,6 +16,10 @@
 namespace {
 constexpr UINT_PTR kWmDragTimerId          = 4201;
 constexpr UINT_PTR kWmAutoPlaceTimerId     = 4202;
+constexpr UINT      kAutoPlaceTickMs        = 30;   // retry / enforce polling interval
+constexpr ULONGLONG kAutoPlaceWaitMs        = 3000; // max wait for a new window to become eligible
+constexpr ULONGLONG kAutoPlaceEnforceMs     = 1200; // guard placed zone against app self-repositioning
+constexpr int       kAutoPlaceMaxReapply    = 4;
 constexpr UINT_PTR kWmTopmostBorderTimerId = 4203;
 constexpr wchar_t  kTopmostBorderClass[]   = L"WinCustomizer_TopmostBorder";
 constexpr int kZoneMergeDist           = 96;
@@ -568,10 +572,39 @@ void WindowManager::QueueAutoPlaceWindow(HWND hwnd) {
     GetCursorPos(&pt);
     HMONITOR cursorMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
 
-    // Place immediately (no delay) so the window doesn't flash at its default position first.
     m_knownWindows.insert(hwnd);
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    bool ownProcess = (pid == GetCurrentProcessId());
+
+    ULONGLONG now = GetTickCount64();
+    PendingAutoPlace p{};
+    p.targetMon = cursorMon;
+    p.activate = ownProcess;
+    p.readyTick = now;
+
+    // Place immediately when possible so the window doesn't flash at its default position first.
     if (IsAutoPlaceEligible(hwnd)) {
-        PlaceWindowInNextZone(hwnd, cursorMon);
+        RECT rc{};
+        if (!PlaceWindowInNextZone(hwnd, cursorMon, &rc, ownProcess)) return;
+        // External apps frequently re-apply their own saved position right after showing.
+        // Keep guarding the chosen zone for a short time and re-apply if the app moves itself.
+        p.placed = true;
+        p.targetRect = rc;
+        p.deadlineTick = now + kAutoPlaceEnforceMs;
+    } else {
+        // Many external windows are still cloaked / not fully styled at EVENT_OBJECT_SHOW
+        // (UWP frames, Chromium/Electron apps, Win11 Explorer...). Retry until eligible.
+        p.deadlineTick = now + kAutoPlaceWaitMs;
+    }
+    m_pendingAutoPlace[hwnd] = p;
+    EnsureAutoPlaceTimer();
+}
+
+void WindowManager::EnsureAutoPlaceTimer() {
+    if (!m_autoPlaceTimerId && m_hostHwnd) {
+        m_autoPlaceTimerId = SetTimer(m_hostHwnd, kWmAutoPlaceTimerId, kAutoPlaceTickMs, AutoPlaceTimerProc);
     }
 }
 
@@ -581,16 +614,50 @@ void CALLBACK WindowManager::AutoPlaceTimerProc(HWND, UINT, UINT_PTR, DWORD) {
 
 void WindowManager::ProcessPendingAutoPlace() {
     ULONGLONG now = GetTickCount64();
-    std::vector<std::pair<HWND, HMONITOR>> ready;
+    bool userBusy = (m_dragKind != DragKind::None) || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+
     for (auto it = m_pendingAutoPlace.begin(); it != m_pendingAutoPlace.end(); ) {
-        if (!IsWindow(it->first)) {
+        HWND hwnd = it->first;
+        auto& p = it->second;
+        if (!IsWindow(hwnd) || now >= p.deadlineTick) {
             it = m_pendingAutoPlace.erase(it);
-        } else if (now >= it->second.readyTick) {
-            ready.emplace_back(it->first, it->second.targetMon);
-            it = m_pendingAutoPlace.erase(it);
-        } else {
-            ++it;
+            continue;
         }
+        if (now < p.readyTick) { ++it; continue; }
+
+        if (!p.placed) {
+            if (IsAutoPlaceEligible(hwnd)) {
+                RECT rc{};
+                if (PlaceWindowInNextZone(hwnd, p.targetMon, &rc, p.activate)) {
+                    p.placed = true;
+                    p.targetRect = rc;
+                    p.deadlineTick = now + kAutoPlaceEnforceMs;
+                } else {
+                    it = m_pendingAutoPlace.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+            continue;
+        }
+
+        // Enforce phase: stop if user interacts or the app intentionally maximizes/minimizes/hides
+        if (userBusy || IsZoomed(hwnd) || IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+            it = m_pendingAutoPlace.erase(it);
+            continue;
+        }
+        RECT cur = GetVisualBounds(hwnd);
+        bool drifted = std::abs(cur.left - p.targetRect.left) > 2 || std::abs(cur.top - p.targetRect.top) > 2 ||
+                       std::abs(cur.right - p.targetRect.right) > 2 || std::abs(cur.bottom - p.targetRect.bottom) > 2;
+        if (drifted) {
+            if (p.reapplyCount >= kAutoPlaceMaxReapply) {
+                it = m_pendingAutoPlace.erase(it);
+                continue;
+            }
+            p.reapplyCount++;
+            SetVisualBounds(hwnd, p.targetRect, false);
+        }
+        ++it;
     }
 
     // Periodically prune dead handles from m_knownWindows
@@ -601,27 +668,20 @@ void WindowManager::ProcessPendingAutoPlace() {
         }
     }
 
-    for (const auto& [hwnd, mon] : ready) {
-        m_knownWindows.insert(hwnd);
-        if (IsAutoPlaceEligible(hwnd)) {
-            PlaceWindowInNextZone(hwnd, mon);
-        }
-    }
-
     if (m_pendingAutoPlace.empty() && m_autoPlaceTimerId && m_hostHwnd) {
         KillTimer(m_hostHwnd, m_autoPlaceTimerId);
         m_autoPlaceTimerId = 0;
     }
 }
 
-void WindowManager::PlaceWindowInNextZone(HWND hwnd, HMONITOR targetMon) {
+bool WindowManager::PlaceWindowInNextZone(HWND hwnd, HMONITOR targetMon, RECT* outRect, bool activate) {
     if (!targetMon) targetMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{sizeof(mi)};
-    if (!GetMonitorInfoW(targetMon, &mi)) return;
+    if (!GetMonitorInfoW(targetMon, &mi)) return false;
 
     int cols = 2, rows = 1;
     auto zones = ComputeZones(mi.rcWork, cols, rows);
-    if (zones.empty()) return;
+    if (zones.empty()) return false;
 
     // Count how many existing visible manageable windows are currently in each zone on this monitor
     std::vector<int> counts(zones.size(), 0);
@@ -664,7 +724,9 @@ void WindowManager::PlaceWindowInNextZone(HWND hwnd, HMONITOR targetMon) {
         }
     }
     m_roundRobinZone[targetMon] = (chosen + 1) % n;
-    SetVisualBounds(hwnd, zones[chosen], true);
+    SetVisualBounds(hwnd, zones[chosen], activate);
+    if (outRect) *outRect = zones[chosen];
+    return true;
 }
 
 void WindowManager::OnHostMessage(UINT msg, WPARAM wParam, LPARAM lParam) {

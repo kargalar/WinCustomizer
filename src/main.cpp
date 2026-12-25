@@ -31,6 +31,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -278,6 +279,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     ContextMenuConfig::Instance().Load();
     if (AppConfig::Instance().explorerEnabled && AppConfig::Instance().registerFolderOpen) {
         WinUtils::SetDefaultFolderHandler(true);
+    }
+    // Keep the elevated logon task in sync (migrates old Run-key entries, fixes moved exe path)
+    if (AppConfig::Instance().startWithWindows) {
+        std::thread([] { WinUtils::SetAutoStart(true); }).detach();
     }
     if (AppConfig::Instance().startupNumLock == 1) {
         WinUtils::SetNumLockState(true);

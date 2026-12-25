@@ -39,23 +39,120 @@ void TrimWorkingSet() {
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 }
 
-bool SetAutoStart(bool enable) {
+namespace {
+constexpr wchar_t kAutoStartTaskName[] = L"WinCustomizer";
+
+// Runs schtasks.exe hidden and waits for it. Returns process exit code (or -1 on failure).
+int RunSchTasks(const std::wstring& args) {
+    wchar_t sysDir[MAX_PATH] = {};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    std::wstring exe = std::wstring(sysDir) + L"\\schtasks.exe";
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD code = static_cast<DWORD>(-1);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+std::wstring XmlEscape(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        switch (c) {
+        case L'&': o += L"&amp;"; break;
+        case L'<': o += L"&lt;"; break;
+        case L'>': o += L"&gt;"; break;
+        case L'"': o += L"&quot;"; break;
+        default: o += c;
+        }
+    }
+    return o;
+}
+
+std::wstring CurrentUserName() {
+    wchar_t user[256] = {}, domain[256] = {};
+    DWORD cu = 256, cd = 256;
+    GetEnvironmentVariableW(L"USERNAME", user, cu);
+    GetEnvironmentVariableW(L"USERDOMAIN", domain, cd);
+    if (domain[0]) return std::wstring(domain) + L"\\" + user;
+    return user;
+}
+
+void RemoveLegacyRunKey() {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+        RegDeleteValueW(hKey, L"WinCustomizer");
+        RegCloseKey(hKey);
     }
-    bool ok = false;
-    if (enable) {
-        std::wstring cmd = L"\"" + GetExePath() + L"\" --minimized";
-        ok = (RegSetValueExW(hKey, L"WinCustomizer", 0, REG_SZ,
-                             reinterpret_cast<const BYTE*>(cmd.c_str()),
-                             static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
-    } else {
-        LSTATUS st = RegDeleteValueW(hKey, L"WinCustomizer");
-        ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+}
+} // namespace
+
+// Auto-start uses a Task Scheduler logon task with "highest privileges":
+// the app requires administrator rights, and Windows silently skips elevated
+// apps listed under the HKCU\...\Run key at logon (no UAC prompt is shown there).
+bool SetAutoStart(bool enable) {
+    RemoveLegacyRunKey();
+
+    if (!enable) {
+        int rc = RunSchTasks(std::wstring(L"/Delete /TN \"") + kAutoStartTaskName + L"\" /F");
+        return rc == 0 || rc == 1; // 1 = task did not exist
     }
-    RegCloseKey(hKey);
-    return ok;
+
+    std::wstring exe = GetExePath();
+    std::wstring dir = exe.substr(0, exe.find_last_of(L"\\/"));
+    std::wstring user = XmlEscape(CurrentUserName());
+
+    std::wstring xml =
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo><Description>Start WinCustomizer at logon with administrator rights</Description></RegistrationInfo>\r\n"
+        L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + user + L"</UserId></LogonTrigger></Triggers>\r\n"
+        L"  <Principals><Principal id=\"Author\"><UserId>" + user + L"</UserId>"
+        L"<LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+        L"  <Settings>\r\n"
+        L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+        L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+        L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+        L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n"
+        L"    <StartWhenAvailable>false</StartWhenAvailable>\r\n"
+        L"    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n"
+        L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n"
+        L"    <Enabled>true</Enabled>\r\n"
+        L"    <Hidden>false</Hidden>\r\n"
+        L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+        L"    <Priority>4</Priority>\r\n"
+        L"  </Settings>\r\n"
+        L"  <Actions Context=\"Author\"><Exec>"
+        L"<Command>" + XmlEscape(exe) + L"</Command>"
+        L"<Arguments>--minimized</Arguments>"
+        L"<WorkingDirectory>" + XmlEscape(dir) + L"</WorkingDirectory>"
+        L"</Exec></Actions>\r\n"
+        L"</Task>\r\n";
+
+    wchar_t tmpDir[MAX_PATH] = {}, tmpFile[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmpDir);
+    if (!GetTempFileNameW(tmpDir, L"wcz", 0, tmpFile)) return false;
+
+    HANDLE h = CreateFileW(tmpFile, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const WORD bom = 0xFEFF;
+    WriteFile(h, &bom, sizeof(bom), &written, nullptr);
+    WriteFile(h, xml.c_str(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
+    CloseHandle(h);
+
+    int rc = RunSchTasks(std::wstring(L"/Create /TN \"") + kAutoStartTaskName + L"\" /XML \"" + tmpFile + L"\" /F");
+    DeleteFileW(tmpFile);
+    return rc == 0;
 }
 
 bool SetDefaultFolderHandler(bool enable) {

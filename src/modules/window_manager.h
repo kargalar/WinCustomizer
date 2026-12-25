@@ -71,7 +71,8 @@ private:
     bool IsAutoPlaceEligible(HWND hwnd) const;
     void QueueAutoPlaceWindow(HWND hwnd);
     void ProcessPendingAutoPlace();
-    void PlaceWindowInNextZone(HWND hwnd, HMONITOR targetMon);
+    bool PlaceWindowInNextZone(HWND hwnd, HMONITOR targetMon, RECT* outRect = nullptr, bool activate = true);
+    void EnsureAutoPlaceTimer();
     RECT GetVisualBounds(HWND hwnd) const;
     void SetVisualBounds(HWND hwnd, const RECT& visualRect, bool activate = false) const;
 
@@ -124,8 +125,13 @@ private:
     std::map<HWND, TopmostBorderEntry> m_topmostBorders;
 
     struct PendingAutoPlace {
-        ULONGLONG readyTick = 0;
+        ULONGLONG readyTick = 0;     // earliest time to attempt placement
+        ULONGLONG deadlineTick = 0;  // give up waiting / stop enforcing after this
         HMONITOR targetMon = nullptr;
+        bool placed = false;         // placed once; now guarding against app self-repositioning
+        bool activate = false;
+        RECT targetRect{};
+        int reapplyCount = 0;
     };
     std::map<HWND, PendingAutoPlace> m_pendingAutoPlace;
     std::set<HWND> m_knownWindows;

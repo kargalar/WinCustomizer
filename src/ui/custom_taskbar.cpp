@@ -32,6 +32,7 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <unordered_map>
+#include <wincodec.h>
 
 namespace {
 constexpr UINT_PTR kTimerTaskbarRefresh = 6201;
@@ -499,6 +500,11 @@ void CustomTaskbar::StartTrayProxy() {
 
     if (m_trayProxyHwnd) {
         ChangeWindowMessageFilterEx(m_trayProxyHwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+        // Ask already-running tray apps to re-register their live icons through our proxy
+        static const UINT wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        if (wmTaskbarCreated) {
+            PostMessageW(HWND_BROADCAST, wmTaskbarCreated, 0, 0);
+        }
     }
 }
 
@@ -522,7 +528,7 @@ void CustomTaskbar::StopTrayProxy() {
     m_liveTrayIcons.clear();
 }
 
-void CustomTaskbar::HandleTrayCopyData(WPARAM /*wParam*/, LPARAM lParam) {
+void CustomTaskbar::HandleTrayCopyData(WPARAM /*wParam*/, LPARAM lParam, bool* duplicateAdd) {
     auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lParam);
     if (!cds || cds->dwData != 1 || !cds->lpData || cds->cbData < 16) return;
 
@@ -548,6 +554,11 @@ void CustomTaskbar::HandleTrayCopyData(WPARAM /*wParam*/, LPARAM lParam) {
         if (hasGuid && e.hasGuid && IsEqualGUID(e.guidItem, nid.guidItem)) return true;
         return e.notifyHwnd == iconHwnd && e.uID == nid.uID;
     });
+
+    // A re-registration (TaskbarCreated broadcast) of an icon Explorer already owns makes
+    // Explorer's NIM_ADD fail; some apps (e.g. Noteon) react to that failure by opening their window.
+    // Always report success for NIM_ADD: at startup our list is empty but Explorer already has the icon.
+    if (duplicateAdd && dwMsg == NIM_ADD) *duplicateAdd = true;
 
     if (dwMsg == NIM_DELETE) {
         if (findIt != m_liveTrayIcons.end()) {
@@ -647,11 +658,13 @@ LRESULT CALLBACK CustomTaskbar::TrayProxyWndProc(HWND hwnd, UINT msg, WPARAM wPa
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
     }
     if (self && msg == WM_COPYDATA) {
-        self->HandleTrayCopyData(wParam, lParam);
+        bool duplicateAdd = false;
+        self->HandleTrayCopyData(wParam, lParam, &duplicateAdd);
         HWND nativeTray = self->FindNativeShellTrayWnd();
         if (nativeTray && nativeTray != hwnd) {
             DWORD_PTR res = 0;
             if (SendMessageTimeoutW(nativeTray, WM_COPYDATA, wParam, lParam, SMTO_ABORTIFHUNG, 200, &res)) {
+                if (duplicateAdd) return TRUE; // report success so apps don't treat it as a failure
                 return static_cast<LRESULT>(res);
             }
         }
@@ -1151,11 +1164,107 @@ static std::wstring ResolveKnownFolderPrefix(const std::wstring& rawPath) {
     return rawPath;
 }
 
+static HICON CreateHIconFromPngBytes(const std::vector<BYTE>& bytes) {
+    if (bytes.size() < 8) return nullptr;
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) || !factory) {
+        return nullptr;
+    }
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(&stream)) || !stream) return nullptr;
+    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()),
+                                            static_cast<DWORD>(bytes.size())))) {
+        return nullptr;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) {
+        return nullptr;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame)) || !frame) return nullptr;
+
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w == 0 || h == 0 || w > 1024 || h > 1024) return nullptr;
+
+    ComPtr<IWICBitmapSource> source = frame;
+    constexpr UINT kTargetSz = 32;
+    if (w != kTargetSz || h != kTargetSz) {
+        ComPtr<IWICBitmapScaler> scaler;
+        if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) && scaler &&
+            SUCCEEDED(scaler->Initialize(frame.Get(), kTargetSz, kTargetSz,
+                                         WICBitmapInterpolationModeHighQualityCubic))) {
+            source = scaler;
+            w = kTargetSz;
+            h = kTargetSz;
+        }
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter)) || !converter) return nullptr;
+    if (FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+    }
+
+    BITMAPV5HEADER bi{};
+    bi.bV5Size        = sizeof(bi);
+    bi.bV5Width       = static_cast<LONG>(w);
+    bi.bV5Height      = -static_cast<LONG>(h);
+    bi.bV5Planes      = 1;
+    bi.bV5BitCount    = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask     = 0x00FF0000;
+    bi.bV5GreenMask   = 0x0000FF00;
+    bi.bV5BlueMask    = 0x000000FF;
+    bi.bV5AlphaMask   = 0xFF000000;
+
+    HDC screenDc = GetDC(nullptr);
+    void* bits = nullptr;
+    HBITMAP hColor = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi),
+                                      DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screenDc);
+    if (!hColor || !bits) {
+        if (hColor) DeleteObject(hColor);
+        return nullptr;
+    }
+
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, w * h * 4, static_cast<BYTE*>(bits)))) {
+        DeleteObject(hColor);
+        return nullptr;
+    }
+
+    HBITMAP hMask = CreateBitmap(static_cast<int>(w), static_cast<int>(h), 1, 1, nullptr);
+    if (!hMask) {
+        DeleteObject(hColor);
+        return nullptr;
+    }
+
+    ICONINFO ii{};
+    ii.fIcon    = TRUE;
+    ii.hbmMask  = hMask;
+    ii.hbmColor = hColor;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    DeleteObject(hMask);
+    DeleteObject(hColor);
+    return hIcon;
+}
+
 void CustomTaskbar::RefreshSystemTrayIcons() {
-    auto getExeIcon = [this](const std::wstring& realExe, const std::wstring& low) -> HICON {
+    auto getExeIcon = [this](const std::wstring& realExe, const std::wstring& low,
+                             const std::vector<BYTE>* snapshotBytes = nullptr) -> HICON {
         if (low.empty()) return nullptr;
         auto icIt = m_exeIconHandles.find(low);
         if (icIt != m_exeIconHandles.end()) return icIt->second;
+        if (snapshotBytes && !snapshotBytes->empty()) {
+            if (HICON snapIcon = CreateHIconFromPngBytes(*snapshotBytes)) {
+                m_exeIconHandles[low] = snapIcon;
+                return snapIcon;
+            }
+        }
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(realExe.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
             m_exeIconHandles[low] = sfi.hIcon;
@@ -1178,13 +1287,32 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
         }
     }
 
-    // 1. Build map of currently running process executable paths (lowercase -> {realPath, pid})
+    // 1. Collect PIDs that own at least one top-level or message-only window.
+    // Headless worker processes (e.g. background daemons / Session 0 services) cannot own a tray icon.
+    std::set<DWORD> pidsWithWindows;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<std::set<DWORD>*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid) out->insert(pid);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&pidsWithWindows));
+    for (HWND cur = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+         cur != nullptr;
+         cur = FindWindowExW(HWND_MESSAGE, cur, nullptr, nullptr)) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(cur, &pid);
+        if (pid) pidsWithWindows.insert(pid);
+    }
+
+    // Build map of currently running GUI/windowed process executable paths (lowercase -> {realPath, pid})
     std::map<std::wstring, std::pair<std::wstring, DWORD>> runningExes;
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnap != INVALID_HANDLE_VALUE) {
         PROCESSENTRY32W pe{sizeof(pe)};
         if (Process32FirstW(hSnap, &pe)) {
             do {
+                if (pidsWithWindows.find(pe.th32ProcessID) == pidsWithWindows.end()) continue;
                 HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                 if (!hProc) continue;
                 wchar_t buf[MAX_PATH] = {};
@@ -1205,14 +1333,15 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
     // 2. Read HKCU\Control Panel\NotifyIconSettings for promotion flags + fallback icons
     struct RegTrayEntry {
         std::wstring label;
+        std::wstring rawTip;
         std::wstring realExe;
         std::wstring lowExe;
         DWORD pid = 0;
         bool isPromoted = false;
+        std::vector<BYTE> iconSnapshot;
     };
     std::map<std::wstring, bool> promotedByExe;
-    std::vector<RegTrayEntry> regFallback;
-    std::set<std::wstring> seenRegExes;
+    std::map<std::wstring, RegTrayEntry> regByExe;
 
     HKEY hRoot = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hRoot) == ERROR_SUCCESS) {
@@ -1237,6 +1366,18 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
             DWORD promoted = 0;
             DWORD promBytes = sizeof(promoted);
             RegQueryValueExW(hSub, L"IsPromoted", nullptr, nullptr, reinterpret_cast<BYTE*>(&promoted), &promBytes);
+
+            std::vector<BYTE> snapBytes;
+            if (hasExe) {
+                DWORD snapType = 0, snapSize = 0;
+                if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, nullptr, &snapSize) == ERROR_SUCCESS &&
+                    snapType == REG_BINARY && snapSize >= 8 && snapSize <= 512 * 1024) {
+                    snapBytes.resize(snapSize);
+                    if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, snapBytes.data(), &snapSize) != ERROR_SUCCESS) {
+                        snapBytes.clear();
+                    }
+                }
+            }
             RegCloseKey(hSub);
 
             if (!hasExe) continue;
@@ -1249,33 +1390,72 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
 
             auto runIt = runningExes.find(low);
             if (runIt == runningExes.end()) continue;
-            if (!seenRegExes.insert(low).second) continue;
 
             std::wstring realExe = runIt->second.first;
-            std::wstring label = tipBuf;
+            std::wstring rawTip = tipBuf;
+            std::wstring label = rawTip;
             if (label.empty()) {
                 label = WinUtils::GetFileName(realExe);
                 size_t dot = label.rfind(L'.');
                 if (dot != std::wstring::npos && dot > 0) label = label.substr(0, dot);
             }
-            regFallback.push_back({label, realExe, low, runIt->second.second, promoted != 0});
+
+            auto exIt = regByExe.find(low);
+            if (exIt == regByExe.end()) {
+                regByExe[low] = {std::move(label), std::move(rawTip), std::move(realExe), low,
+                                 runIt->second.second, promoted != 0, std::move(snapBytes)};
+            } else {
+                auto& ex = exIt->second;
+                if (promoted != 0) ex.isPromoted = true;
+                if (ex.rawTip.empty() && !rawTip.empty()) {
+                    ex.rawTip = rawTip;
+                    ex.label = label;
+                }
+                if (snapBytes.size() > ex.iconSnapshot.size()) {
+                    ex.iconSnapshot = std::move(snapBytes);
+                }
+            }
         }
         RegCloseKey(hRoot);
     }
 
+    std::vector<RegTrayEntry> regFallback;
+    regFallback.reserve(regByExe.size());
+    for (auto& [k, entry] : regByExe) {
+        regFallback.push_back(std::move(entry));
+    }
+    // Prefer standard installed paths over DriverStore copies when deduplicating by tooltip
+    std::stable_sort(regFallback.begin(), regFallback.end(), [](const RegTrayEntry& a, const RegTrayEntry& b) {
+        bool aDriver = a.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
+        bool bDriver = b.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
+        if (aDriver != bDriver) return !aDriver && bDriver;
+        return a.lowExe < b.lowExe;
+    });
+
     // 3. Populate active tray list: prefer live Shell_NotifyIcon registrations (which have real HWND/callback!)
     std::vector<TrayAppIcon> activeTray;
     std::set<std::wstring> liveExes;
+    std::set<std::wstring> seenTips;
 
     for (const auto& live : m_liveTrayIcons) {
-        if (live.isHidden) continue;
         std::wstring low = ToLowerStr(live.exePath);
         if (low.find(L"\\explorer.exe") != std::wstring::npos) continue;
+        if (live.isHidden) {
+            if (!low.empty()) liveExes.insert(low);
+            continue;
+        }
 
-        HICON hIcon = live.ownedIcon ? live.ownedIcon : getExeIcon(live.exePath, low);
+        const std::vector<BYTE>* snapPtr = nullptr;
+        if (!live.ownedIcon && !low.empty()) {
+            for (const auto& r : regFallback) {
+                if (r.lowExe == low && !r.iconSnapshot.empty()) { snapPtr = &r.iconSnapshot; break; }
+            }
+        }
+        HICON hIcon = live.ownedIcon ? live.ownedIcon : getExeIcon(live.exePath, low, snapPtr);
         if (!hIcon) continue;
 
         std::wstring label = live.tip;
+        if (!live.tip.empty()) seenTips.insert(ToLowerStr(live.tip));
         if (label.empty() && !live.exePath.empty()) {
             label = WinUtils::GetFileName(live.exePath);
             size_t dot = label.rfind(L'.');
@@ -1323,7 +1503,13 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
     // 4. Add registry fallback entries for apps that haven't re-registered via TaskbarCreated yet
     for (const auto& reg : regFallback) {
         if (liveExes.count(reg.lowExe)) continue;
-        HICON hIcon = getExeIcon(reg.realExe, reg.lowExe);
+        // Deduplicate companion/container executables that share the exact same tray tooltip
+        // (e.g. NVDisplay.Container.exe and nvcontainer.exe both registering "NVIDIA Settings").
+        if (!reg.rawTip.empty()) {
+            std::wstring lowTip = ToLowerStr(reg.rawTip);
+            if (!seenTips.insert(lowTip).second) continue;
+        }
+        HICON hIcon = getExeIcon(reg.realExe, reg.lowExe, &reg.iconSnapshot);
         if (!hIcon) continue;
 
         TrayAppIcon item;
@@ -1404,6 +1590,7 @@ void CustomTaskbar::LoadTrayGroups() {
     m_trayGroupsLoaded = true;
     m_trayGroupNames.clear();
     m_trayGroups.clear();
+    m_trayGroupColors.clear();
     std::wstring path = AppConfig::GetConfigDir() + L"\\tray_groups.ini";
 
     auto addUniqueGroup = [this](const std::wstring& raw) {
@@ -1433,6 +1620,11 @@ void CustomTaskbar::LoadTrayGroups() {
             addUniqueGroup(gn);
         }
     }
+
+    for (const auto& n : m_trayGroupNames) {
+        int v = GetPrivateProfileIntW(L"TrayGroupColors", ToLowerStr(n).c_str(), -1, path.c_str());
+        if (v >= 0) m_trayGroupColors[ToLowerStr(n)] = static_cast<COLORREF>(v);
+    }
 }
 
 void CustomTaskbar::SaveTrayGroups() const {
@@ -1441,6 +1633,11 @@ void CustomTaskbar::SaveTrayGroups() const {
     WritePrivateProfileStringW(L"TrayGroupList", L"Count", std::to_wstring(m_trayGroupNames.size()).c_str(), path.c_str());
     for (size_t i = 0; i < m_trayGroupNames.size(); ++i) {
         WritePrivateProfileStringW(L"TrayGroupList", (L"Name" + std::to_wstring(i)).c_str(), m_trayGroupNames[i].c_str(), path.c_str());
+    }
+
+    WritePrivateProfileSectionW(L"TrayGroupColors", L"", path.c_str());
+    for (const auto& [n, c] : m_trayGroupColors) {
+        WritePrivateProfileStringW(L"TrayGroupColors", n.c_str(), std::to_wstring(static_cast<unsigned long>(c)).c_str(), path.c_str());
     }
 
     WritePrivateProfileSectionW(L"TrayGroups", L"", path.c_str());
@@ -1505,6 +1702,14 @@ bool CustomTaskbar::RenameTrayGroup(const std::wstring& oldName, const std::wstr
     }
     std::wstring actualOld = *it;
     *it = newName;
+    {
+        auto cit = m_trayGroupColors.find(ToLowerStr(actualOld));
+        if (cit != m_trayGroupColors.end()) {
+            COLORREF c = cit->second;
+            m_trayGroupColors.erase(cit);
+            m_trayGroupColors[ToLowerStr(newName)] = c;
+        }
+    }
     for (auto& [k, g] : m_trayGroups) {
         if (_wcsicmp(g.c_str(), actualOld.c_str()) == 0) g = newName;
     }
@@ -1520,6 +1725,7 @@ void CustomTaskbar::DeleteTrayGroup(const std::wstring& name) {
         std::remove_if(m_trayGroupNames.begin(), m_trayGroupNames.end(),
                        [&](const std::wstring& g) { return _wcsicmp(g.c_str(), name.c_str()) == 0; }),
         m_trayGroupNames.end());
+    m_trayGroupColors.erase(ToLowerStr(name));
     for (auto it = m_trayGroups.begin(); it != m_trayGroups.end();) {
         if (_wcsicmp(it->second.c_str(), name.c_str()) == 0) it = m_trayGroups.erase(it);
         else ++it;
@@ -1540,6 +1746,31 @@ void CustomTaskbar::MoveTrayGroup(const std::wstring& name, int delta) {
     std::swap(m_trayGroupNames[idx], m_trayGroupNames[dst]);
     SaveTrayGroups();
     UpdateOverflowLayout();
+    if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
+}
+
+bool CustomTaskbar::HasTrayGroupColor(const std::wstring& name) {
+    if (!m_trayGroupsLoaded) LoadTrayGroups();
+    return m_trayGroupColors.count(ToLowerStr(name)) > 0;
+}
+
+COLORREF CustomTaskbar::GetTrayGroupColor(const std::wstring& name) {
+    if (!m_trayGroupsLoaded) LoadTrayGroups();
+    auto it = m_trayGroupColors.find(ToLowerStr(name));
+    return it != m_trayGroupColors.end() ? it->second : AppConfig::Instance().taskbarTrayGroupLineColor;
+}
+
+void CustomTaskbar::SetTrayGroupColor(const std::wstring& name, COLORREF color) {
+    if (!m_trayGroupsLoaded) LoadTrayGroups();
+    m_trayGroupColors[ToLowerStr(name)] = color;
+    SaveTrayGroups();
+    if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
+}
+
+void CustomTaskbar::ResetTrayGroupColor(const std::wstring& name) {
+    if (!m_trayGroupsLoaded) LoadTrayGroups();
+    m_trayGroupColors.erase(ToLowerStr(name));
+    SaveTrayGroups();
     if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
 }
 
@@ -1916,10 +2147,9 @@ void CustomTaskbar::PaintOverflow() {
         return;
     }
 
-    COLORREF lc = AppConfig::Instance().taskbarTrayGroupLineColor;
-    D2D1_COLOR_F lineCol = D2D1::ColorF(GetRValue(lc) / 255.0f, GetGValue(lc) / 255.0f, GetBValue(lc) / 255.0f, 0.92f);
     for (const auto& [gname, lr] : m_overflowHeaders) {
-        (void)gname;
+        COLORREF lc = GetTrayGroupColor(gname);
+        D2D1_COLOR_F lineCol = D2D1::ColorF(GetRValue(lc) / 255.0f, GetGValue(lc) / 255.0f, GetBValue(lc) / 255.0f, 0.92f);
         m_overflowD2d.FillRoundRect(lr, 1.0f, lineCol);
     }
 
