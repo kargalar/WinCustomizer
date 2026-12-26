@@ -135,7 +135,7 @@ public:
     void StopAllAutomations();
     void SetOnAutomationStateChanged(std::function<void()> cb) { m_onAutoStateChanged = std::move(cb); }
 
-    static const wchar_t* ActionName(ShortcutActionType t);
+    static std::wstring ActionName(ShortcutActionType t);
     static void ParseTrigger(ShortcutTrigger& t);
     static void ParseRuleTriggers(ShortcutRule& r);
     static void ParseAutomationHotkey(AutomationRule& a);

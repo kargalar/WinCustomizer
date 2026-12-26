@@ -2,7 +2,9 @@
 #include "core/d2d_renderer.h"
 #include "core/scroll_helper.h"
 #include "core/updater.h"
+#include "modules/cursor_theme_manager.h"
 #include "modules/shortcut_manager.h"
+#include <array>
 #include <functional>
 #include <string>
 #include <utility>
@@ -11,6 +13,7 @@
 
 enum class ControlCenterTab : int {
     Theme = 0,
+    Cursors,
     Start,
     WindowManager,
     Explorer,
@@ -20,7 +23,7 @@ enum class ControlCenterTab : int {
     Clipboard,
     Ocr,
     Locksmith,
-    Notifications,
+    ActionCenter,
     MediaMonitor,
     System,
     Count
@@ -52,6 +55,7 @@ private:
     void HandleRightClick(float x, float y, POINT screenPt);
     void OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D2D1_RECT_F& btnRect);
     void OpenTrayAppGroupPicker(const std::wstring& appKey, const std::wstring& currentGroup, const D2D1_RECT_F& btnRect);
+    void RefreshCursorData();
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -75,9 +79,11 @@ private:
     int m_tbActionZone = 1; // 0=Left, 1=Right
     std::vector<std::wstring> m_trayGroupNamesCache;
     std::vector<std::pair<std::wstring, std::wstring>> m_trayAppKeysCache;
+    std::vector<std::pair<std::wstring, std::wstring>> m_batDeviceCache; // {key, defaultName}
     ShortcutConflict m_opConflictTarget{};
     ShortcutConflict m_clipConflictTarget{};
     ShortcutConflict m_ocrConflictTarget{};
+    ShortcutConflict m_ocrTranslateConflictTarget{};
 
     std::function<void()> m_onOpenExplorer;
     std::function<void()> m_onOpenStartMenu;
@@ -91,4 +97,14 @@ private:
     bool m_updateAvailable = false;
     std::wstring m_updateStatusText;
     Updater::UpdateInfo m_pendingUpdate{};
+
+    // Mouse Cursor Themes state
+    bool m_cursorDataLoaded = false;
+    int m_cursorBaseSize = 32;
+    bool m_cursorShadow = true;
+    std::wstring m_cursorActiveSchemeName;
+    std::wstring m_cursorStatusMsg;
+    std::array<ComPtr<ID2D1Bitmap>, static_cast<size_t>(CursorRole::Count)> m_cursorRoleBitmaps;
+    std::vector<ImportedCursorPack> m_importedPacksCache;
+    std::vector<WindowsCursorScheme> m_winSchemesCache;
 };

@@ -16,21 +16,29 @@ add_executable(WinCustomizer WIN32
     src/core/explorer_store.cpp
     src/core/system_media.cpp
     src/core/win_utils.cpp
+    src/core/math_eval.cpp
     src/core/d2d_renderer.cpp
     src/core/ui_tooltip.cpp
     src/hooks/shell_inspector.cpp
     src/hooks/hook_manager.cpp
     src/modules/window_manager.cpp
+    src/modules/cursor_theme_manager.cpp
     src/modules/monitor_switcher.cpp
     src/modules/file_locksmith.cpp
+    src/modules/folder_dialog_interceptor.cpp
+    src/modules/open_with_interceptor.cpp
     src/modules/shortcut_manager.cpp
     src/modules/text_capture.cpp
     src/modules/notification_manager.cpp
+    src/modules/holiday_service.cpp
     src/modules/weather_service.cpp
     src/modules/ai_limits_service.cpp
+    src/modules/device_battery_service.cpp
+    src/modules/speed_test_service.cpp
     src/ui/input_dialog.cpp
     src/ui/file_dialog.cpp
     src/ui/folder_icon_picker.cpp
+    src/ui/open_with_dialog.cpp
     src/ui/context_menu.cpp
     src/ui/color_picker_popup.cpp
     src/ui/context_menu_editor.cpp
@@ -42,12 +50,15 @@ add_executable(WinCustomizer WIN32
     src/ui/media_flyout.cpp
     src/ui/volume_mixer.cpp
     src/ui/notification_toast.cpp
-    src/ui/notification_center.cpp
+    src/ui/action_center.cpp
     src/ui/monitor_preset_editor.cpp
     src/ui/shortcut_editor.cpp
     src/ui/custom_taskbar.cpp
     src/ui/weather_popup.cpp
     src/ui/ai_limits_popup.cpp
+    src/ui/media_popup.cpp
+    src/ui/device_battery_popup.cpp
+    src/ui/speed_test_popup.cpp
     src/ui/control_center.cpp
     src/ui/tray_icon.cpp
     resources/app.rc
@@ -114,5 +125,7 @@ target_link_libraries(WinCustomizer PRIVATE
     version
     winhttp
     bcrypt
+    setupapi
+    cfgmgr32
     windowsapp
 )

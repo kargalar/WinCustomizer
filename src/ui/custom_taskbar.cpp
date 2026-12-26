@@ -4,19 +4,26 @@
 #include "ui/control_center.h"
 #include "ui/clipboard_history.h"
 #include "ui/context_menu.h"
+#include "ui/file_explorer.h"
+#include "ui/file_op_progress.h"
 #include "ui/input_dialog.h"
 #include "ui/media_flyout.h"
 #include "ui/volume_mixer.h"
-#include "ui/notification_center.h"
+#include "ui/action_center.h"
 #include "ui/start_menu.h"
 #include "ui/weather_popup.h"
 #include "ui/ai_limits_popup.h"
+#include "ui/media_popup.h"
+#include "ui/device_battery_popup.h"
+#include "ui/speed_test_popup.h"
 #include "modules/monitor_switcher.h"
 #include "modules/notification_manager.h"
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
 #include "modules/weather_service.h"
 #include "modules/ai_limits_service.h"
+#include "modules/device_battery_service.h"
+#include "modules/speed_test_service.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/system_media.h"
@@ -25,7 +32,9 @@
 #include "core/win_utils.h"
 #include <algorithm>
 #include <cmath>
+#include <commctrl.h>
 #include <cwctype>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <iphlpapi.h>
 #include <netioapi.h>
@@ -34,6 +43,7 @@
 #include <set>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <thread>
 #include <tlhelp32.h>
 #include <unordered_map>
@@ -47,10 +57,21 @@ constexpr UINT_PTR kTimerWeatherHover   = 6204;
 constexpr UINT_PTR kTimerWeatherRefresh = 6205;
 constexpr UINT_PTR kTimerAiLimitsHover  = 6206;
 constexpr UINT_PTR kTimerAiLimitsRefresh = 6207;
+constexpr UINT_PTR kTimerHoverAnim      = 6208;
+constexpr UINT_PTR kTimerMediaHover     = 6209;
+constexpr UINT_PTR kTimerBatteryHover   = 6210;
+constexpr UINT_PTR kTimerBatteryRefresh = 6211;
+constexpr UINT_PTR kTimerBatteryDebounce = 6212;
+constexpr UINT_PTR kTimerIndicatorAnim   = 6213;
+constexpr UINT_PTR kTimerSpeedTestHover  = 6214;
 constexpr UINT WM_APP_APPBAR_CALLBACK   = WM_APP + 260;
 constexpr UINT WM_APP_TRAY_REFRESH      = WM_APP + 261;
 constexpr UINT WM_APP_WEATHER_UPDATED   = WM_APP + 262;
 constexpr UINT WM_APP_AI_LIMITS_UPDATED = WM_APP + 263;
+constexpr UINT WM_APP_BATTERY_UPDATED   = WM_APP + 264;
+constexpr UINT WM_APP_APPS_REFRESH      = WM_APP + 265;
+constexpr UINT WM_APP_RECYCLE_REFRESH   = WM_APP + 266;
+constexpr UINT WM_APP_SPEEDTEST_UPDATED = WM_APP + 267;
 constexpr uint32_t kShellTraySignature  = 0x34753423;
 
 #pragma pack(push, 1)
@@ -112,6 +133,45 @@ bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
+D2D1_COLOR_F WithAlpha(const D2D1_COLOR_F& c, float aScale) {
+    return D2D1::ColorF(c.r, c.g, c.b, std::clamp(c.a * aScale, 0.0f, 1.0f));
+}
+
+D2D1_COLOR_F LerpColor(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b, float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return D2D1::ColorF(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+        a.a + (b.a - a.a) * t);
+}
+
+struct ScopedHoverTransform {
+    ID2D1RenderTarget* rt = nullptr;
+    D2D1_MATRIX_3X2_F prev{};
+    bool active = false;
+
+    ScopedHoverTransform(ID2D1RenderTarget* target, const D2D1_RECT_F& rect, float t, float maxScale, float maxLift)
+        : rt(target) {
+        if (!rt || t <= 0.001f) return;
+        rt->GetTransform(&prev);
+        float scale = 1.0f + (maxScale - 1.0f) * t;
+        float lift = maxLift * t;
+        D2D1_POINT_2F center = D2D1::Point2F(
+            (rect.left + rect.right) * 0.5f,
+            (rect.top + rect.bottom) * 0.5f);
+        D2D1_MATRIX_3X2_F m =
+            D2D1::Matrix3x2F::Scale(scale, scale, center) *
+            D2D1::Matrix3x2F::Translation(0.0f, -lift);
+        rt->SetTransform(m * prev);
+        active = true;
+    }
+
+    ~ScopedHoverTransform() {
+        if (active && rt) rt->SetTransform(prev);
+    }
+};
+
 HICON ExtractWindowIcon(HWND hwnd) {
     HICON h = nullptr;
     DWORD_PTR res = 0;
@@ -126,7 +186,8 @@ HICON ExtractWindowIcon(HWND hwnd) {
     return h;
 }
 
-bool IsTaskbarAppWindow(HWND hwnd) {
+bool IsTaskbarAppWindow(HWND hwnd, IVirtualDesktopManager* vdm = nullptr, bool* outOtherDesktop = nullptr) {
+    if (outOtherDesktop) *outOtherDesktop = false;
     if (!hwnd || !IsWindowVisible(hwnd)) return false;
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return false;
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -135,7 +196,13 @@ bool IsTaskbarAppWindow(HWND hwnd) {
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return false;
+        BOOL onCurrent = TRUE;
+        if (vdm && cloaked == DWM_CLOAKED_SHELL &&
+            SUCCEEDED(vdm->IsWindowOnCurrentVirtualDesktop(hwnd, &onCurrent)) && !onCurrent) {
+            if (outOtherDesktop) *outOtherDesktop = true;
+        } else {
+            return false;
+        }
     }
 
     wchar_t cls[128] = {};
@@ -147,13 +214,292 @@ bool IsTaskbarAppWindow(HWND hwnd) {
         _wcsicmp(cls, L"WinCustomizer_VolumeMixer") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_WeatherPopup") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_AiLimitsPopup") == 0 ||
-        _wcsicmp(cls, L"WinCustomizer_NotificationToast") == 0 || _wcsicmp(cls, L"WinCustomizer_NotificationCenter") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_MediaPopup") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_DeviceBatteryPopup") == 0 ||
+        _wcsicmp(cls, L"WinCustomizer_NotificationToast") == 0 || _wcsicmp(cls, L"WinCustomizer_ActionCenter") == 0 ||
         _wcsicmp(cls, L"WinCustomizer_ZoneOverlay") == 0 || _wcsicmp(cls, L"WinCustomizer_DarkContextMenu") == 0) {
         return false;
     }
 
     wchar_t title[128] = {};
     return GetWindowTextW(hwnd, title, 128) > 0;
+}
+
+std::wstring GetExeBaseNameLower(DWORD pid) {
+    std::wstring full = QueryExePathForPid(pid);
+    if (full.empty()) return {};
+    size_t slash = full.find_last_of(L"\\/");
+    std::wstring base = (slash != std::wstring::npos) ? full.substr(slash + 1) : full;
+    return ToLowerStr(base);
+}
+
+int ExtractTitleBadgeCount(const std::wstring& title) {
+    if (title.size() < 3) return 0;
+    auto parseParenAt = [&](size_t openPos) -> int {
+        if (openPos >= title.size() || title[openPos] != L'(') return 0;
+        size_t closePos = title.find(L')', openPos + 1);
+        if (closePos == std::wstring::npos || closePos <= openPos + 1 || closePos - openPos > 4) return 0;
+        int val = 0;
+        for (size_t i = openPos + 1; i < closePos; ++i) {
+            if (title[i] == L'+' && i == closePos - 1 && val > 0) break;
+            if (title[i] < L'0' || title[i] > L'9') return 0;
+            val = val * 10 + (title[i] - L'0');
+        }
+        return (val >= 1 && val <= 99) ? val : (val > 99 ? 99 : 0);
+    };
+
+    // Leading "(3) Discord" or "(12) WhatsApp"
+    size_t firstNonSpace = title.find_first_not_of(L" \t•*");
+    if (firstNonSpace != std::wstring::npos && title[firstNonSpace] == L'(') {
+        int n = parseParenAt(firstNonSpace);
+        if (n > 0) return n;
+    }
+    // Trailing "Telegram (5)"
+    size_t lastNonSpace = title.find_last_not_of(L" \t");
+    if (lastNonSpace != std::wstring::npos && title[lastNonSpace] == L')') {
+        size_t openPos = title.rfind(L'(', lastNonSpace);
+        if (openPos != std::wstring::npos) {
+            int n = parseParenAt(openPos);
+            if (n > 0) return n;
+        }
+    }
+    return 0;
+}
+
+bool ExtractTitleProgress(const std::wstring& title, float& outPct, uint8_t& outStateCode) {
+    // Look for "NN%" or "NNN%" in window title
+    for (size_t i = 0; i < title.size(); ++i) {
+        if (title[i] != L'%' || i == 0) continue;
+        size_t j = i;
+        while (j > 0 && title[j - 1] >= L'0' && title[j - 1] <= L'9') --j;
+        if (j == i || i - j > 3) continue;
+        // Avoid matching random numbers embedded in words
+        if (j > 0 && std::iswalnum(title[j - 1])) continue;
+        int pct = 0;
+        for (size_t k = j; k < i; ++k) pct = pct * 10 + (title[k] - L'0');
+        if (pct < 0 || pct > 100) continue;
+
+        std::wstring low = ToLowerStr(title);
+        if (low.find(L"error") != std::wstring::npos || low.find(L"failed") != std::wstring::npos ||
+            low.find(L"hata") != std::wstring::npos) {
+            outStateCode = 3; // Error
+        } else if (low.find(L"paused") != std::wstring::npos || low.find(L"duraklat") != std::wstring::npos) {
+            outStateCode = 2; // Paused
+        } else {
+            outStateCode = 1; // Normal
+        }
+        outPct = std::clamp(pct / 100.0f, 0.0f, 1.0f);
+        return true;
+    }
+    return false;
+}
+
+bool QueryChildProgressBar(HWND hwnd, float& outPct, uint8_t& outStateCode) {
+    struct ProgCtx {
+        bool found = false;
+        float pct = 0.0f;
+        uint8_t state = 0;
+    } ctx;
+
+    EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ProgCtx*>(lp);
+        if (!IsWindowVisible(child)) return TRUE;
+        wchar_t cls[64] = {};
+        if (GetClassNameW(child, cls, 64) == 0) return TRUE;
+        if (_wcsicmp(cls, PROGRESS_CLASSW) != 0) return TRUE;
+
+        LONG_PTR style = GetWindowLongPtrW(child, GWL_STYLE);
+        if (style & PBS_MARQUEE) {
+            c->found = true;
+            c->state = 4; // Indeterminate
+            c->pct = 0.0f;
+            return FALSE;
+        }
+        DWORD_PTR lo = 0, hi = 100, pos = 0, st = PBST_NORMAL;
+        if (!SendMessageTimeoutW(child, PBM_GETRANGE, TRUE, 0, SMTO_ABORTIFHUNG, 5, &lo)) return TRUE;
+        if (!SendMessageTimeoutW(child, PBM_GETRANGE, FALSE, 0, SMTO_ABORTIFHUNG, 5, &hi)) return TRUE;
+        if (!SendMessageTimeoutW(child, PBM_GETPOS, 0, 0, SMTO_ABORTIFHUNG, 5, &pos)) return TRUE;
+        SendMessageTimeoutW(child, PBM_GETSTATE, 0, 0, SMTO_ABORTIFHUNG, 5, &st);
+        long long span = static_cast<long long>(hi) - static_cast<long long>(lo);
+        if (span > 0 && static_cast<long long>(pos) > static_cast<long long>(lo)) {
+            c->found = true;
+            c->pct = std::clamp(static_cast<float>(static_cast<double>(static_cast<long long>(pos) - static_cast<long long>(lo)) / static_cast<double>(span)), 0.0f, 1.0f);
+            if (st == PBST_ERROR) c->state = 3;
+            else if (st == PBST_PAUSED) c->state = 2;
+            else c->state = 1;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    if (ctx.found) {
+        outPct = ctx.pct;
+        outStateCode = ctx.state;
+        return true;
+    }
+    return false;
+}
+
+void DrawCupArcPath(ID2D1RenderTarget* rt, ID2D1Brush* brush, ID2D1StrokeStyle* style,
+                    const D2D1_RECT_F& fr, float r, float sw, bool isTop, float centerGapHalf) {
+    ID2D1Factory* factory = D2DRenderer::Factory();
+    if (!factory || !rt || !brush) return;
+
+    float h = fr.bottom - fr.top;
+    float w = fr.right - fr.left;
+    r = std::min(r, std::min(w, h) * 0.45f);
+    float leg = std::clamp(h * 0.12f, 2.0f, 5.5f);
+    float cx = (fr.left + fr.right) * 0.5f;
+
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory->CreatePathGeometry(&geo))) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink))) return;
+
+    if (!isTop) {
+        // Bottom U-cup
+        if (centerGapHalf <= 0.5f) {
+            sink->BeginFigure(D2D1::Point2F(fr.left, fr.bottom - r - leg), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(fr.left, fr.bottom - r));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.left + r, fr.bottom),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right - r, fr.bottom));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.right, fr.bottom - r),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right, fr.bottom - r - leg));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        } else {
+            float leftEnd = std::max(fr.left + r, cx - centerGapHalf);
+            float rightStart = std::min(fr.right - r, cx + centerGapHalf);
+
+            sink->BeginFigure(D2D1::Point2F(fr.left, fr.bottom - r - leg), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(fr.left, fr.bottom - r));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.left + r, fr.bottom),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            if (leftEnd > fr.left + r + 0.2f) {
+                sink->AddLine(D2D1::Point2F(leftEnd, fr.bottom));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink->BeginFigure(D2D1::Point2F(rightStart, fr.bottom), D2D1_FIGURE_BEGIN_HOLLOW);
+            if (fr.right - r > rightStart + 0.2f) {
+                sink->AddLine(D2D1::Point2F(fr.right - r, fr.bottom));
+            }
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.right, fr.bottom - r),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right, fr.bottom - r - leg));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    } else {
+        // Top inverted-U cap
+        if (centerGapHalf <= 0.5f) {
+            sink->BeginFigure(D2D1::Point2F(fr.left, fr.top + r + leg), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(fr.left, fr.top + r));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.left + r, fr.top),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right - r, fr.top));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.right, fr.top + r),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right, fr.top + r + leg));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        } else {
+            float leftEnd = std::max(fr.left + r, cx - centerGapHalf);
+            float rightStart = std::min(fr.right - r, cx + centerGapHalf);
+
+            sink->BeginFigure(D2D1::Point2F(fr.left, fr.top + r + leg), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(fr.left, fr.top + r));
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.left + r, fr.top),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            if (leftEnd > fr.left + r + 0.2f) {
+                sink->AddLine(D2D1::Point2F(leftEnd, fr.top));
+            }
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink->BeginFigure(D2D1::Point2F(rightStart, fr.top), D2D1_FIGURE_BEGIN_HOLLOW);
+            if (fr.right - r > rightStart + 0.2f) {
+                sink->AddLine(D2D1::Point2F(fr.right - r, fr.top));
+            }
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(fr.right, fr.top + r),
+                D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(D2D1::Point2F(fr.right, fr.top + r + leg));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    }
+
+    if (SUCCEEDED(sink->Close())) {
+        rt->DrawGeometry(geo.Get(), brush, sw, style);
+    }
+}
+
+void DrawConnectedFramePath(ID2D1RenderTarget* rt, ID2D1Brush* brush, ID2D1StrokeStyle* style,
+                            const D2D1_RECT_F& fr, float r, float sw,
+                            float topGapHalf, float bottomGapHalf, float leftGapHalf, float rightGapHalf) {
+    if (!rt || !brush) return;
+    if (topGapHalf <= 0.5f && bottomGapHalf <= 0.5f && leftGapHalf <= 0.5f && rightGapHalf <= 0.5f) {
+        rt->DrawRoundedRectangle(D2D1::RoundedRect(fr, r, r), brush, sw, style);
+        return;
+    }
+
+    ID2D1Factory* factory = D2DRenderer::Factory();
+    if (!factory) return;
+    float w = fr.right - fr.left;
+    float h = fr.bottom - fr.top;
+    r = std::min(r, std::min(w, h) * 0.45f);
+    float cx = (fr.left + fr.right) * 0.5f;
+    float cy = (fr.top + fr.bottom) * 0.5f;
+
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(factory->CreatePathGeometry(&geo))) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink))) return;
+
+    auto addCorner = [&](D2D1_POINT_2F pStart, D2D1_POINT_2F pArcStart, D2D1_POINT_2F pArcEnd, D2D1_POINT_2F pEnd,
+                         D2D1_SWEEP_DIRECTION dir) {
+        sink->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+        if (std::fabs(pArcStart.x - pStart.x) > 0.2f || std::fabs(pArcStart.y - pStart.y) > 0.2f) {
+            sink->AddLine(pArcStart);
+        }
+        sink->AddArc(D2D1::ArcSegment(pArcEnd, D2D1::SizeF(r, r), 0.0f, dir, D2D1_ARC_SIZE_SMALL));
+        if (std::fabs(pEnd.x - pArcEnd.x) > 0.2f || std::fabs(pEnd.y - pArcEnd.y) > 0.2f) {
+            sink->AddLine(pEnd);
+        }
+        sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    };
+
+    // Draw 4 corner brackets meeting at midpoints (or stopping at gap half-width)
+    float lTopY = (leftGapHalf > 0.5f) ? std::max(fr.top + r, cy - leftGapHalf) : cy;
+    float lBotY = (leftGapHalf > 0.5f) ? std::min(fr.bottom - r, cy + leftGapHalf) : cy;
+    float rTopY = (rightGapHalf > 0.5f) ? std::max(fr.top + r, cy - rightGapHalf) : cy;
+    float rBotY = (rightGapHalf > 0.5f) ? std::min(fr.bottom - r, cy + rightGapHalf) : cy;
+    float tLeftX = (topGapHalf > 0.5f) ? std::max(fr.left + r, cx - topGapHalf) : cx;
+    float tRightX = (topGapHalf > 0.5f) ? std::min(fr.right - r, cx + topGapHalf) : cx;
+    float bLeftX = (bottomGapHalf > 0.5f) ? std::max(fr.left + r, cx - bottomGapHalf) : cx;
+    float bRightX = (bottomGapHalf > 0.5f) ? std::min(fr.right - r, cx + bottomGapHalf) : cx;
+
+    // Top-left
+    addCorner(D2D1::Point2F(fr.left, lTopY), D2D1::Point2F(fr.left, fr.top + r),
+              D2D1::Point2F(fr.left + r, fr.top), D2D1::Point2F(tLeftX, fr.top), D2D1_SWEEP_DIRECTION_CLOCKWISE);
+    // Top-right
+    addCorner(D2D1::Point2F(tRightX, fr.top), D2D1::Point2F(fr.right - r, fr.top),
+              D2D1::Point2F(fr.right, fr.top + r), D2D1::Point2F(fr.right, rTopY), D2D1_SWEEP_DIRECTION_CLOCKWISE);
+    // Bottom-right
+    addCorner(D2D1::Point2F(fr.right, rBotY), D2D1::Point2F(fr.right, fr.bottom - r),
+              D2D1::Point2F(fr.right - r, fr.bottom), D2D1::Point2F(bRightX, fr.bottom), D2D1_SWEEP_DIRECTION_CLOCKWISE);
+    // Bottom-left
+    addCorner(D2D1::Point2F(bLeftX, fr.bottom), D2D1::Point2F(fr.left + r, fr.bottom),
+              D2D1::Point2F(fr.left, fr.bottom - r), D2D1::Point2F(fr.left, lBotY), D2D1_SWEEP_DIRECTION_CLOCKWISE);
+
+    if (SUCCEEDED(sink->Close())) {
+        rt->DrawGeometry(geo.Get(), brush, sw, style);
+    }
 }
 
 void ShowDesktopToggle() {
@@ -230,20 +576,23 @@ const wchar_t* CustomTaskbar::GestureName(TaskbarGesture g) {
     }
 }
 
-const wchar_t* CustomTaskbar::ActionName(TaskbarActionType a) {
+std::wstring CustomTaskbar::ActionName(TaskbarActionType a) {
+    const auto& cfg = AppConfig::Instance();
+    int volStep = std::clamp(cfg.volumeStep, 1, 50);
+    int briStep = std::clamp(cfg.brightnessStep, 1, 50);
     switch (a) {
     case TaskbarActionType::None:                 return Loc(L"Off", L"Kapalı");
     case TaskbarActionType::DefaultMenu:          return Loc(L"Default Menu", L"Varsayılan Menü");
-    case TaskbarActionType::VolumeUp:             return Loc(L"Volume Up (+5%)", L"Ses Artır (+5%)");
-    case TaskbarActionType::VolumeDown:           return Loc(L"Volume Down (-5%)", L"Ses Azalt (-5%)");
+    case TaskbarActionType::VolumeUp:             return std::wstring(Loc(L"Volume Up (+", L"Ses Artır (+")) + std::to_wstring(volStep) + L"%)";
+    case TaskbarActionType::VolumeDown:           return std::wstring(Loc(L"Volume Down (-", L"Ses Azalt (-")) + std::to_wstring(volStep) + L"%)";
     case TaskbarActionType::VolumeMute:           return Loc(L"Mute / Unmute", L"Sesi Kapat / Aç");
     case TaskbarActionType::MediaPlayPause:       return Loc(L"Media Play / Pause", L"Medya Oynat / Duraklat");
     case TaskbarActionType::MediaNext:            return Loc(L"Next Track", L"Sonraki Parça");
     case TaskbarActionType::MediaPrev:            return Loc(L"Previous Track", L"Önceki Parça");
     case TaskbarActionType::ShowMediaFlyout:      return Loc(L"Show Media Flyout", L"Medya Flyout Göster");
     case TaskbarActionType::ShowVolumeFlyout:     return Loc(L"Show Volume Flyout", L"Ses Flyout Göster");
-    case TaskbarActionType::BrightnessUp:         return Loc(L"Brightness Up (+10%)", L"Parlaklık Artır (+10%)");
-    case TaskbarActionType::BrightnessDown:       return Loc(L"Brightness Down (-10%)", L"Parlaklık Azalt (-10%)");
+    case TaskbarActionType::BrightnessUp:         return std::wstring(Loc(L"Brightness Up (+", L"Parlaklık Artır (+")) + std::to_wstring(briStep) + L"%)";
+    case TaskbarActionType::BrightnessDown:       return std::wstring(Loc(L"Brightness Down (-", L"Parlaklık Azalt (-")) + std::to_wstring(briStep) + L"%)";
     case TaskbarActionType::ShowBrightnessFlyout: return Loc(L"Show Brightness Flyout", L"Parlaklık Flyout Göster");
     case TaskbarActionType::ShowMonitorMenu:      return Loc(L"Monitor Layout Menu", L"Monitör Düzeni Menüsü");
     case TaskbarActionType::MonitorInternal:      return Loc(L"Monitor: PC Screen Only", L"Monitör: Yalnızca PC");
@@ -324,9 +673,39 @@ void CustomTaskbar::ApplyConfig() {
                 KillTimer(m_hwnd, kTimerAiLimitsHover);
                 AiLimitsPopup::Instance().Hide();
             }
+            if (cfg.taskbarShowMedia) {
+                RefreshMediaWidgetState();
+            } else {
+                KillTimer(m_hwnd, kTimerMediaHover);
+                MediaPopup::Instance().Hide();
+            }
+            if (cfg.taskbarShowBattery || cfg.taskbarDeviceConnectToast) {
+                DeviceBatteryService::Instance().SetNotifyTarget(m_hwnd, WM_APP_BATTERY_UPDATED);
+                DeviceBatteryService::Instance().RefreshAsync(false);
+                SetTimer(m_hwnd, kTimerBatteryRefresh, 2500, nullptr);
+            } else {
+                KillTimer(m_hwnd, kTimerBatteryRefresh);
+                KillTimer(m_hwnd, kTimerBatteryDebounce);
+            }
+            if (!cfg.taskbarShowBattery) {
+                KillTimer(m_hwnd, kTimerBatteryHover);
+                DeviceBatteryPopup::Instance().Hide();
+            }
+            if (cfg.taskbarShowSpeedTest) {
+                SpeedTestService::Instance().SetNotifyTarget(m_hwnd, WM_APP_SPEEDTEST_UPDATED);
+            } else {
+                KillTimer(m_hwnd, kTimerSpeedTestHover);
+                SpeedTestPopup::Instance().Hide();
+            }
+            RefreshRunningApps();
             RefreshResourceStats();
+            RefreshRecycleBinState();
+            RefreshDriveStats();
             InvalidateRect(m_hwnd, nullptr, FALSE);
-            if (m_overflowHwnd && IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
+            if (m_overflowHwnd) {
+                UpdateOverflowLayout();
+                if (IsOverflowVisible()) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
+            }
         }
     } else if (m_active) {
         Disable();
@@ -343,6 +722,9 @@ void CustomTaskbar::RefreshTheme() {
     if (m_overflowHwnd && IsWindowVisible(m_overflowHwnd)) InvalidateRect(m_overflowHwnd, nullptr, FALSE);
     WeatherPopup::Instance().Refresh();
     AiLimitsPopup::Instance().Refresh();
+    MediaPopup::Instance().Refresh();
+    DeviceBatteryPopup::Instance().Refresh();
+    SpeedTestPopup::Instance().Refresh();
 }
 
 void CustomTaskbar::EnsureWindow() {
@@ -365,6 +747,11 @@ void CustomTaskbar::EnsureWindow() {
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
 
     if (m_hwnd) {
+        DragAcceptFiles(m_hwnd, TRUE);
+        // Allow file drag-and-drop from standard-privilege Explorer/Desktop when running elevated
+        ChangeWindowMessageFilterEx(m_hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+        ChangeWindowMessageFilterEx(m_hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
         m_d2d.Attach(m_hwnd);
         ApplyWindowAppearance();
     }
@@ -458,6 +845,8 @@ void CustomTaskbar::UpdateFullscreenState() {
         HideTrayOverflowPopup();
         WeatherPopup::Instance().Hide();
         AiLimitsPopup::Instance().Hide();
+        MediaPopup::Instance().Hide();
+        DeviceBatteryPopup::Instance().Hide();
         ShowWindow(m_hwnd, SW_HIDE);
     } else {
         SetWindowPos(m_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -479,6 +868,8 @@ void CustomTaskbar::AutoHideTick() {
     if (m_autoHideShown && (IsOverflowVisible() || m_dragActive || m_dragPending ||
                             WeatherPopup::Instance().IsVisible() ||
                             AiLimitsPopup::Instance().IsVisible() ||
+                            MediaPopup::Instance().IsVisible() ||
+                            DeviceBatteryPopup::Instance().IsVisible() ||
                             DarkContextMenu::Instance().IsVisible() ||
                             CustomStartMenu::Instance().IsVisible() ||
                             FindWindowW(L"#32768", nullptr) != nullptr)) keep = true;
@@ -912,6 +1303,8 @@ void CustomTaskbar::SuppressNativeTaskbar() {
         !IsOverflowVisible() &&
         !WeatherPopup::Instance().IsVisible() &&
         !AiLimitsPopup::Instance().IsVisible() &&
+        !MediaPopup::Instance().IsVisible() &&
+        !DeviceBatteryPopup::Instance().IsVisible() &&
         !DarkContextMenu::Instance().IsVisible() &&
         !CustomStartMenu::Instance().IsVisible() &&
         FindWindowW(L"#32768", nullptr) == nullptr) {
@@ -937,6 +1330,16 @@ void CustomTaskbar::Enable() {
     if (!m_hwnd) return;
 
     m_active = true;
+    if (!m_vdm) {
+        CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&m_vdm));
+    }
+    if (!m_shellHookRegistered && m_hwnd) {
+        m_shellHookMsg = RegisterWindowMessageW(L"SHELLHOOK");
+        if (RegisterShellHookWindow(m_hwnd)) {
+            m_shellHookRegistered = true;
+        }
+    }
     LoadTrayPinOverrides();
     LoadTrayOrder();
     LoadTrayGroups();
@@ -947,6 +1350,8 @@ void CustomTaskbar::Enable() {
     RefreshSystemTrayIcons();
     RefreshAudioBrightnessState();
     RefreshResourceStats();
+    RefreshRecycleBinState();
+    RefreshDriveStats();
     m_lastStatsTick = GetTickCount64();
     SetTimer(m_hwnd, kTimerTaskbarRefresh, 400, nullptr);
     WeatherService::Instance().SetNotifyTarget(m_hwnd, WM_APP_WEATHER_UPDATED);
@@ -958,6 +1363,22 @@ void CustomTaskbar::Enable() {
     if (AppConfig::Instance().taskbarShowAiLimits) {
         AiLimitsService::Instance().RefreshAsync(false);
         SetTimer(m_hwnd, kTimerAiLimitsRefresh, 180000, nullptr);
+    }
+    if (AppConfig::Instance().taskbarShowMedia) {
+        RefreshMediaWidgetState();
+    }
+    DeviceBatteryService::Instance().SetNotifyTarget(m_hwnd, WM_APP_BATTERY_UPDATED);
+    if (AppConfig::Instance().taskbarShowBattery || AppConfig::Instance().taskbarDeviceConnectToast) {
+        DeviceBatteryService::Instance().RefreshAsync(false);
+        SetTimer(m_hwnd, kTimerBatteryRefresh, 2500, nullptr);
+    }
+    SpeedTestService::Instance().SetNotifyTarget(m_hwnd, WM_APP_SPEEDTEST_UPDATED);
+    if (!m_devNotify && m_hwnd) {
+        DEV_BROADCAST_DEVICEINTERFACE_W dbi{};
+        dbi.dbcc_size = sizeof(dbi);
+        dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        m_devNotify = RegisterDeviceNotificationW(m_hwnd, &dbi,
+            DEVICE_NOTIFY_WINDOW_HANDLE | DEVICE_NOTIFY_ALL_INTERFACE_CLASSES);
     }
     m_autoHideShown = true;
     m_autoHideLeaveTick = GetTickCount();
@@ -973,6 +1394,9 @@ void CustomTaskbar::Disable() {
     HideTrayOverflowPopup();
     WeatherPopup::Instance().Hide();
     AiLimitsPopup::Instance().Hide();
+    MediaPopup::Instance().Hide();
+    DeviceBatteryPopup::Instance().Hide();
+    SpeedTestPopup::Instance().Hide();
     VolumeMixerPopup::Instance().Hide();
     ShutdownGpuMonitor();
     m_stats.hasCpuSample = false;
@@ -980,6 +1404,10 @@ void CustomTaskbar::Disable() {
     if (m_dragGhostHwnd) {
         DestroyWindow(m_dragGhostHwnd);
         m_dragGhostHwnd = nullptr;
+    }
+    if (m_devNotify) {
+        UnregisterDeviceNotification(m_devNotify);
+        m_devNotify = nullptr;
     }
     if (m_hwnd) {
         KillTimer(m_hwnd, kTimerTaskbarRefresh);
@@ -989,6 +1417,30 @@ void CustomTaskbar::Disable() {
         KillTimer(m_hwnd, kTimerWeatherRefresh);
         KillTimer(m_hwnd, kTimerAiLimitsHover);
         KillTimer(m_hwnd, kTimerAiLimitsRefresh);
+        KillTimer(m_hwnd, kTimerMediaHover);
+        KillTimer(m_hwnd, kTimerBatteryHover);
+        KillTimer(m_hwnd, kTimerBatteryRefresh);
+        KillTimer(m_hwnd, kTimerBatteryDebounce);
+        KillTimer(m_hwnd, kTimerSpeedTestHover);
+        KillTimer(m_hwnd, kTimerHoverAnim);
+        KillTimer(m_hwnd, kTimerIndicatorAnim);
+        m_hoverAnimRunning = false;
+        m_indicatorAnimRunning = false;
+        if (m_shellHookRegistered) {
+            DeregisterShellHookWindow(m_hwnd);
+            m_shellHookRegistered = false;
+        }
+        m_flashingWindows.clear();
+        m_roundStrokeStyle.Reset();
+        m_fmtBadgeMicro.Reset();
+        m_vdm.Reset();
+        for (float& v : m_animLeftBtn) v = 0.0f;
+        for (float& v : m_animTrayBtn) v = 0.0f;
+        m_animWeather = m_animAiLimits = m_animMedia = m_animBattery = m_animSpeedTest = m_animStats = m_animChevron = m_animClock = m_animNotifBadge = 0.0f;
+        m_mediaCoverBmp.Reset();
+        m_mediaCoverTarget = nullptr;
+        m_animAppHover.clear();
+        m_animTrayAppHover.clear();
         m_fullscreenHidden = false;
         UnregisterAppBar();
         ShowWindow(m_hwnd, SW_HIDE);
@@ -1006,6 +1458,9 @@ void CustomTaskbar::Disable() {
 void CustomTaskbar::ClearIconCache() {
     m_iconCache.clear();
     m_overflowIconCache.clear();
+    m_recycleCustomBmp.Reset();
+    m_recycleCustomBmpTarget = nullptr;
+    m_recycleCustomBmpPath.clear();
     for (auto& [k, h] : m_exeIconHandles) {
         if (h) DestroyIcon(h);
     }
@@ -1098,31 +1553,416 @@ ID2D1Bitmap* CustomTaskbar::GetOrCreateIconBitmapForTarget(ID2D1RenderTarget* rt
 
 void CustomTaskbar::RefreshRunningApps() {
     HWND fg = GetForegroundWindow();
+    const auto& cfg = AppConfig::Instance();
+    const bool collectStates = cfg.taskbarStateIndicators;
+
+    // Clear foreground and closed windows from flashing set
+    if (fg) m_flashingWindows.erase(fg);
+    ULONGLONG nowTick = GetTickCount64();
+    for (auto it = m_flashingWindows.begin(); it != m_flashingWindows.end(); ) {
+        if (!IsWindow(it->first) || (nowTick - it->second) > 60000ULL) {
+            it = m_flashingWindows.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    // Gather unread notification counts by lowercase app token (if badge enabled)
+    std::vector<std::wstring> unreadNotifTokens;
+    if (collectStates && cfg.taskbarIndicatorNotifBadge > 0) {
+        auto hist = NotificationManager::Instance().GetHistory();
+        unreadNotifTokens.reserve(hist.size());
+        for (const auto& item : hist) {
+            if (item.read) continue;
+            std::wstring combined = ToLowerStr(item.appName + L" " + item.appId);
+            if (!combined.empty()) unreadNotifTokens.push_back(std::move(combined));
+        }
+    }
+
     std::vector<RunningApp> next;
-    struct Ctx { std::vector<RunningApp>* out; HWND fg; };
-    Ctx ctx{&next, fg};
+    std::unordered_map<DWORD, std::wstring> pidExeCache;
+    struct Ctx {
+        std::vector<RunningApp>* out;
+        HWND fg;
+        IVirtualDesktopManager* vdm;
+        bool collectStates;
+        bool checkProgress;
+        std::unordered_map<DWORD, std::wstring>* pidExeCache;
+        const std::unordered_map<HWND, ULONGLONG>* flashing;
+    };
+    Ctx ctx{&next, fg, m_vdm.Get(), collectStates, cfg.taskbarIndicatorProgress, &pidExeCache, &m_flashingWindows};
 
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lp);
-        if (!IsTaskbarAppWindow(hwnd)) return TRUE;
-        wchar_t title[128] = {};
-        GetWindowTextW(hwnd, title, 128);
-        c->out->push_back({hwnd, title, ExtractWindowIcon(hwnd), hwnd == c->fg, {}});
+        bool otherDesktop = false;
+        if (!IsTaskbarAppWindow(hwnd, c->collectStates ? c->vdm : nullptr, &otherDesktop)) return TRUE;
+
+        wchar_t title[256] = {};
+        GetWindowTextW(hwnd, title, 256);
+
+        RunningApp app{};
+        app.hwnd = hwnd;
+        app.title = title;
+        app.hIcon = ExtractWindowIcon(hwnd);
+        app.isActive = (hwnd == c->fg);
+
+        if (c->collectStates) {
+            GetWindowThreadProcessId(hwnd, &app.pid);
+            if (app.pid) {
+                auto it = c->pidExeCache->find(app.pid);
+                if (it != c->pidExeCache->end()) {
+                    app.exeName = it->second;
+                } else {
+                    app.exeName = GetExeBaseNameLower(app.pid);
+                    (*c->pidExeCache)[app.pid] = app.exeName;
+                }
+            }
+
+            // Window state: OffScreen / Minimized / Maximized / Open
+            if (otherDesktop) {
+                app.windowState = AppWindowState::OffScreen;
+            } else if (IsIconic(hwnd)) {
+                app.windowState = AppWindowState::Minimized;
+            } else {
+                RECT wr{};
+                if (GetWindowRect(hwnd, &wr) && MonitorFromRect(&wr, MONITOR_DEFAULTTONULL) == nullptr) {
+                    app.windowState = AppWindowState::OffScreen;
+                } else if (IsZoomed(hwnd)) {
+                    app.windowState = AppWindowState::Maximized;
+                } else {
+                    app.windowState = AppWindowState::Open;
+                }
+            }
+
+            // Pinned (Always on Top)
+            app.isPinnedTop = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+            // Attention (flashing)
+            app.isFlashing = (c->flashing->find(hwnd) != c->flashing->end());
+
+            // Busy / Progress detection
+            if (c->checkProgress) {
+                if (IsHungAppWindow(hwnd)) {
+                    app.isBusy = true;
+                    app.progressState = AppProgressState::Indeterminate;
+                } else {
+                    float pct = 0.0f;
+                    uint8_t stCode = 0;
+                    if (QueryChildProgressBar(hwnd, pct, stCode) || ExtractTitleProgress(app.title, pct, stCode)) {
+                        app.progressValue = pct;
+                        if (stCode == 1) app.progressState = AppProgressState::Normal;
+                        else if (stCode == 2) app.progressState = AppProgressState::Paused;
+                        else if (stCode == 3) app.progressState = AppProgressState::Error;
+                        else if (stCode == 4) {
+                            app.progressState = AppProgressState::Indeterminate;
+                            app.isBusy = true;
+                        }
+                    }
+                }
+            }
+
+            // Title badge count (e.g. "(3) Discord", "Telegram (5)")
+            app.notifCount = ExtractTitleBadgeCount(app.title);
+        }
+
+        c->out->push_back(std::move(app));
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
 
-    // Keep stable order by sorting by HWND? Or reverse EnumWindows (Z-order) -> stable HWND order prevents icons jumping!
+    // Count windows per app (by exeName) & match NotificationManager unread counts
+    if (collectStates) {
+        std::unordered_map<std::wstring, int> exeCounts;
+        for (const auto& a : next) {
+            if (!a.exeName.empty() && a.exeName != L"applicationframehost.exe") {
+                exeCounts[a.exeName]++;
+            }
+        }
+        for (auto& a : next) {
+            if (!a.exeName.empty() && a.exeName != L"applicationframehost.exe") {
+                auto it = exeCounts.find(a.exeName);
+                if (it != exeCounts.end()) a.sameAppCount = std::min(99, it->second);
+            }
+            if (!unreadNotifTokens.empty()) {
+                std::wstring stem = a.exeName;
+                if (stem.size() > 4 && stem.substr(stem.size() - 4) == L".exe") {
+                    stem = stem.substr(0, stem.size() - 4);
+                }
+                if (stem.size() >= 3 && stem != L"applicationframehost" && stem != L"explorer") {
+                    int mgrCount = 0;
+                    for (const auto& tok : unreadNotifTokens) {
+                        if (tok.find(stem) != std::wstring::npos) ++mgrCount;
+                    }
+                    a.notifCount = std::min(99, std::max(a.notifCount, mgrCount));
+                }
+            }
+        }
+    }
+
+    // Stable HWND order prevents icons jumping
     std::sort(next.begin(), next.end(), [](const RunningApp& a, const RunningApp& b) {
         return reinterpret_cast<uintptr_t>(a.hwnd) < reinterpret_cast<uintptr_t>(b.hwnd);
     });
 
     m_apps = std::move(next);
+    UpdateIndicatorAnimTimer();
+}
+
+void CustomTaskbar::EnsureIndicatorResources() {
+    if (!m_roundStrokeStyle && D2DRenderer::Factory()) {
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND);
+        D2DRenderer::Factory()->CreateStrokeStyle(props, nullptr, 0, &m_roundStrokeStyle);
+    }
+    if (!m_fmtBadgeMicro && D2DRenderer::WriteFactory()) {
+        D2DRenderer::WriteFactory()->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 8.5f, L"en-us", &m_fmtBadgeMicro);
+        if (m_fmtBadgeMicro) {
+            m_fmtBadgeMicro->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_fmtBadgeMicro->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            m_fmtBadgeMicro->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        }
+    }
+}
+
+void CustomTaskbar::UpdateIndicatorAnimTimer() {
+    if (!m_hwnd || !m_active) return;
+    const auto& cfg = AppConfig::Instance();
+    bool needAnim = false;
+    if (cfg.taskbarStateIndicators && cfg.taskbarIndicatorProgress) {
+        for (const auto& a : m_apps) {
+            if (a.isBusy || a.isFlashing || a.progressState == AppProgressState::Indeterminate) {
+                needAnim = true;
+                break;
+            }
+        }
+    }
+    if (needAnim && !m_indicatorAnimRunning) {
+        m_indicatorAnimRunning = true;
+        SetTimer(m_hwnd, kTimerIndicatorAnim, 33, nullptr);
+    } else if (!needAnim && m_indicatorAnimRunning) {
+        m_indicatorAnimRunning = false;
+        KillTimer(m_hwnd, kTimerIndicatorAnim);
+    }
+}
+
+void CustomTaskbar::DrawAppStateIndicator(ID2D1RenderTarget* rt, const RunningApp& app, float hoverT) {
+    if (!rt) return;
+    EnsureIndicatorResources();
+
+    const auto& cfg = AppConfig::Instance();
+    float availW = app.rect.right - app.rect.left;
+    float availH = app.rect.bottom - app.rect.top;
+    float cx = (app.rect.left + app.rect.right) * 0.5f;
+    float cy = (app.rect.top + app.rect.bottom) * 0.5f;
+
+    // Invisible rounded-square frame surrounding the icon (never drawn itself; only the marks are)
+    float frameH = std::max(20.0f, availH - 2.0f);
+    float frameW = std::min(availW - 6.0f, frameH + 2.0f);
+    if (frameW < 20.0f) frameW = std::max(18.0f, availW - 2.0f);
+    D2D1_RECT_F fr = D2D1::RectF(
+        cx - frameW * 0.5f,
+        cy - frameH * 0.5f,
+        cx + frameW * 0.5f,
+        cy + frameH * 0.5f);
+
+    float r = std::clamp(frameH * 0.25f, 5.0f, 9.0f);
+    float sw = std::clamp(frameH * 0.055f, 1.6f, 2.1f);
+
+    // Animation phase (0..1 smooth periodic wave)
+    double sec = static_cast<double>(GetTickCount64()) / 1000.0;
+    float pulseWave = 0.5f + 0.5f * static_cast<float>(std::sin(sec * 4.5)); // ~0.7Hz smooth pulse
+    float flashWave = 0.5f + 0.5f * static_cast<float>(std::sin(sec * 7.0)); // ~1.1Hz attention flash
+    float sweepPhase = static_cast<float>(std::fmod(sec * 0.85, 1.0));      // 0..1 sweep for minimized busy
+
+    // Determine edge indicators presence
+    bool showBottomActiveDot = app.isActive &&
+        (app.windowState == AppWindowState::Open || app.windowState == AppWindowState::Maximized);
+    bool showTopPinnedDot = cfg.taskbarIndicatorPinnedDot && app.isPinnedTop;
+    bool showLeftCount = (cfg.taskbarIndicatorWindowCount == 2) && (app.sameAppCount > 1);
+    bool showLeftDot   = (cfg.taskbarIndicatorWindowCount == 1) && (app.sameAppCount > 1);
+    bool showRightCount = (cfg.taskbarIndicatorNotifBadge == 2) && (app.notifCount > 0);
+    bool showRightDot   = (cfg.taskbarIndicatorNotifBadge == 1) && (app.notifCount > 0);
+
+    float bottomGap = showBottomActiveDot ? 4.8f : 0.0f;
+    float topGap    = showTopPinnedDot ? 4.6f : 0.0f;
+    float leftGap   = (showLeftCount || showLeftDot) ? (showLeftCount ? 5.8f : 4.2f) : 0.0f;
+    float rightGap  = (showRightCount || showRightDot) ? (showRightCount ? 5.8f : 4.2f) : 0.0f;
+
+    // Base mark color
+    D2D1_COLOR_F normalCol = D2D1::ColorF(0.86f, 0.88f, 0.92f, 0.86f + 0.12f * hoverT);
+    D2D1_COLOR_F accentCol = Theme::AccentHover;
+    D2D1_COLOR_F dimCol    = D2D1::ColorF(0.62f, 0.65f, 0.72f, 0.22f + 0.08f * hoverT);
+    D2D1_COLOR_F trackCol  = D2D1::ColorF(0.55f, 0.58f, 0.64f, 0.34f);
+
+    D2D1_COLOR_F markCol = app.isActive ? accentCol : normalCol;
+
+    // Attention (flashing) overrides mark color with warm amber glow
+    bool isAttention = cfg.taskbarIndicatorProgress && app.isFlashing;
+    if (isAttention) {
+        D2D1_COLOR_F amber = D2D1::ColorF(0.96f, 0.76f, 0.58f, 0.50f + 0.50f * flashWave);
+        markCol = amber;
+    }
+
+    // Busy pulsing (for Open / Maximized)
+    bool isBusyAnim = cfg.taskbarIndicatorProgress && (app.isBusy || app.progressState == AppProgressState::Indeterminate);
+    if (isBusyAnim && !isAttention) {
+        markCol = WithAlpha(markCol, 0.35f + 0.65f * pulseWave);
+    }
+
+    // Progress state (left-to-right fill over dimmed track)
+    bool hasDeterminateProgress = cfg.taskbarIndicatorProgress &&
+        (app.progressState == AppProgressState::Normal ||
+         app.progressState == AppProgressState::Paused ||
+         app.progressState == AppProgressState::Error);
+    D2D1_COLOR_F progCol = D2D1::ColorF(0.36f, 0.88f, 0.46f, 0.96f); // Green
+    if (app.progressState == AppProgressState::Paused) {
+        progCol = D2D1::ColorF(0.96f, 0.80f, 0.24f, 0.96f); // Yellow
+    } else if (app.progressState == AppProgressState::Error) {
+        progCol = D2D1::ColorF(0.95f, 0.49f, 0.49f, 0.96f); // Red
+    }
+
+    // Helper lambda to draw the primary window-state marks in a given color
+    auto drawStateGeometry = [&](const D2D1_COLOR_F& col, bool drawDimmedMissing) {
+        auto* brush = m_d2d.Brush(col);
+        if (!brush) return;
+
+        if (app.windowState == AppWindowState::Minimized || app.windowState == AppWindowState::OffScreen) {
+            // Minimized = crisp centered underline; OffScreen = faint centered underline
+            float ulW = std::clamp(frameW * 0.34f, 8.0f, 14.0f);
+            float ulY = fr.bottom;
+            if (isBusyAnim && app.windowState == AppWindowState::Minimized) {
+                // Busy, minimized: the underline sweeps left to right across the bottom edge
+                float travelLeft = fr.left + r * 0.5f;
+                float travelRight = fr.right - r * 0.5f;
+                float segW = std::clamp(frameW * 0.28f, 6.0f, 11.0f);
+                float sx = travelLeft + (travelRight - travelLeft - segW) * sweepPhase;
+                rt->DrawLine(D2D1::Point2F(sx, ulY), D2D1::Point2F(sx + segW, ulY),
+                             brush, sw, m_roundStrokeStyle.Get());
+            } else {
+                D2D1_COLOR_F ulCol = (app.windowState == AppWindowState::OffScreen && !isAttention)
+                    ? D2D1::ColorF(0.60f, 0.63f, 0.70f, 0.40f + 0.15f * hoverT)
+                    : col;
+                rt->DrawLine(D2D1::Point2F(cx - ulW * 0.5f, ulY),
+                             D2D1::Point2F(cx + ulW * 0.5f, ulY),
+                             m_d2d.Brush(ulCol), sw, m_roundStrokeStyle.Get());
+            }
+            return;
+        }
+
+        if (app.windowState == AppWindowState::Maximized) {
+            if (cfg.taskbarIndicatorMaxStyle == 1) {
+                // Maximized: all corners connected (full rounded frame)
+                DrawConnectedFramePath(rt, brush, m_roundStrokeStyle.Get(), fr, r, sw,
+                                       topGap, bottomGap, leftGap, rightGap);
+            } else {
+                // Maximized: a cap and a cup
+                DrawCupArcPath(rt, brush, m_roundStrokeStyle.Get(), fr, r, sw, false, bottomGap);
+                DrawCupArcPath(rt, brush, m_roundStrokeStyle.Get(), fr, r, sw, true, topGap);
+            }
+            return;
+        }
+
+        // Open: bottom corners, a cup (+ optional dimmed missing top corners)
+        if (drawDimmedMissing && cfg.taskbarIndicatorDimmedCorners) {
+            DrawCupArcPath(rt, m_d2d.Brush(dimCol), m_roundStrokeStyle.Get(), fr, r, sw, true, topGap);
+        }
+        DrawCupArcPath(rt, brush, m_roundStrokeStyle.Get(), fr, r, sw, false, bottomGap);
+    };
+
+    bool isIdleOpen = (app.windowState == AppWindowState::Open) &&
+                      !app.isActive &&
+                      !isAttention &&
+                      !isBusyAnim &&
+                      !hasDeterminateProgress;
+
+    if (!isIdleOpen) {
+        if (hasDeterminateProgress && !isAttention) {
+            // Draw dimmed track first, then left-to-right clipped progress fill
+            drawStateGeometry(trackCol, false);
+            float fillRight = fr.left + (fr.right - fr.left) * std::clamp(app.progressValue, 0.05f, 1.0f);
+            rt->PushAxisAlignedClip(
+                D2D1::RectF(fr.left - 2.0f, fr.top - 2.0f, fillRight, fr.bottom + 2.0f),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            drawStateGeometry(progCol, false);
+            rt->PopAxisAlignedClip();
+        } else {
+            drawStateGeometry(markCol, true);
+        }
+    }
+
+    // --- ON THE EDGES (each with its own place on the frame) ---
+
+    // 1. App in front: accent dot at bottom center
+    if (showBottomActiveDot) {
+        D2D1_COLOR_F dotCol = isAttention ? markCol : accentCol;
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, fr.bottom), 2.0f, 2.0f), m_d2d.Brush(dotCol));
+    }
+
+    // 2. Pinned (Always on Top): crisp dot at top center
+    if (showTopPinnedDot) {
+        D2D1_COLOR_F pinCol = D2D1::ColorF(0.93f, 0.94f, 0.98f, 0.95f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, fr.top), 1.9f, 1.9f), m_d2d.Brush(pinCol));
+    }
+
+    // 3. Left edge: Several windows (dot) or Window count (up to 99)
+    if (showLeftCount && m_fmtBadgeMicro) {
+        std::wstring cntStr = std::to_wstring(std::clamp(app.sameAppCount, 2, 99));
+        D2D1_RECT_F badgeR = D2D1::RectF(fr.left - 5.5f, cy - 5.5f, fr.left + 5.5f, cy + 5.5f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fr.left, cy), 4.6f, 4.6f),
+                        m_d2d.Brush(D2D1::ColorF(0.06f, 0.06f, 0.08f, 0.82f)));
+        rt->DrawTextW(cntStr.c_str(), static_cast<UINT32>(cntStr.size()),
+                      m_fmtBadgeMicro.Get(), badgeR,
+                      m_d2d.Brush(D2D1::ColorF(0.92f, 0.94f, 0.98f, 0.96f)));
+    } else if (showLeftDot) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fr.left, cy), 1.85f, 1.85f),
+                        m_d2d.Brush(D2D1::ColorF(0.90f, 0.92f, 0.96f, 0.92f)));
+    }
+
+    // 4. Right edge: Badge (red dot) or Notification count (Telegram, Discord, etc.)
+    if (showRightCount && m_fmtBadgeMicro) {
+        std::wstring cntStr = std::to_wstring(std::clamp(app.notifCount, 1, 99));
+        D2D1_RECT_F badgeR = D2D1::RectF(fr.right - 5.5f, cy - 5.5f, fr.right + 5.5f, cy + 5.5f);
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fr.right, cy), 4.6f, 4.6f),
+                        m_d2d.Brush(D2D1::ColorF(0.06f, 0.06f, 0.08f, 0.82f)));
+        rt->DrawTextW(cntStr.c_str(), static_cast<UINT32>(cntStr.size()),
+                      m_fmtBadgeMicro.Get(), badgeR,
+                      m_d2d.Brush(D2D1::ColorF(0.95f, 0.42f, 0.42f, 0.98f)));
+    } else if (showRightDot) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(fr.right, cy), 2.0f, 2.0f),
+                        m_d2d.Brush(D2D1::ColorF(0.94f, 0.36f, 0.36f, 0.96f)));
+    }
 }
 
 void CustomTaskbar::RefreshAudioBrightnessState() {
     m_cachedVolPct = SystemMedia::GetVolumePercent();
     m_cachedMuted = SystemMedia::IsMuted();
+    m_cachedAudioDeviceType = SystemMedia::GetDefaultAudioOutputDeviceType();
     m_cachedBriPct = SystemMedia::GetBrightnessPercent();
+}
+
+void CustomTaskbar::NotifyAudioStateChanged() {
+    int volPct = SystemMedia::GetVolumePercent();
+    bool muted = SystemMedia::IsMuted();
+    auto devType = SystemMedia::GetDefaultAudioOutputDeviceType();
+    bool changed = (m_cachedVolPct != volPct) || (m_cachedMuted != muted) || (m_cachedAudioDeviceType != devType);
+    m_cachedVolPct = volPct;
+    m_cachedMuted = muted;
+    m_cachedAudioDeviceType = devType;
+    if (m_hwnd && m_active) {
+        if (changed) {
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
+        if (m_hoverTrayIdx == 0) {
+            std::wstring tip = m_cachedMuted
+                ? Loc(L"Unmute (Muted)", L"Sesi Aç (Sessiz)")
+                : (std::wstring(Loc(L"Volume (", L"Ses (")) + std::to_wstring(m_cachedVolPct) + L"%)");
+            UiTooltip::Instance().Update(m_hwnd, tip, m_trayBtns[0]);
+        }
+    }
 }
 
 void CustomTaskbar::NotifyBrightnessChanged(int percent) {
@@ -1278,6 +2118,363 @@ void CustomTaskbar::RefreshResourceStats() {
             m_stats.hasNetSample = true;
         }
     }
+}
+
+const wchar_t* CustomTaskbar::RecycleBinPositionName(int pos) {
+    switch (pos) {
+    case 1:  return Loc(L"Far Right", L"En Sağ");
+    case 2:  return Loc(L"Far Left", L"En Sol");
+    case 3:  return Loc(L"Left (Widgets)", L"Sol (Widget)");
+    default: return Loc(L"Right (Tray)", L"Sağ (Tepsi)");
+    }
+}
+
+const std::vector<CustomTaskbar::RecycleBinIconPreset>& CustomTaskbar::GetRecycleBinIconPresets() {
+    static const std::vector<RecycleBinIconPreset> kPresets = {
+        {L"\uE74D", L"Trash Can (Default)", L"Çöp Kutusu (Varsayılan)"},
+        {L"\uE72C", L"Recycle Arrows",      L"Geri Dönüşüm Okları"},
+        {L"\uEA99", L"Broom / Clean",       L"Süpürge / Temizle"},
+        {L"\uE75C", L"Eraser",              L"Silgi"},
+        {L"\uE7B8", L"Archive Box",         L"Arşiv Kutusu"},
+        {L"\uE711", L"Clear (X)",           L"Temizle (X)"},
+    };
+    return kPresets;
+}
+
+void CustomTaskbar::EnsureRecycleCustomBitmap() {
+    auto* rt = m_d2d.Target();
+    const std::wstring& path = AppConfig::Instance().taskbarRecycleBinIconPath;
+    if (!rt || path.empty()) {
+        m_recycleCustomBmp.Reset();
+        m_recycleCustomBmpTarget = nullptr;
+        m_recycleCustomBmpPath.clear();
+        return;
+    }
+    if (m_recycleCustomBmp && m_recycleCustomBmpTarget == rt && m_recycleCustomBmpPath == path) {
+        return;
+    }
+
+    m_recycleCustomBmp.Reset();
+    m_recycleCustomBmpTarget = rt;
+    m_recycleCustomBmpPath = path;
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) || !factory) {
+        return;
+    }
+
+    std::wstring ext = WinUtils::GetFileExtensionLower(path);
+    ComPtr<IWICBitmapSource> src;
+
+    if (ext == L".exe" || ext == L".lnk" || ext == L".dll") {
+        SHFILEINFOW sfi{};
+        if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
+            ComPtr<IWICBitmap> wicBmp;
+            if (SUCCEEDED(factory->CreateBitmapFromHICON(sfi.hIcon, &wicBmp)) && wicBmp) {
+                src = wicBmp;
+            }
+            DestroyIcon(sfi.hIcon);
+        }
+    } else {
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnLoad, &decoder)) && decoder) {
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(decoder->GetFrame(0, &frame)) && frame) {
+                src = frame;
+            }
+        }
+        if (!src && ext == L".ico") {
+            HICON hIcon = static_cast<HICON>(LoadImageW(nullptr, path.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
+            if (hIcon) {
+                ComPtr<IWICBitmap> wicBmp;
+                if (SUCCEEDED(factory->CreateBitmapFromHICON(hIcon, &wicBmp)) && wicBmp) {
+                    src = wicBmp;
+                }
+                DestroyIcon(hIcon);
+            }
+        }
+    }
+
+    if (!src) return;
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(factory->CreateFormatConverter(&conv)) || !conv) return;
+    if (FAILED(conv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return;
+    }
+    rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &m_recycleCustomBmp);
+}
+
+void CustomTaskbar::DrawRecycleBinWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    const auto& cfg = AppConfig::Instance();
+    float rbw = 30.0f;
+    float leftX = alignRight ? (edgeX - rbw) : edgeX;
+    m_recycleBinRect = D2D1::RectF(leftX, (h - 30.0f) * 0.5f, leftX + rbw, (h + 30.0f) * 0.5f);
+
+    float t = m_animRecycleBin;
+    ScopedHoverTransform tx(rt, m_recycleBinRect, t, 1.08f, 2.0f);
+    if (t > 0.001f) m_d2d.FillRoundRect(m_recycleBinRect, 6.0f, WithAlpha(Theme::BgHover, t));
+
+    bool hasItems = (m_recycleItemCount > 0);
+    double fillRatio = 0.0;
+    if (hasItems) {
+        if (m_recycleMaxCapacityBytes > 0 && m_recycleSizeBytes > 0) {
+            fillRatio = std::clamp(
+                static_cast<double>(m_recycleSizeBytes) / static_cast<double>(m_recycleMaxCapacityBytes),
+                0.0, 1.0);
+        }
+        fillRatio = std::max(fillRatio, 0.28);
+    }
+
+    D2D1_COLOR_F fillCol = Theme::AccentHover;
+    if (fillRatio >= 0.85) fillCol = Theme::Danger;
+    else if (fillRatio >= 0.60) fillCol = Theme::Warning;
+
+    EnsureRecycleCustomBitmap();
+    if (m_recycleCustomBmp) {
+        float icSz = hasItems ? 17.0f : 18.0f;
+        float cx = (m_recycleBinRect.left + m_recycleBinRect.right) * 0.5f;
+        float cy = (m_recycleBinRect.top + m_recycleBinRect.bottom) * 0.5f - (hasItems ? 1.5f : 0.0f);
+        D2D1_RECT_F icR = D2D1::RectF(cx - icSz * 0.5f, cy - icSz * 0.5f, cx + icSz * 0.5f, cy + icSz * 0.5f);
+        rt->DrawBitmap(m_recycleCustomBmp.Get(), icR, hasItems ? 1.0f : 0.82f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        const wchar_t* glyph = cfg.taskbarRecycleBinGlyph.empty() ? L"\uE74D" : cfg.taskbarRecycleBinGlyph.c_str();
+        D2D1_COLOR_F iconCol = hasItems
+            ? LerpColor(Theme::TextPrimary, fillCol, t * 0.45f)
+            : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
+        D2D1_RECT_F iconR = hasItems
+            ? D2D1::RectF(m_recycleBinRect.left, m_recycleBinRect.top - 1.5f, m_recycleBinRect.right, m_recycleBinRect.bottom - 1.5f)
+            : m_recycleBinRect;
+        m_d2d.DrawTextStr(glyph, iconR, m_d2d.FontIcon(), iconCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    if (hasItems) {
+        float barW = 14.0f;
+        float cx = (m_recycleBinRect.left + m_recycleBinRect.right) * 0.5f;
+        float barL = cx - barW * 0.5f;
+        float barT = m_recycleBinRect.bottom - 4.5f;
+        float barB = barT + 2.2f;
+        m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + barW, barB), 1.1f, Theme::BgSelected);
+        float fw = std::max(3.0f, static_cast<float>(barW * fillRatio));
+        m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fw, barB), 1.1f, fillCol);
+    }
+
+    if (alignRight) {
+        edgeX -= (rbw + 4.0f);
+    } else {
+        edgeX += (rbw + 6.0f);
+    }
+}
+
+void CustomTaskbar::RefreshRecycleBinState() {
+    if (!AppConfig::Instance().taskbarShowRecycleBin) return;
+
+    SHQUERYRBINFO rbi{};
+    rbi.cbSize = sizeof(rbi);
+    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
+        m_recycleItemCount = rbi.i64NumItems;
+        m_recycleSizeBytes = rbi.i64Size;
+    }
+
+    uint64_t totalCapBytes = 0;
+    HKEY hVolRoot = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume",
+                      0, KEY_READ, &hVolRoot) == ERROR_SUCCESS && hVolRoot) {
+        wchar_t subName[128] = {};
+        for (DWORD idx = 0; ; ++idx) {
+            DWORD nameLen = static_cast<DWORD>(std::size(subName));
+            if (RegEnumKeyExW(hVolRoot, idx, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                break;
+            }
+            HKEY hSub = nullptr;
+            if (RegOpenKeyExW(hVolRoot, subName, 0, KEY_READ, &hSub) == ERROR_SUCCESS && hSub) {
+                DWORD nuke = 0;
+                DWORD sz = sizeof(nuke);
+                RegQueryValueExW(hSub, L"NukeOnDelete", nullptr, nullptr, reinterpret_cast<LPBYTE>(&nuke), &sz);
+                if (nuke == 0) {
+                    DWORD maxCapMB = 0;
+                    sz = sizeof(maxCapMB);
+                    if (RegQueryValueExW(hSub, L"MaxCapacity", nullptr, nullptr,
+                                         reinterpret_cast<LPBYTE>(&maxCapMB), &sz) == ERROR_SUCCESS && maxCapMB > 0) {
+                        totalCapBytes += static_cast<uint64_t>(maxCapMB) * 1024ULL * 1024ULL;
+                    }
+                }
+                RegCloseKey(hSub);
+            }
+        }
+        RegCloseKey(hVolRoot);
+    }
+    m_recycleMaxCapacityBytes = totalCapBytes;
+}
+
+void CustomTaskbar::RefreshDriveStats() {
+    if (!AppConfig::Instance().taskbarShowDrives) {
+        m_drives.clear();
+        return;
+    }
+
+    std::vector<DriveChip> list;
+    wchar_t buf[256] = {};
+    DWORD len = GetLogicalDriveStringsW(255, buf);
+    for (wchar_t* p = buf; p < buf + len && *p; p += wcslen(p) + 1) {
+        UINT type = GetDriveTypeW(p);
+        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+
+        ULARGE_INTEGER avail{}, total{}, freeBytes{};
+        if (!GetDiskFreeSpaceExW(p, &avail, &total, &freeBytes) || total.QuadPart == 0) continue;
+
+        DriveChip dc;
+        dc.letter = static_cast<wchar_t>(towupper(p[0]));
+        dc.root = p;
+        wchar_t vol[64] = {};
+        if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
+            dc.label = vol;
+        } else {
+            dc.label = (type == DRIVE_REMOVABLE)
+                           ? Loc(L"Removable Disk", L"Çıkarılabilir Disk")
+                           : Loc(L"Local Disk", L"Yerel Disk");
+        }
+        dc.totalBytes = total.QuadPart;
+        dc.freeBytes = avail.QuadPart;
+        uint64_t used = (dc.totalBytes > dc.freeBytes) ? (dc.totalBytes - dc.freeBytes) : 0;
+        dc.usedPct = static_cast<int>(std::clamp((used * 100ULL) / dc.totalBytes, 0ULL, 100ULL));
+        list.push_back(std::move(dc));
+    }
+    m_drives = std::move(list);
+}
+
+std::wstring CustomTaskbar::BuildRecycleBinTooltip() const {
+    if (m_recycleItemCount <= 0) {
+        return Loc(L"Recycle Bin: Empty (drag & drop files here)",
+                   L"Geri Dönüşüm Kutusu: Boş (silmek için dosya sürükleyin)");
+    }
+
+    std::wstring sizeStr = WinUtils::FormatFileSize(static_cast<uint64_t>(std::max<int64_t>(0, m_recycleSizeBytes)));
+    std::wstring pctPart;
+    if (m_recycleMaxCapacityBytes > 0 && m_recycleSizeBytes > 0) {
+        double pct = std::clamp(
+            static_cast<double>(m_recycleSizeBytes) * 100.0 / static_cast<double>(m_recycleMaxCapacityBytes),
+            0.0, 100.0);
+        wchar_t pbuf[32];
+        if (pct < 0.1) {
+            swprintf_s(pbuf, L"<0.1");
+        } else if (pct < 10.0) {
+            swprintf_s(pbuf, L"%.1f", pct);
+        } else {
+            swprintf_s(pbuf, L"%.0f", pct);
+        }
+        pctPart = I18n::IsTurkish()
+                      ? (L" (%" + std::wstring(pbuf) + L" dolu)")
+                      : (L" (" + std::wstring(pbuf) + L"% full)");
+    }
+
+    if (I18n::IsTurkish()) {
+        return L"Geri Dönüşüm Kutusu: " + std::to_wstring(m_recycleItemCount) + L" öğe • " + sizeStr +
+               pctPart + L" — Temizlemek için tıkla";
+    }
+    return L"Recycle Bin: " + std::to_wstring(m_recycleItemCount) +
+           (m_recycleItemCount == 1 ? L" item • " : L" items • ") + sizeStr +
+           pctPart + L" — Click to empty";
+}
+
+std::wstring CustomTaskbar::BuildDriveTooltip(const DriveChip& d) const {
+    std::wstring freeStr = WinUtils::FormatFileSize(d.freeBytes);
+    std::wstring totalStr = WinUtils::FormatFileSize(d.totalBytes);
+    std::wstring letterStr(1, d.letter);
+    if (I18n::IsTurkish()) {
+        return d.label + L" (" + letterStr + L":) • " + freeStr + L" boş / " + totalStr +
+               L" (%" + std::to_wstring(d.usedPct) + L" dolu)";
+    }
+    return d.label + L" (" + letterStr + L":) • " + freeStr + L" free / " + totalStr +
+           L" (" + std::to_wstring(d.usedPct) + L"% used)";
+}
+
+void CustomTaskbar::EmptyRecycleBinFromTaskbar() {
+    RefreshRecycleBinState();
+    if (m_recycleItemCount <= 0) {
+        MediaFlyout::Instance().ShowToast(
+            Loc(L"Recycle Bin", L"Geri Dönüşüm Kutusu"),
+            Loc(L"Recycle Bin is already empty.", L"Geri Dönüşüm Kutusu zaten boş."),
+            L"\uE74D");
+        return;
+    }
+
+    int64_t count = m_recycleItemCount;
+    int64_t bytes = m_recycleSizeBytes;
+    std::wstring title = Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt");
+    std::wstring msg = (count == 1)
+                           ? Loc(L"Are you sure you want to permanently delete this item?",
+                                 L"Geri Dönüşüm Kutusundaki bu öğeyi kalıcı olarak silmek istediğinize emin misiniz?")
+                           : (std::wstring(Loc(L"Are you sure you want to permanently delete all ",
+                                               L"Geri Dönüşüm Kutusundaki tüm ")) +
+                              std::to_wstring(count) +
+                              Loc(L" items in the Recycle Bin?",
+                                  L" öğeyi kalıcı olarak silmek istediğinize emin misiniz?"));
+    std::wstring detail = std::to_wstring(count) + L" " + Loc(L"items", L"öğe");
+    if (bytes > 0) detail += L"  •  " + WinUtils::FormatFileSize(static_cast<uint64_t>(bytes));
+    detail += L"\n" + std::wstring(Loc(L"This action cannot be undone.", L"Bu işlem geri alınamaz."));
+
+    if (!DarkConfirmDialog::Show(m_hwnd, title, msg, detail,
+                                 Loc(L"Yes, Empty", L"Evet, Boşalt"),
+                                 Loc(L"No", L"Hayır"), L"\uE74D")) {
+        return;
+    }
+
+    HWND tbHwnd = m_hwnd;
+    FileOpProgressManager::Instance().StartOperation(
+        FileOpKind::EmptyRecycleBin,
+        {},
+        L"",
+        m_hwnd,
+        [tbHwnd](bool) {
+            if (tbHwnd && IsWindow(tbHwnd)) {
+                PostMessageW(tbHwnd, WM_APP_RECYCLE_REFRESH, 0, 0);
+            }
+        });
+}
+
+void CustomTaskbar::HandleFileDrop(HDROP hDrop) {
+    if (!hDrop) return;
+
+    POINT pt{};
+    DragQueryPoint(hDrop, &pt);
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> files;
+    files.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        std::wstring path(len, L'\0');
+        DragQueryFileW(hDrop, i, path.data(), len + 1);
+        if (!path.empty()) files.push_back(std::move(path));
+    }
+    DragFinish(hDrop);
+
+    if (files.empty() || !AppConfig::Instance().taskbarShowRecycleBin) return;
+    if (m_recycleBinRect.right <= m_recycleBinRect.left) return;
+
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    float x = pt.x / scale;
+    float y = pt.y / scale;
+    D2D1_RECT_F hitRect = D2D1::RectF(
+        m_recycleBinRect.left - 10.0f,
+        0.0f,
+        m_recycleBinRect.right + 10.0f,
+        static_cast<float>(AppConfig::Instance().taskbarHeight) + 6.0f);
+
+    if (!PtIn(hitRect, x, y)) return;
+
+    HWND tbHwnd = m_hwnd;
+    WinUtils::DeleteFiles(files, false, m_hwnd, [tbHwnd](bool) {
+        if (tbHwnd && IsWindow(tbHwnd)) {
+            PostMessageW(tbHwnd, WM_APP_RECYCLE_REFRESH, 0, 0);
+        }
+    });
 }
 
 static std::wstring ResolveKnownFolderPrefix(const std::wstring& rawPath) {
@@ -2133,38 +3330,59 @@ void CustomTaskbar::UpdateOverflowLayout() {
 
     if (!m_overflowHwnd || !m_hwnd) return;
 
-    constexpr float kCellSz = 40.0f;
-    constexpr float kGap    = 4.0f;
-    constexpr float kPad    = 8.0f;
+    const auto& cfg = AppConfig::Instance();
+    float icSz   = static_cast<float>(std::clamp(cfg.taskbarTrayOverflowIconSize, 14, 48));
+    float cellH  = icSz + 18.0f;
+    float kGap   = static_cast<float>(std::clamp(cfg.taskbarTrayOverflowGap, 0, 24));
+    float kPad   = static_cast<float>(std::clamp(cfg.taskbarTrayOverflowPadding, 4, 24));
+    int cfgCols  = std::clamp(cfg.taskbarTrayOverflowColumns, 0, 12);
 
     int count = static_cast<int>(m_overflowApps.size());
+    bool anyGroup = false;
+    for (const auto& a : m_overflowApps) if (!GetTrayGroup(a).empty()) { anyGroup = true; break; }
+
     int cols = 4;
     int rows = 1;
-    if (count == 0) {
-        cols = 3;
-        rows = 1;
-    } else if (count <= 4) {
-        cols = count;
-        rows = 1;
-    } else if (count <= 12) {
-        cols = 4;
-        rows = (count + cols - 1) / cols;
+    if (cfgCols > 0) {
+        cols = cfgCols;
+        rows = (count == 0) ? 1 : ((count + cols - 1) / cols);
     } else {
-        cols = 5;
-        rows = (count + cols - 1) / cols;
+        if (count == 0) {
+            cols = 3;
+            rows = 1;
+        } else if (count <= 4) {
+            cols = count;
+            rows = 1;
+        } else if (count <= 12) {
+            cols = 4;
+            rows = (count + cols - 1) / cols;
+        } else {
+            cols = 5;
+            rows = (count + cols - 1) / cols;
+        }
+        if (anyGroup) {
+            cols = std::max(cols, 4);
+        }
     }
 
     constexpr float kLineW      = 2.0f;
     constexpr float kLineGap    = 6.0f;
-    constexpr float kGroupGap   = 8.0f;
+    float kGroupGap             = std::max(8.0f, kGap + 4.0f);
     constexpr float kLineInsetY = 6.0f;
-    bool anyGroup = false;
-    for (const auto& a : m_overflowApps) if (!GetTrayGroup(a).empty()) { anyGroup = true; break; }
 
     float lineGutter = anyGroup ? (kLineW + kLineGap) : 0.0f;
+    float cellW = cellH;
+    float dipW = kPad * 2.0f + lineGutter + cols * cellW + std::max(0, cols - 1) * kGap;
+    if (cfg.taskbarTrayOverflowWidth > 0) {
+        float minCellW = icSz + 4.0f;
+        float minDipW = kPad * 2.0f + lineGutter + cols * minCellW + std::max(0, cols - 1) * kGap;
+        dipW = std::max(static_cast<float>(cfg.taskbarTrayOverflowWidth), minDipW);
+        float availW = dipW - kPad * 2.0f - lineGutter - std::max(0, cols - 1) * kGap;
+        cellW = availW / static_cast<float>(cols);
+    }
+
     float curY = kPad;
     if (anyGroup) {
-        cols = std::max(cols, 4);
         std::wstring curGroup = L"\x01";
         int posInGroup = 0;
         bool rowOpen = false;
@@ -2177,21 +3395,21 @@ void CustomTaskbar::UpdateOverflowLayout() {
                     if (!curGroup.empty()) {
                         m_overflowHeaders.push_back({curGroup, D2D1::RectF(kPad, groupStartY + kLineInsetY, kPad + kLineW, groupBottomY - kLineInsetY)});
                     }
-                    curY += kCellSz + kGroupGap;
+                    curY += cellH + kGroupGap;
                 }
                 curGroup = g;
                 posInGroup = 0;
                 rowOpen = false;
                 groupStartY = curY;
-                groupBottomY = curY + kCellSz;
+                groupBottomY = curY + cellH;
             }
             int col = posInGroup % cols;
             if (col == 0 && posInGroup > 0) {
-                curY += kCellSz + kGap;
-                groupBottomY = curY + kCellSz;
+                curY += cellH + kGap;
+                groupBottomY = curY + cellH;
             }
-            float x = kPad + lineGutter + col * (kCellSz + kGap);
-            m_overflowApps[i].rect = D2D1::RectF(x, curY, x + kCellSz, curY + kCellSz);
+            float x = kPad + lineGutter + col * (cellW + kGap);
+            m_overflowApps[i].rect = D2D1::RectF(x, curY, x + cellW, curY + cellH);
             rowOpen = true;
             ++posInGroup;
         }
@@ -2199,20 +3417,19 @@ void CustomTaskbar::UpdateOverflowLayout() {
             if (!curGroup.empty()) {
                 m_overflowHeaders.push_back({curGroup, D2D1::RectF(kPad, groupStartY + kLineInsetY, kPad + kLineW, groupBottomY - kLineInsetY)});
             }
-            curY += kCellSz;
+            curY += cellH;
         }
     } else {
         for (int i = 0; i < count; ++i) {
             int col = i % cols;
             int row = i / cols;
-            float x = kPad + col * (kCellSz + kGap);
-            float y = kPad + row * (kCellSz + kGap);
-            m_overflowApps[i].rect = D2D1::RectF(x, y, x + kCellSz, y + kCellSz);
+            float x = kPad + col * (cellW + kGap);
+            float y = kPad + row * (cellH + kGap);
+            m_overflowApps[i].rect = D2D1::RectF(x, y, x + cellW, y + cellH);
         }
-        curY = kPad + rows * kCellSz + std::max(0, rows - 1) * kGap;
+        curY = kPad + rows * cellH + std::max(0, rows - 1) * kGap;
     }
 
-    float dipW = kPad * 2.0f + lineGutter + cols * kCellSz + std::max(0, cols - 1) * kGap;
     float dipH = curY + kPad;
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
@@ -2274,9 +3491,13 @@ void CustomTaskbar::PaintOverflow() {
         highlightDrop ? Theme::BorderAccent : Theme::BorderSubtle,
         highlightDrop ? 1.8f : 1.0f);
 
+    const auto& cfg = AppConfig::Instance();
+    float kPad = static_cast<float>(std::clamp(cfg.taskbarTrayOverflowPadding, 4, 24));
+    float icSz = static_cast<float>(std::clamp(cfg.taskbarTrayOverflowIconSize, 14, 48));
+
     if (m_overflowApps.empty()) {
         // Subtle empty icon-grid drop zone when all tray icons are currently on the taskbar
-        D2D1_RECT_F dropBox = D2D1::RectF(8.0f, 8.0f, sz.width - 8.0f, sz.height - 8.0f);
+        D2D1_RECT_F dropBox = D2D1::RectF(kPad, kPad, sz.width - kPad, sz.height - kPad);
         m_overflowD2d.FillRoundRect(dropBox, 7.0f, highlightDrop ? Theme::AccentSoft : Theme::BgSurface);
         m_overflowD2d.StrokeRoundRect(dropBox, 7.0f, highlightDrop ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
         m_overflowD2d.DrawTextStr(L"\uE710", dropBox, m_overflowD2d.FontIcon(),
@@ -2303,7 +3524,6 @@ void CustomTaskbar::PaintOverflow() {
         }
 
         ID2D1Bitmap* bmp = GetOrCreateIconBitmapForTarget(rt, m_overflowIconCache, app.hIcon);
-        float icSz = 22.0f;
         D2D1_RECT_F icR = D2D1::RectF(
             (app.rect.left + app.rect.right - icSz) * 0.5f,
             (app.rect.top + app.rect.bottom - icSz) * 0.5f,
@@ -2500,6 +3720,7 @@ LRESULT CALLBACK CustomTaskbar::OverflowWndProc(HWND hwnd, UINT msg, WPARAM wPar
             if (!self->m_dragActive && (dx >= 6 || dy >= 6)) {
                 self->m_dragActive = true;
                 self->ShowDragGhost(self->m_dragApp.hIcon, sp);
+                self->StartHoverAnimation();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (self->m_dragActive) {
@@ -2651,6 +3872,85 @@ LRESULT CALLBACK CustomTaskbar::OverflowWndProc(HWND hwnd, UINT msg, WPARAM wPar
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+void CustomTaskbar::StartHoverAnimation() {
+    if (!m_hwnd || !m_active) return;
+    if (!m_hoverAnimRunning) {
+        m_hoverAnimRunning = true;
+        m_hoverAnimLastTick = GetTickCount64();
+        SetTimer(m_hwnd, kTimerHoverAnim, 16, nullptr);
+    }
+}
+
+void CustomTaskbar::TickHoverAnimation() {
+    if (!m_hwnd || !m_active) {
+        if (m_hwnd) KillTimer(m_hwnd, kTimerHoverAnim);
+        m_hoverAnimRunning = false;
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    float dt = static_cast<float>(now - m_hoverAnimLastTick) / 1000.0f;
+    m_hoverAnimLastTick = now;
+    dt = std::clamp(dt, 0.001f, 0.05f);
+
+    bool anyActive = false;
+    auto step = [&](float& val, float target) {
+        if (std::fabs(target - val) < 0.003f) {
+            val = target;
+            return;
+        }
+        float speed = (target > val) ? 18.0f : 14.0f;
+        float alpha = 1.0f - std::exp(-speed * dt);
+        val += (target - val) * alpha;
+        if (std::fabs(target - val) < 0.003f) {
+            val = target;
+        } else {
+            anyActive = true;
+        }
+    };
+
+    for (int i = 0; i < 3; ++i) step(m_animLeftBtn[i], m_hoverLeftBtn == i ? 1.0f : 0.0f);
+    step(m_animWeather, m_hoverWeather ? 1.0f : 0.0f);
+    step(m_animAiLimits, m_hoverAiLimits ? 1.0f : 0.0f);
+    step(m_animMedia, m_hoverMedia ? 1.0f : 0.0f);
+    step(m_animBattery, m_hoverBattery ? 1.0f : 0.0f);
+    step(m_animSpeedTest, m_hoverSpeedTest ? 1.0f : 0.0f);
+    step(m_animStats, m_hoverStats ? 1.0f : 0.0f);
+    step(m_animDrives, m_hoverDriveIdx >= 0 ? 1.0f : 0.0f);
+    step(m_animRecycleBin, m_hoverRecycleBin ? 1.0f : 0.0f);
+    step(m_animChevron, m_hoverChevron ? 1.0f : 0.0f);
+    for (int i = 0; i < 3; ++i) step(m_animTrayBtn[i], m_hoverTrayIdx == i ? 1.0f : 0.0f);
+    step(m_animClock, m_hoverClock ? 1.0f : 0.0f);
+    step(m_animNotifBadge, m_hoverNotifBadge ? 1.0f : 0.0f);
+
+    HWND hoveredAppHwnd = (m_hoverAppIdx >= 0 && m_hoverAppIdx < static_cast<int>(m_apps.size()))
+        ? m_apps[m_hoverAppIdx].hwnd : nullptr;
+    if (hoveredAppHwnd) m_animAppHover.try_emplace(hoveredAppHwnd, 0.0f);
+    for (auto it = m_animAppHover.begin(); it != m_animAppHover.end(); ) {
+        float target = (it->first == hoveredAppHwnd) ? 1.0f : 0.0f;
+        step(it->second, target);
+        if (target == 0.0f && it->second <= 0.0f) it = m_animAppHover.erase(it);
+        else ++it;
+    }
+
+    std::wstring hoveredTrayKey = (!m_dragActive && m_hoverBgAppIdx >= 0 &&
+                                   m_hoverBgAppIdx < static_cast<int>(m_trayApps.size()))
+        ? MakeTrayAppKey(m_trayApps[m_hoverBgAppIdx]) : L"";
+    if (!hoveredTrayKey.empty()) m_animTrayAppHover.try_emplace(hoveredTrayKey, 0.0f);
+    for (auto it = m_animTrayAppHover.begin(); it != m_animTrayAppHover.end(); ) {
+        float target = (!hoveredTrayKey.empty() && it->first == hoveredTrayKey) ? 1.0f : 0.0f;
+        step(it->second, target);
+        if (target == 0.0f && it->second <= 0.0f) it = m_animTrayAppHover.erase(it);
+        else ++it;
+    }
+
+    if (!anyActive) {
+        KillTimer(m_hwnd, kTimerHoverAnim);
+        m_hoverAnimRunning = false;
+    }
+    InvalidateRect(m_hwnd, nullptr, FALSE);
+}
+
 void CustomTaskbar::Paint() {
     if (!m_d2d.BeginDraw()) return;
     auto* rt = m_d2d.Target();
@@ -2684,17 +3984,36 @@ void CustomTaskbar::Paint() {
     for (int i = 0; i < 3; ++i) m_leftBtns[i] = D2D1::RectF(0, 0, 0, 0);
     m_weatherRect = D2D1::RectF(0, 0, 0, 0);
     m_aiLimitsRect = D2D1::RectF(0, 0, 0, 0);
+    m_mediaRect = D2D1::RectF(0, 0, 0, 0);
+    m_batteryRect = D2D1::RectF(0, 0, 0, 0);
+    m_speedTestRect = D2D1::RectF(0, 0, 0, 0);
+    m_recycleBinRect = D2D1::RectF(0, 0, 0, 0);
+
+    // Recycle Bin widget (Far Left, before Start/Explorer)
+    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 2) {
+        DrawRecycleBinWidget(lx, false, h);
+    }
 
     if (cfg.taskbarShowStart) {
         m_leftBtns[0] = D2D1::RectF(lx, btnY, lx + btnSz, btnY + btnSz);
-        m_d2d.FillRoundRect(m_leftBtns[0], 8.0f, m_hoverLeftBtn == 0 ? Theme::AccentHover : Theme::Accent);
-        m_d2d.DrawTextStr(L"\uE80F", m_leftBtns[0], m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        float t = m_animLeftBtn[0];
+        ScopedHoverTransform tx(rt, m_leftBtns[0], t, 1.06f, 1.6f);
+        m_d2d.FillRoundRect(m_leftBtns[0], 8.0f, LerpColor(Theme::Accent, Theme::AccentHover, t));
+        {
+            ScopedHoverTransform icTx(rt, m_leftBtns[0], t, 1.05f, 0.8f);
+            m_d2d.DrawTextStr(L"\uE80F", m_leftBtns[0], m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
         lx += btnSz + 6.0f;
     }
     if (cfg.taskbarShowExplorer) {
         m_leftBtns[1] = D2D1::RectF(lx, btnY, lx + btnSz, btnY + btnSz);
-        if (m_hoverLeftBtn == 1) m_d2d.FillRoundRect(m_leftBtns[1], 8.0f, Theme::BgHover);
-        m_d2d.DrawFolderGlyph(m_leftBtns[1].left + (btnSz - 18.0f) * 0.5f, m_leftBtns[1].top + (btnSz - 18.0f) * 0.5f, 18.0f, Theme::FolderColor);
+        float t = m_animLeftBtn[1];
+        ScopedHoverTransform tx(rt, m_leftBtns[1], t, 1.06f, 1.6f);
+        if (t > 0.001f) m_d2d.FillRoundRect(m_leftBtns[1], 8.0f, WithAlpha(Theme::BgHover, t));
+        {
+            ScopedHoverTransform icTx(rt, m_leftBtns[1], t, 1.06f, 1.0f);
+            m_d2d.DrawFolderGlyph(m_leftBtns[1].left + (btnSz - 18.0f) * 0.5f, m_leftBtns[1].top + (btnSz - 18.0f) * 0.5f, 18.0f, Theme::FolderColor);
+        }
         lx += btnSz + 6.0f;
     }
     if (cfg.taskbarShowWeather) {
@@ -2720,8 +4039,13 @@ void CustomTaskbar::Paint() {
         float wW = 8.0f + wIconSz + 5.0f + tempTextW + 8.0f;
         m_weatherRect = D2D1::RectF(lx, wY, lx + wW, wY + wH);
 
-        if (m_hoverWeather || WeatherPopup::Instance().IsVisible()) {
+        float t = m_animWeather;
+        bool weatherPopOpen = WeatherPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_weatherRect, t, 1.03f, 1.5f);
+        if (weatherPopOpen) {
             m_d2d.FillRoundRect(m_weatherRect, 7.0f, Theme::BgHover);
+        } else if (t > 0.001f) {
+            m_d2d.FillRoundRect(m_weatherRect, 7.0f, WithAlpha(Theme::BgHover, t));
         }
 
         D2D1_RECT_F icR = D2D1::RectF(
@@ -2741,13 +4065,57 @@ void CustomTaskbar::Paint() {
     }
     if (cfg.taskbarShowAiLimits) {
         AiLimitsData ai = AiLimitsService::Instance().GetData();
+        int gemPct = AiLimitsService::GetDisplayRemainingPct(ai.gemini, cfg.taskbarAiLimitsWindowMode);
+        int gptPct = AiLimitsService::GetDisplayRemainingPct(ai.gpt, cfg.taskbarAiLimitsWindowMode);
+        float pillH = std::min(h - 6.0f, 30.0f);
+        float pillY = (h - pillH) * 0.5f;
+
+        if (cfg.taskbarAiLimitsDisplayMode == 1) {
+            // Circular Ring mode: two crisp rings with Antigravity (Gemini) & Codex (GPT) icons inside
+            float ringR = std::min(10.5f, (pillH - 4.0f) * 0.5f);
+            float ringDiam = ringR * 2.0f;
+            float ringGap = 8.0f;
+            float pillW = 8.0f + ringDiam + ringGap + ringDiam + 8.0f;
+            m_aiLimitsRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
+
+            float t = m_animAiLimits;
+            bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
+            ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
+            if (aiPopOpen) {
+                m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
+            } else if (t > 0.001f) {
+                m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
+            }
+
+            float cy = (m_aiLimitsRect.top + m_aiLimitsRect.bottom) * 0.5f;
+            float innerIc = std::max(9.0f, ringR * 1.05f);
+            D2D1_COLOR_F trackCol = WithAlpha(Theme::BorderSubtle, 0.9f);
+
+            // Gemini (Antigravity) ring
+            float cx1 = m_aiLimitsRect.left + 8.0f + ringR;
+            float gemFrac = (ai.gemini.available && gemPct >= 0)
+                ? (std::clamp(gemPct, 0, 100) / 100.0f) : 0.0f;
+            D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
+            m_d2d.DrawCircularRing(cx1, cy, ringR, 2.2f, gemFrac, trackCol, gemCol);
+            AiLimitsService::DrawGeminiIcon(m_d2d, D2D1::RectF(cx1 - innerIc * 0.5f, cy - innerIc * 0.5f, cx1 + innerIc * 0.5f, cy + innerIc * 0.5f));
+
+            // GPT (Codex) ring
+            float cx2 = cx1 + ringDiam + ringGap;
+            float gptFrac = (ai.gpt.available && gptPct >= 0)
+                ? (std::clamp(gptPct, 0, 100) / 100.0f) : 0.0f;
+            D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
+            m_d2d.DrawCircularRing(cx2, cy, ringR, 2.2f, gptFrac, trackCol, gptCol);
+            AiLimitsService::DrawGptIcon(m_d2d, D2D1::RectF(cx2 - innerIc * 0.5f, cy - innerIc * 0.5f, cx2 + innerIc * 0.5f, cy + innerIc * 0.5f));
+
+            lx += pillW + 6.0f;
+        } else {
         wchar_t gemBuf[16] = L"--";
         wchar_t gptBuf[16] = L"--";
-        if (ai.gemini.available && ai.gemini.summaryRemainingPct >= 0) {
-            swprintf_s(gemBuf, L"%d%%", ai.gemini.summaryRemainingPct);
+        if (ai.gemini.available && gemPct >= 0) {
+            swprintf_s(gemBuf, L"%d%%", gemPct);
         }
-        if (ai.gpt.available && ai.gpt.summaryRemainingPct >= 0) {
-            swprintf_s(gptBuf, L"%d%%", ai.gpt.summaryRemainingPct);
+        if (ai.gpt.available && gptPct >= 0) {
+            swprintf_s(gptBuf, L"%d%%", gptPct);
         }
 
         auto measureChipTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
@@ -2767,13 +4135,16 @@ void CustomTaskbar::Paint() {
         float gptTextW = measureChipTextW(gptBuf, m_d2d.FontSmall());
         float icSz = std::min(14.0f, h - 18.0f);
         if (icSz < 11.0f) icSz = 11.0f;
-        float pillH = std::min(h - 6.0f, 30.0f);
-        float pillY = (h - pillH) * 0.5f;
         float pillW = 8.0f + icSz + 4.0f + gemTextW + 10.0f + icSz + 4.0f + gptTextW + 8.0f;
         m_aiLimitsRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
 
-        if (m_hoverAiLimits || AiLimitsPopup::Instance().IsVisible()) {
+        float t = m_animAiLimits;
+        bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
+        if (aiPopOpen) {
             m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
+        } else if (t > 0.001f) {
+            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
         }
 
         float curX = m_aiLimitsRect.left + 8.0f;
@@ -2782,7 +4153,7 @@ void CustomTaskbar::Paint() {
         AiLimitsService::DrawGeminiIcon(m_d2d, gemIcR);
         curX = gemIcR.right + 4.0f;
 
-        D2D1_COLOR_F gemCol = ai.gemini.available ? AiLimitsService::ColorForRemainingPct(ai.gemini.summaryRemainingPct) : Theme::TextMuted;
+        D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
         m_d2d.DrawTextStr(gemBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gemTextW + 2.0f, m_aiLimitsRect.bottom),
                           m_d2d.FontSmall(), gemCol, DWRITE_TEXT_ALIGNMENT_LEADING);
         curX += gemTextW + 5.0f;
@@ -2795,15 +4166,127 @@ void CustomTaskbar::Paint() {
         AiLimitsService::DrawGptIcon(m_d2d, gptIcR);
         curX = gptIcR.right + 4.0f;
 
-        D2D1_COLOR_F gptCol = ai.gpt.available ? AiLimitsService::ColorForRemainingPct(ai.gpt.summaryRemainingPct) : Theme::TextMuted;
+        D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
         m_d2d.DrawTextStr(gptBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gptTextW + 2.0f, m_aiLimitsRect.bottom),
                           m_d2d.FontSmall(), gptCol, DWRITE_TEXT_ALIGNMENT_LEADING);
 
         lx += pillW + 6.0f;
+        }
+    }
+
+    // Active Media (Now Playing) widget on bottom-left
+    if (cfg.taskbarShowMedia && (m_mediaInfo.hasMedia || !cfg.taskbarMediaHideWhenIdle)) {
+        std::wstring mediaText;
+        if (m_mediaInfo.hasMedia && !m_mediaInfo.title.empty()) {
+            mediaText = m_mediaInfo.title;
+            if (cfg.taskbarMediaShowArtist && !m_mediaInfo.artist.empty()) {
+                std::wstring lowT = m_mediaInfo.title;
+                std::wstring lowA = m_mediaInfo.artist;
+                for (auto& c : lowT) c = static_cast<wchar_t>(towlower(c));
+                for (auto& c : lowA) c = static_cast<wchar_t>(towlower(c));
+                if (lowT.find(lowA) == std::wstring::npos) {
+                    mediaText += L" - " + m_mediaInfo.artist;
+                }
+            }
+        } else {
+            mediaText = Loc(L"No Active Media", L"Aktif Parça Yok");
+        }
+
+        float textW = 64.0f;
+        if (D2DRenderer::WriteFactory() && m_d2d.FontSmall()) {
+            ComPtr<IDWriteTextLayout> tl;
+            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                    mediaText.c_str(), static_cast<UINT32>(mediaText.size()), m_d2d.FontSmall(), 400.0f, 36.0f, &tl)) && tl) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                    textW = std::ceil(tm.widthIncludingTrailingWhitespace);
+                }
+            }
+        }
+
+        float pillH = std::min(h - 6.0f, 30.0f);
+        float pillY = (h - pillH) * 0.5f;
+        float artSz = std::min(20.0f, pillH - 6.0f);
+        float maxPillW = static_cast<float>(std::clamp(cfg.taskbarMediaMaxWidth, 110, 340));
+        float desiredW = 8.0f + artSz + 6.0f + textW + 10.0f;
+        float pillW = std::clamp(desiredW, 96.0f, maxPillW);
+        m_mediaRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
+
+        float t = m_animMedia;
+        bool mediaPopOpen = MediaPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_mediaRect, t, 1.03f, 1.5f);
+        if (mediaPopOpen) {
+            m_d2d.FillRoundRect(m_mediaRect, 7.0f, Theme::BgHover);
+        } else if (t > 0.001f) {
+            m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgHover, t));
+        } else if (m_mediaInfo.hasMedia) {
+            m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
+        }
+
+        D2D1_RECT_F artR = D2D1::RectF(
+            m_mediaRect.left + 6.0f,
+            (m_mediaRect.top + m_mediaRect.bottom - artSz) * 0.5f,
+            m_mediaRect.left + 6.0f + artSz,
+            (m_mediaRect.top + m_mediaRect.bottom + artSz) * 0.5f);
+
+        bool drewCover = false;
+        if (cfg.taskbarMediaShowArt && m_mediaInfo.hasMedia) {
+            EnsureMediaCoverBitmap();
+            if (m_mediaCoverBmp) {
+                D2D1_SIZE_F bmpSz = m_mediaCoverBmp->GetSize();
+                if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
+                    float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
+                    float dw = bmpSz.width * sc;
+                    float dh = bmpSz.height * sc;
+                    float ox = artR.left + (artSz - dw) * 0.5f;
+                    float oy = artR.top + (artSz - dh) * 0.5f;
+                    ComPtr<ID2D1BitmapBrush> bmpBrush;
+                    D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
+                        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    if (SUCCEEDED(rt->CreateBitmapBrush(m_mediaCoverBmp.Get(), bp, &bmpBrush)) && bmpBrush) {
+                        bmpBrush->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(ox, oy));
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(artR, 4.0f, 4.0f), bmpBrush.Get());
+                        drewCover = true;
+                    }
+                }
+            }
+        }
+        if (!drewCover) {
+            D2D1_COLOR_F iconCol = (m_mediaInfo.hasMedia && m_mediaInfo.isPlaying)
+                ? Theme::AccentHover
+                : (m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted);
+            m_d2d.DrawTextStr(L"\uE8D6", artR, m_d2d.FontIcon(), iconCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        D2D1_RECT_F txtR = D2D1::RectF(artR.right + 6.0f, m_mediaRect.top, m_mediaRect.right - 8.0f, m_mediaRect.bottom);
+        D2D1_COLOR_F txtCol = m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted;
+        m_d2d.DrawTextStr(mediaText, txtR, m_d2d.FontSmall(), txtCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        lx += pillW + 6.0f;
+    }
+
+    // Connected Device Batteries widget (if positioned on Left)
+    if (cfg.taskbarShowBattery && cfg.taskbarBatteryPosition == 0) {
+        DrawBatteryWidget(lx, false, h);
+    }
+
+    // Speed Test widget (if positioned on Left)
+    if (cfg.taskbarShowSpeedTest && cfg.taskbarSpeedTestPosition == 0) {
+        DrawSpeedTestWidget(lx, false, h);
+    }
+
+    // Recycle Bin widget (Left, after Widgets)
+    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 3) {
+        DrawRecycleBinWidget(lx, false, h);
     }
 
     // 2. RIGHT ZONE (Clock on far right, Gray Tray Icons to the left of Clock)
     float rx = sz.width - 10.0f;
+
+    // Recycle Bin widget (Far Right, at right edge)
+    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 1) {
+        DrawRecycleBinWidget(rx, true, h);
+    }
     m_clockRect = D2D1::RectF(0, 0, 0, 0);
     m_notifBadgeRect = D2D1::RectF(0, 0, 0, 0);
     int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
@@ -2833,32 +4316,40 @@ void CustomTaskbar::Paint() {
         float badgeExtra = showBadge ? 22.0f : 0.0f;
         float clockW = (textW > 1.0f ? std::ceil(textW) : 56.0f) + 12.0f + badgeExtra;
         m_clockRect = D2D1::RectF(rx - clockW, 4.0f, rx, h - 4.0f);
-        if (m_hoverClock) m_d2d.FillRoundRect(m_clockRect, 7.0f, Theme::BgHover);
+        {
+            float t = m_animClock;
+            ScopedHoverTransform tx(rt, m_clockRect, t, 1.03f, 1.5f);
+            if (t > 0.001f) m_d2d.FillRoundRect(m_clockRect, 7.0f, WithAlpha(Theme::BgHover, t));
 
-        m_d2d.DrawTextStr(timeBuf, D2D1::RectF(m_clockRect.left, m_clockRect.top + 1.0f, m_clockRect.right - 6.0f, h * 0.52f),
-                          m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
-        m_d2d.DrawTextStr(dateBuf, D2D1::RectF(m_clockRect.left, h * 0.48f, m_clockRect.right - 6.0f, m_clockRect.bottom - 1.0f),
-                          m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            m_d2d.DrawTextStr(timeBuf, D2D1::RectF(m_clockRect.left, m_clockRect.top + 1.0f, m_clockRect.right - 6.0f, h * 0.52f),
+                              m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            m_d2d.DrawTextStr(dateBuf, D2D1::RectF(m_clockRect.left, h * 0.48f, m_clockRect.right - 6.0f, m_clockRect.bottom - 1.0f),
+                              m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
-        if (showBadge) {
-            std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
-            D2D1_RECT_F badgeR = D2D1::RectF(m_clockRect.left + 4.0f, m_clockRect.top + 4.0f,
-                                             m_clockRect.left + 22.0f, m_clockRect.top + 20.0f);
-            m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
-            m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (showBadge) {
+                std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
+                D2D1_RECT_F badgeR = D2D1::RectF(m_clockRect.left + 4.0f, m_clockRect.top + 4.0f,
+                                                 m_clockRect.left + 22.0f, m_clockRect.top + 20.0f);
+                m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
+                m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
         }
         rx -= (clockW + 4.0f);
     } else if (showBadge) {
         std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
         float bw = 26.0f;
         m_notifBadgeRect = D2D1::RectF(rx - bw, (h - 26.0f) * 0.5f, rx, (h + 26.0f) * 0.5f);
-        if (m_hoverNotifBadge) m_d2d.FillRoundRect(m_notifBadgeRect, 6.0f, Theme::BgHover);
-        D2D1_RECT_F badgeR = D2D1::RectF(m_notifBadgeRect.left + 4.0f, m_notifBadgeRect.top + 5.0f,
-                                         m_notifBadgeRect.right - 4.0f, m_notifBadgeRect.bottom - 5.0f);
-        m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
-        m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
-                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        {
+            float t = m_animNotifBadge;
+            ScopedHoverTransform tx(rt, m_notifBadgeRect, t, 1.08f, 2.0f);
+            if (t > 0.001f) m_d2d.FillRoundRect(m_notifBadgeRect, 6.0f, WithAlpha(Theme::BgHover, t));
+            D2D1_RECT_F badgeR = D2D1::RectF(m_notifBadgeRect.left + 4.0f, m_notifBadgeRect.top + 5.0f,
+                                             m_notifBadgeRect.right - 4.0f, m_notifBadgeRect.bottom - 5.0f);
+            m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
+            m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
         rx -= (bw + 4.0f);
     }
 
@@ -2871,10 +4362,21 @@ void CustomTaskbar::Paint() {
             cfg.taskbarShowDisplay,
             cfg.taskbarShowSettings
         };
+        const bool isHeadphone =
+            m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headphones ||
+            m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset;
         const wchar_t* volGlyph = L"\uE767";
-        if (m_cachedMuted || m_cachedVolPct <= 0) volGlyph = L"\uE74F";
-        else if (m_cachedVolPct < 33) volGlyph = L"\uE993";
-        else if (m_cachedVolPct < 66) volGlyph = L"\uE994";
+        if (isHeadphone) {
+            volGlyph = (m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset)
+                ? L"\uE95B"
+                : L"\uE7F6";
+        } else if (m_cachedMuted || m_cachedVolPct <= 0) {
+            volGlyph = L"\uE74F";
+        } else if (m_cachedVolPct < 33) {
+            volGlyph = L"\uE993";
+        } else if (m_cachedVolPct < 66) {
+            volGlyph = L"\uE994";
+        }
 
         bool anyStatusBtn = false;
         for (int i = 2; i >= 0; --i) {
@@ -2882,18 +4384,29 @@ void CustomTaskbar::Paint() {
             anyStatusBtn = true;
             float tw = 30.0f;
             m_trayBtns[i] = D2D1::RectF(rx - tw, (h - 30.0f) * 0.5f, rx, (h + 30.0f) * 0.5f);
-            if (m_hoverTrayIdx == i) m_d2d.FillRoundRect(m_trayBtns[i], 6.0f, Theme::BgHover);
+            float t = m_animTrayBtn[i];
+            ScopedHoverTransform tx(rt, m_trayBtns[i], t, 1.08f, 2.0f);
+            if (t > 0.001f) m_d2d.FillRoundRect(m_trayBtns[i], 6.0f, WithAlpha(Theme::BgHover, t));
 
             if (i == 0) {
                 D2D1_COLOR_F col = m_cachedMuted ? Theme::Danger
-                                                 : (m_hoverTrayIdx == 0 ? Theme::TextPrimary : Theme::TextSecondary);
+                                                 : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
                 m_d2d.DrawTextStr(volGlyph, m_trayBtns[i], m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+                if (isHeadphone && (m_cachedMuted || m_cachedVolPct <= 0)) {
+                    float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
+                    float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
+                    D2D1_COLOR_F slashCol = m_cachedMuted ? Theme::Danger : Theme::TextMuted;
+                    rt->DrawLine(D2D1::Point2F(cx - 6.5f, cy + 6.5f),
+                                 D2D1::Point2F(cx + 6.5f, cy - 6.5f),
+                                 m_d2d.Brush(slashCol), 1.6f);
+                }
             } else if (i == 1) {
                 // Merged Monitor + Brightness icon: color brightness + mini brightness bar inside the monitor screen
                 float bf = static_cast<float>(std::clamp(m_cachedBriPct, 0, 100)) / 100.0f;
-                D2D1_COLOR_F monCol = Theme::TextSecondary;
-                if (m_hoverTrayIdx == 1 || bf >= 0.7f) monCol = Theme::TextPrimary;
-                else if (bf <= 0.1f) monCol = Theme::TextMuted;
+                D2D1_COLOR_F baseCol = Theme::TextSecondary;
+                if (bf >= 0.7f) baseCol = Theme::TextPrimary;
+                else if (bf <= 0.1f) baseCol = Theme::TextMuted;
+                D2D1_COLOR_F monCol = LerpColor(baseCol, Theme::TextPrimary, t);
 
                 m_d2d.DrawTextStr(L"\uE7F4", m_trayBtns[i], m_d2d.FontIcon(), monCol, DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -2912,10 +4425,16 @@ void CustomTaskbar::Paint() {
                 }
             } else {
                 m_d2d.DrawTextStr(L"\uE713", m_trayBtns[i], m_d2d.FontIcon(),
-                                  m_hoverTrayIdx == i ? Theme::TextPrimary : Theme::TextSecondary,
+                                  LerpColor(Theme::TextSecondary, Theme::TextPrimary, t),
                                   DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             rx -= (tw + 3.0f);
+        }
+
+        // Recycle Bin icon button (Right - Tray area, default position 0)
+        if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 0) {
+            anyStatusBtn = true;
+            DrawRecycleBinWidget(rx, true, h);
         }
 
         if (cfg.taskbarShowTrayIcons) {
@@ -2939,13 +4458,21 @@ void CustomTaskbar::Paint() {
             int i = promotedIndices[idxPos];
             float bw = 28.0f;
             m_trayApps[i].rect = D2D1::RectF(rx - bw, (h - 28.0f) * 0.5f, rx, (h + 28.0f) * 0.5f);
-            bool isDraggedSrc = !draggedTbKey.empty() && MakeTrayAppKey(m_trayApps[i]) == draggedTbKey;
-            if (m_hoverBgAppIdx == i && !m_dragActive) {
-                m_d2d.FillRoundRect(m_trayApps[i].rect, 6.0f, Theme::BgHover);
+            std::wstring trayKey = MakeTrayAppKey(m_trayApps[i]);
+            bool isDraggedSrc = !draggedTbKey.empty() && trayKey == draggedTbKey;
+            float t = 0.0f;
+            if (!m_dragActive) {
+                auto it = m_animTrayAppHover.find(trayKey);
+                if (it != m_animTrayAppHover.end()) t = it->second;
+            }
+            ScopedHoverTransform tx(rt, m_trayApps[i].rect, t, 1.08f, 2.0f);
+            if (t > 0.001f) {
+                m_d2d.FillRoundRect(m_trayApps[i].rect, 6.0f, WithAlpha(Theme::BgHover, t));
             }
             if (ID2D1Bitmap* bmp = GetOrCreateIconBitmap(m_trayApps[i].hIcon)) {
                 D2D1_RECT_F icR = D2D1::RectF(m_trayApps[i].rect.left + 5.0f, m_trayApps[i].rect.top + 5.0f,
                                               m_trayApps[i].rect.right - 5.0f, m_trayApps[i].rect.bottom - 5.0f);
+                ScopedHoverTransform icTx(rt, icR, t, 1.06f, 0.8f);
                 rt->DrawBitmap(bmp, icR, isDraggedSrc ? 0.35f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             }
             rx -= (bw + 3.0f);
@@ -2964,15 +4491,23 @@ void CustomTaskbar::Paint() {
         float chevW = 26.0f;
         m_chevronRect = D2D1::RectF(rx - chevW, (h - 28.0f) * 0.5f, rx, (h + 28.0f) * 0.5f);
         bool chevDropHighlight = m_dragActive && !m_dragFromOverflow && m_dragOverOverflow;
-        if (chevDropHighlight) {
-            m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::AccentSoft);
-            m_d2d.StrokeRoundRect(m_chevronRect, 6.0f, Theme::BorderAccent, 1.4f);
-        } else if (m_hoverChevron || IsOverflowVisible()) {
-            m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::BgHover);
+        {
+            float t = m_animChevron;
+            bool ovVis = IsOverflowVisible();
+            ScopedHoverTransform tx(rt, m_chevronRect, t, 1.08f, 2.0f);
+            if (chevDropHighlight) {
+                m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::AccentSoft);
+                m_d2d.StrokeRoundRect(m_chevronRect, 6.0f, Theme::BorderAccent, 1.4f);
+            } else if (ovVis) {
+                m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::BgHover);
+            } else if (t > 0.001f) {
+                m_d2d.FillRoundRect(m_chevronRect, 6.0f, WithAlpha(Theme::BgHover, t));
+            }
+            D2D1_COLOR_F chevCol = (chevDropHighlight || ovVis)
+                ? Theme::TextPrimary
+                : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
+            m_d2d.DrawTextStr(L"\uE70E", m_chevronRect, m_d2d.FontIcon(), chevCol, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
-        m_d2d.DrawTextStr(L"\uE70E", m_chevronRect, m_d2d.FontIcon(),
-                          (m_hoverChevron || chevDropHighlight || IsOverflowVisible()) ? Theme::TextPrimary : Theme::TextSecondary,
-                          DWRITE_TEXT_ALIGNMENT_CENTER);
         rx -= (chevW + 6.0f);
         }
     }
@@ -3021,18 +4556,121 @@ void CustomTaskbar::Paint() {
             float pillH = std::min(h - 10.0f, 26.0f);
             float pillY = (h - pillH) * 0.5f;
             m_statsRect = D2D1::RectF(rx - totalChipsW, pillY, rx, pillY + pillH);
-            m_d2d.FillRoundRect(m_statsRect, 6.0f, m_hoverStats ? Theme::BgHover : Theme::BgSurface);
-            m_d2d.StrokeRoundRect(m_statsRect, 6.0f, Theme::BorderSubtle, 1.0f);
+            {
+                float t = m_animStats;
+                ScopedHoverTransform tx(rt, m_statsRect, t, 1.03f, 1.5f);
+                m_d2d.FillRoundRect(m_statsRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t));
+                m_d2d.StrokeRoundRect(m_statsRect, 6.0f, Theme::BorderSubtle, 1.0f);
 
-            float sx = m_statsRect.left + 4.0f;
-            for (const auto& c : chips) {
-                D2D1_RECT_F cr = D2D1::RectF(sx, m_statsRect.top, sx + c.width, m_statsRect.bottom);
-                m_d2d.DrawTextStr(c.text, cr, m_d2d.FontSmall(), c.color, DWRITE_TEXT_ALIGNMENT_CENTER);
-                sx += c.width + 4.0f;
+                float sx = m_statsRect.left + 4.0f;
+                for (const auto& c : chips) {
+                    D2D1_RECT_F cr = D2D1::RectF(sx, m_statsRect.top, sx + c.width, m_statsRect.bottom);
+                    m_d2d.DrawTextStr(c.text, cr, m_d2d.FontSmall(), c.color, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    sx += c.width + 4.0f;
+                }
             }
             rx -= (totalChipsW + 8.0f);
         }
     }
+
+    // 2C. DRIVES & REMAINING SPACE WIDGET
+    m_drivesRect = D2D1::RectF(0, 0, 0, 0);
+    for (auto& d : m_drives) d.rect = D2D1::RectF(0, 0, 0, 0);
+    if (cfg.taskbarShowDrives && !m_drives.empty()) {
+        auto fmtFreeCompact = [](uint64_t bytes) -> std::wstring {
+            constexpr double kGB = 1024.0 * 1024.0 * 1024.0;
+            constexpr double kTB = kGB * 1024.0;
+            constexpr double kMB = 1024.0 * 1024.0;
+            wchar_t buf[32];
+            if (bytes >= static_cast<uint64_t>(kTB)) {
+                swprintf_s(buf, L"%.1f TB", static_cast<double>(bytes) / kTB);
+            } else if (bytes >= static_cast<uint64_t>(kGB * 100.0)) {
+                swprintf_s(buf, L"%.0f GB", static_cast<double>(bytes) / kGB);
+            } else if (bytes >= static_cast<uint64_t>(kGB)) {
+                swprintf_s(buf, L"%.1f GB", static_cast<double>(bytes) / kGB);
+            } else {
+                swprintf_s(buf, L"%.0f MB", static_cast<double>(bytes) / kMB);
+            }
+            return buf;
+        };
+
+        struct DriveRenderItem {
+            size_t idx;
+            std::wstring text;
+            float width;
+        };
+        std::vector<DriveRenderItem> items;
+        items.reserve(m_drives.size());
+        float totalDrivesW = 8.0f;
+        for (size_t i = 0; i < m_drives.size() && i < 6; ++i) {
+            std::wstring txt = std::wstring(1, m_drives[i].letter) + L": " + fmtFreeCompact(m_drives[i].freeBytes);
+            float cw = std::max(58.0f, static_cast<float>(txt.size()) * 6.8f + 12.0f);
+            items.push_back({i, std::move(txt), cw});
+            totalDrivesW += cw + (i > 0 ? 4.0f : 0.0f);
+        }
+
+        if (!items.empty()) {
+            float pillH = std::min(h - 10.0f, 26.0f);
+            float pillY = (h - pillH) * 0.5f;
+            m_drivesRect = D2D1::RectF(rx - totalDrivesW, pillY, rx, pillY + pillH);
+            {
+                float t = m_animDrives;
+                ScopedHoverTransform tx(rt, m_drivesRect, t, 1.02f, 1.2f);
+                m_d2d.FillRoundRect(m_drivesRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t * 0.55f));
+                m_d2d.StrokeRoundRect(m_drivesRect, 6.0f, Theme::BorderSubtle, 1.0f);
+
+                float dx = m_drivesRect.left + 4.0f;
+                for (const auto& item : items) {
+                    auto& drv = m_drives[item.idx];
+                    D2D1_RECT_F cr = D2D1::RectF(dx, m_drivesRect.top, dx + item.width, m_drivesRect.bottom);
+                    drv.rect = cr;
+
+                    bool isHov = (m_hoverDriveIdx == static_cast<int>(item.idx));
+                    if (isHov) {
+                        D2D1_RECT_F hr = D2D1::RectF(cr.left + 1.0f, cr.top + 2.0f, cr.right - 1.0f, cr.bottom - 2.0f);
+                        m_d2d.FillRoundRect(hr, 4.0f, Theme::BgHover);
+                    }
+
+                    D2D1_COLOR_F col = Theme::TextPrimary;
+                    D2D1_COLOR_F barCol = Theme::Accent;
+                    if (drv.usedPct >= 90) {
+                        col = Theme::Danger;
+                        barCol = Theme::Danger;
+                    } else if (drv.usedPct >= 80) {
+                        col = Theme::Warning;
+                        barCol = Theme::Warning;
+                    }
+
+                    D2D1_RECT_F textR = D2D1::RectF(cr.left, cr.top - 1.5f, cr.right, cr.bottom - 3.0f);
+                    m_d2d.DrawTextStr(item.text, textR, m_d2d.FontSmall(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                    // Subtle usage bar under each drive chip
+                    float barL = cr.left + 6.0f;
+                    float barR = cr.right - 6.0f;
+                    float barW = std::max(4.0f, barR - barL);
+                    float barT = cr.bottom - 4.0f;
+                    float barB = barT + 2.0f;
+                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barR, barB), 1.0f, Theme::BgSelected);
+                    float fw = std::max(2.0f, barW * (static_cast<float>(drv.usedPct) / 100.0f));
+                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fw, barB), 1.0f, barCol);
+
+                    dx += item.width + 4.0f;
+                }
+            }
+            rx -= (totalDrivesW + 8.0f);
+        }
+    }
+
+    // Connected Device Batteries widget (if positioned on Right)
+    if (cfg.taskbarShowBattery && cfg.taskbarBatteryPosition != 0) {
+        DrawBatteryWidget(rx, true, h);
+    }
+
+    // Speed Test widget (if positioned on Right)
+    if (cfg.taskbarShowSpeedTest && cfg.taskbarSpeedTestPosition != 0) {
+        DrawSpeedTestWidget(rx, true, h);
+    }
+
     m_barWidthDip = sz.width;
     m_rightZoneStartX = rx - 6.0f;
 
@@ -3040,8 +4678,9 @@ void CustomTaskbar::Paint() {
     float appsLeftX = sz.width * 0.5f;
     float appsRightX = sz.width * 0.5f;
     if (!m_apps.empty()) {
-        float itemW = btnSz + 4.0f;
-        float gap = 6.0f;
+        const bool useStateIndicators = cfg.taskbarStateIndicators;
+        float itemW = useStateIndicators ? (btnSz + 8.0f) : (btnSz + 4.0f);
+        float gap = useStateIndicators ? 4.0f : 6.0f;
         float totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
         float maxAvail = std::max(60.0f, (m_rightZoneStartX - 10.0f) - (lx + 10.0f));
         if (totalW > maxAvail) {
@@ -3057,33 +4696,61 @@ void CustomTaskbar::Paint() {
             auto& app = m_apps[i];
             app.rect = D2D1::RectF(cx, btnY, cx + itemW, btnY + btnSz);
 
-            if (app.isActive) {
-                m_d2d.FillRoundRect(app.rect, 8.0f, Theme::BgElevated);
-                m_d2d.StrokeRoundRect(app.rect, 8.0f, Theme::BorderSubtle, 1.0f);
-            } else if (i == m_hoverAppIdx) {
-                m_d2d.FillRoundRect(app.rect, 8.0f, Theme::BgHover);
+            float t = 0.0f;
+            auto itAnim = m_animAppHover.find(app.hwnd);
+            if (itAnim != m_animAppHover.end()) t = itAnim->second;
+
+            {
+                ScopedHoverTransform bgTx(rt, app.rect, t, 1.05f, 1.2f);
+                if (useStateIndicators) {
+                    // Clean subtle hover/active fill without colliding with the state indicator frame
+                    if (app.isActive) {
+                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgElevated, 0.55f + 0.35f * t));
+                    } else if (t > 0.001f) {
+                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t * 0.75f));
+                    }
+                } else {
+                    if (app.isActive) {
+                        m_d2d.FillRoundRect(app.rect, 8.0f, LerpColor(Theme::BgElevated, Theme::BgHover, t * 0.45f));
+                        m_d2d.StrokeRoundRect(app.rect, 8.0f, Theme::BorderSubtle, 1.0f);
+                    } else if (t > 0.001f) {
+                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t));
+                    }
+                }
+
+                // Draw real app icon bitmap (or crisp fallback glyph) with extra subtle lift & scale
+                ID2D1Bitmap* bmp = GetOrCreateIconBitmap(app.hIcon);
+                float drawIc = useStateIndicators
+                    ? std::min(iconSz, std::max(14.0f, btnSz - 10.0f))
+                    : std::min(iconSz, btnSz - 8.0f);
+                float iconOffsetY = useStateIndicators ? 0.0f : -1.0f;
+                D2D1_RECT_F icR = D2D1::RectF(
+                    (app.rect.left + app.rect.right - drawIc) * 0.5f,
+                    (app.rect.top + app.rect.bottom - drawIc) * 0.5f + iconOffsetY,
+                    (app.rect.left + app.rect.right + drawIc) * 0.5f,
+                    (app.rect.top + app.rect.bottom + drawIc) * 0.5f + iconOffsetY);
+
+                ScopedHoverTransform icTx(rt, icR, t, 1.08f, 1.3f);
+                float iconOpacity = (useStateIndicators && app.windowState == AppWindowState::OffScreen) ? 0.55f : 1.0f;
+                if (bmp) {
+                    rt->DrawBitmap(bmp, icR, iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    m_d2d.DrawTextStr(L"\uE737", app.rect, m_d2d.FontIcon(),
+                                      WithAlpha(Theme::TextPrimary, iconOpacity), DWRITE_TEXT_ALIGNMENT_CENTER);
+                }
+
+                if (useStateIndicators) {
+                    DrawAppStateIndicator(rt, app, t);
+                }
             }
 
-            // Draw real app icon bitmap (or crisp fallback glyph)
-            ID2D1Bitmap* bmp = GetOrCreateIconBitmap(app.hIcon);
-            float drawIc = std::min(iconSz, btnSz - 8.0f);
-            D2D1_RECT_F icR = D2D1::RectF(
-                (app.rect.left + app.rect.right - drawIc) * 0.5f,
-                (app.rect.top + app.rect.bottom - drawIc) * 0.5f - 1.0f,
-                (app.rect.left + app.rect.right + drawIc) * 0.5f,
-                (app.rect.top + app.rect.bottom + drawIc) * 0.5f - 1.0f);
-
-            if (bmp) {
-                rt->DrawBitmap(bmp, icR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            } else {
-                m_d2d.DrawTextStr(L"\uE737", app.rect, m_d2d.FontIcon(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (!useStateIndicators) {
+                // Classic active / open indicator pill at bottom
+                float pillW = app.isActive ? 16.0f : (6.0f + 4.0f * t);
+                float px = (app.rect.left + app.rect.right - pillW) * 0.5f;
+                m_d2d.FillRoundRect(D2D1::RectF(px, h - 4.0f, px + pillW, h - 1.5f), 1.2f,
+                                    app.isActive ? Theme::AccentHover : LerpColor(Theme::TextMuted, Theme::AccentHover, t * 0.6f));
             }
-
-            // Active / Open indicator pill at bottom
-            float pillW = app.isActive ? 16.0f : 6.0f;
-            float px = (app.rect.left + app.rect.right - pillW) * 0.5f;
-            m_d2d.FillRoundRect(D2D1::RectF(px, h - 4.0f, px + pillW, h - 1.5f), 1.2f,
-                                app.isActive ? Theme::AccentHover : Theme::TextMuted);
 
             cx += itemW + gap;
         }
@@ -3131,6 +4798,408 @@ RECT CustomTaskbar::GetAiLimitsAnchorScreenRect() const {
     return rc;
 }
 
+RECT CustomTaskbar::GetMediaAnchorScreenRect() const {
+    RECT rc{};
+    if (!m_hwnd) return rc;
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    rc.left   = wr.left + WinUtils::Scale(static_cast<int>(m_mediaRect.left), scale);
+    rc.top    = wr.top  + WinUtils::Scale(static_cast<int>(m_mediaRect.top), scale);
+    rc.right  = wr.left + WinUtils::Scale(static_cast<int>(m_mediaRect.right), scale);
+    rc.bottom = wr.top  + WinUtils::Scale(static_cast<int>(m_mediaRect.bottom), scale);
+    return rc;
+}
+
+RECT CustomTaskbar::GetBatteryAnchorScreenRect() const {
+    RECT rc{};
+    if (!m_hwnd) return rc;
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    rc.left   = wr.left + WinUtils::Scale(static_cast<int>(m_batteryRect.left), scale);
+    rc.top    = wr.top  + WinUtils::Scale(static_cast<int>(m_batteryRect.top), scale);
+    rc.right  = wr.left + WinUtils::Scale(static_cast<int>(m_batteryRect.right), scale);
+    rc.bottom = wr.top  + WinUtils::Scale(static_cast<int>(m_batteryRect.bottom), scale);
+    return rc;
+}
+
+RECT CustomTaskbar::GetSpeedTestAnchorScreenRect() const {
+    RECT rc{};
+    if (!m_hwnd) return rc;
+    RECT wr{};
+    GetWindowRect(m_hwnd, &wr);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    rc.left   = wr.left + WinUtils::Scale(static_cast<int>(m_speedTestRect.left), scale);
+    rc.top    = wr.top  + WinUtils::Scale(static_cast<int>(m_speedTestRect.top), scale);
+    rc.right  = wr.left + WinUtils::Scale(static_cast<int>(m_speedTestRect.right), scale);
+    rc.bottom = wr.top  + WinUtils::Scale(static_cast<int>(m_speedTestRect.bottom), scale);
+    return rc;
+}
+
+void CustomTaskbar::DrawSpeedTestWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    SpeedTestData st = SpeedTestService::Instance().GetData();
+    const D2D1_COLOR_F colDown = D2D1::ColorF(0.22f, 0.74f, 0.97f, 1.0f);
+    const D2D1_COLOR_F colUp   = D2D1::ColorF(0.20f, 0.83f, 0.60f, 1.0f);
+    const D2D1_COLOR_F colPing = D2D1::ColorF(0.98f, 0.75f, 0.14f, 1.0f);
+
+    std::wstring label;
+    D2D1_COLOR_F arcCol = Theme::TextSecondary;
+    D2D1_COLOR_F txtCol = Theme::TextSecondary;
+    float needleFrac = 0.35f;
+
+    if (st.running) {
+        if (st.phase == SpeedTestPhase::Ping) {
+            label = (st.pingMs > 0.0) ? (std::to_wstring(static_cast<int>(std::lround(st.pingMs))) + L"ms") : L"Ping...";
+            arcCol = colPing;
+            txtCol = colPing;
+            needleFrac = 0.25f;
+        } else if (st.phase == SpeedTestPhase::Download) {
+            label = L"↓" + SpeedTestService::FormatSpeedCompact(st.liveMbps);
+            arcCol = colDown;
+            txtCol = colDown;
+            needleFrac = static_cast<float>(std::clamp(std::log10(1.0 + st.liveMbps) / std::log10(1001.0), 0.1, 1.0));
+        } else if (st.phase == SpeedTestPhase::Upload) {
+            label = L"↑" + SpeedTestService::FormatSpeedCompact(st.liveMbps);
+            arcCol = colUp;
+            txtCol = colUp;
+            needleFrac = static_cast<float>(std::clamp(std::log10(1.0 + st.liveMbps) / std::log10(1001.0), 0.1, 1.0));
+        } else {
+            label = L"...";
+            arcCol = Theme::AccentHover;
+            txtCol = Theme::AccentHover;
+        }
+    } else if (st.hasResult) {
+        label = L"↓" + SpeedTestService::FormatSpeedCompact(st.downloadMbps);
+        arcCol = colDown;
+        txtCol = Theme::TextPrimary;
+        needleFrac = static_cast<float>(std::clamp(std::log10(1.0 + st.downloadMbps) / std::log10(1001.0), 0.1, 1.0));
+    } else {
+        label = Loc(L"Speed", L"Hız");
+        arcCol = Theme::TextSecondary;
+        txtCol = Theme::TextSecondary;
+        needleFrac = 0.35f;
+    }
+
+    float textW = 34.0f;
+    if (D2DRenderer::WriteFactory() && m_d2d.FontSmall()) {
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                label.c_str(), static_cast<UINT32>(label.size()), m_d2d.FontSmall(), 120.0f, 36.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                textW = std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+
+    float pillH = std::min(h - 6.0f, 30.0f);
+    float pillY = (h - pillH) * 0.5f;
+    float icSz = std::min(16.0f, pillH - 8.0f);
+    if (icSz < 12.0f) icSz = 12.0f;
+    float pillW = 7.0f + icSz + 5.0f + textW + 7.0f;
+
+    m_speedTestRect = alignRight
+        ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+
+    float t = m_animSpeedTest;
+    bool popOpen = SpeedTestPopup::Instance().IsVisible();
+    ScopedHoverTransform tx(rt, m_speedTestRect, t, 1.03f, 1.5f);
+    if (popOpen) {
+        m_d2d.FillRoundRect(m_speedTestRect, 7.0f, Theme::BgHover);
+    } else if (t > 0.001f) {
+        m_d2d.FillRoundRect(m_speedTestRect, 7.0f, WithAlpha(Theme::BgHover, t));
+    } else if (st.running) {
+        m_d2d.FillRoundRect(m_speedTestRect, 7.0f, WithAlpha(Theme::BgSurface, 0.85f));
+    }
+
+    float icTop = (m_speedTestRect.top + m_speedTestRect.bottom - icSz) * 0.5f;
+    D2D1_RECT_F icR = D2D1::RectF(m_speedTestRect.left + 7.0f, icTop, m_speedTestRect.left + 7.0f + icSz, icTop + icSz);
+    SpeedTestService::DrawSpeedometerIcon(m_d2d, icR, arcCol, Theme::TextPrimary, needleFrac);
+
+    D2D1_RECT_F txtR = D2D1::RectF(icR.right + 5.0f, m_speedTestRect.top, m_speedTestRect.right - 5.0f, m_speedTestRect.bottom);
+    m_d2d.DrawTextStr(label, txtR, m_d2d.FontSmall(), txtCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (st.running) {
+        float barL = m_speedTestRect.left + 5.0f;
+        float barR = m_speedTestRect.right - 5.0f;
+        float barW = std::max(4.0f, barR - barL);
+        float barT = m_speedTestRect.bottom - 3.0f;
+        m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barR, barT + 2.0f), 1.0f, Theme::BgSelected);
+        m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + barW * std::clamp(st.progress, 0.05f, 1.0f), barT + 2.0f), 1.0f, arcCol);
+    }
+
+    if (alignRight) edgeX -= (pillW + 6.0f);
+    else edgeX += (pillW + 6.0f);
+}
+
+void CustomTaskbar::EnsureMediaCoverBitmap() {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+    if (m_mediaCoverTarget != rt) {
+        m_mediaCoverBmp.Reset();
+        m_mediaCoverTarget = rt;
+    }
+    if (!m_mediaCoverBmp && !m_mediaInfo.thumbnailBytes.empty()) {
+        m_mediaCoverBmp = m_d2d.CreateBitmapFromMemory(
+            m_mediaInfo.thumbnailBytes.data(),
+            m_mediaInfo.thumbnailBytes.size());
+    }
+}
+
+void CustomTaskbar::RefreshMediaWidgetState() {
+    m_mediaInfo = SystemMedia::GetActiveMediaInfo();
+    if (m_mediaInfo.thumbnailVersion != m_mediaCoverVersion) {
+        m_mediaCoverBmp.Reset();
+        m_mediaCoverTarget = nullptr;
+        m_mediaCoverVersion = m_mediaInfo.thumbnailVersion;
+    }
+}
+
+void CustomTaskbar::HandleDeviceBatteryUpdated() {
+    auto events = DeviceBatteryService::Instance().TakePendingEvents();
+    const auto& cfg = AppConfig::Instance();
+    if (cfg.taskbarDeviceConnectToast && !events.empty()) {
+        const auto& ev = events.back();
+        std::wstring title = ev.title;
+        std::wstring sub = ev.subtitle;
+        std::wstring iconGlyph = ev.iconGlyph;
+        if (ev.isBluetoothDevice) {
+            sub = DeviceBatteryService::EffectiveDeviceNameByKey(cfg, ev.key, ev.subtitle);
+            if (ev.connected && ev.hasBattery && ev.batteryPercent >= 0) {
+                sub += L" • " + std::to_wstring(ev.batteryPercent) + L"%";
+            }
+            iconGlyph = DeviceBatteryService::EffectiveDeviceIconByKey(cfg, ev.key, ev.category);
+        }
+        MediaFlyout::Instance().ShowToast(title, sub, iconGlyph);
+    }
+    if (m_hwnd && IsWindowVisible(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
+    DeviceBatteryPopup::Instance().Refresh();
+}
+
+void CustomTaskbar::DrawBatteryWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+    const auto& cfg = AppConfig::Instance();
+    auto devs = DeviceBatteryService::Instance().GetVisibleTaskbarDevices(cfg);
+    int mode = std::clamp(cfg.taskbarBatteryDisplayMode, 0, 5);
+    int maxShow = std::clamp(cfg.taskbarBatteryMaxVisible, 1, 5);
+
+    auto measureW = [](const std::wstring& txt, IDWriteTextFormat* fmt) -> float {
+        if (txt.empty() || !fmt || !D2DRenderer::WriteFactory()) return 0.0f;
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                txt.c_str(), static_cast<UINT32>(txt.size()), fmt, 200.0f, 36.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                return std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+        return static_cast<float>(txt.size()) * 7.0f;
+    };
+
+    float pillH = std::min(h - 6.0f, 28.0f);
+    float pillY = (h - pillH) * 0.5f;
+
+    // Fallback compact icon when no battery devices are currently visible
+    if (devs.empty()) {
+        float pillW = 30.0f;
+        m_batteryRect = alignRight
+            ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+            : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+        float t = m_animBattery;
+        bool popOpen = DeviceBatteryPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_batteryRect, t, 1.04f, 1.5f);
+        if (popOpen) m_d2d.FillRoundRect(m_batteryRect, 7.0f, Theme::BgHover);
+        else if (t > 0.001f) m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgHover, t));
+        m_d2d.DrawTextStr(L"\uE83F", m_batteryRect, m_d2d.FontIcon(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (alignRight) edgeX -= (pillW + 6.0f);
+        else edgeX += (pillW + 6.0f);
+        return;
+    }
+
+    // Mode 4: Compact summary (single chip: icon + lowest battery % + device count if > 1)
+    if (mode == 4) {
+        const ConnectedDeviceBattery* lowest = &devs[0];
+        for (const auto& d : devs) {
+            if (d.batteryPercent < lowest->batteryPercent) lowest = &d;
+        }
+        std::wstring txt = std::to_wstring(lowest->batteryPercent) + L"%";
+        if (devs.size() > 1) {
+            txt += L" (" + std::to_wstring(devs.size()) + L")";
+        }
+        float txtW = measureW(txt, m_d2d.FontSmall());
+        float pillW = 8.0f + 16.0f + 4.0f + txtW + 8.0f;
+        m_batteryRect = alignRight
+            ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+            : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+
+        float t = m_animBattery;
+        bool popOpen = DeviceBatteryPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_batteryRect, t, 1.03f, 1.5f);
+        if (popOpen) m_d2d.FillRoundRect(m_batteryRect, 7.0f, Theme::BgHover);
+        else if (t > 0.001f) m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgHover, t));
+        else m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
+
+        D2D1_COLOR_F col = DeviceBatteryService::BatteryColor(lowest->batteryPercent, lowest->isCharging);
+        m_d2d.DrawTextStr(DeviceBatteryService::EffectiveDeviceIcon(cfg, *lowest),
+                          D2D1::RectF(m_batteryRect.left + 6.0f, m_batteryRect.top, m_batteryRect.left + 24.0f, m_batteryRect.bottom),
+                          m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(txt, D2D1::RectF(m_batteryRect.left + 26.0f, m_batteryRect.top, m_batteryRect.right - 6.0f, m_batteryRect.bottom),
+                          m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+        if (alignRight) edgeX -= (pillW + 6.0f);
+        else edgeX += (pillW + 6.0f);
+        return;
+    }
+
+    // Mode 5: Circular Ring (each visible device rendered as a circular progress ring with icon inside)
+    if (mode == 5) {
+        size_t count = std::min<size_t>(devs.size(), static_cast<size_t>(maxShow));
+        float ringR = std::min(10.5f, (pillH - 4.0f) * 0.5f);
+        float ringDiam = ringR * 2.0f;
+        float ringGap = 7.0f;
+        float totalW = 12.0f + static_cast<float>(count) * ringDiam + static_cast<float>(count > 1 ? count - 1 : 0) * ringGap;
+
+        m_batteryRect = alignRight
+            ? D2D1::RectF(edgeX - totalW, pillY, edgeX, pillY + pillH)
+            : D2D1::RectF(edgeX, pillY, edgeX + totalW, pillY + pillH);
+
+        float t = m_animBattery;
+        bool popOpen = DeviceBatteryPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_batteryRect, t, 1.03f, 1.5f);
+        if (popOpen) m_d2d.FillRoundRect(m_batteryRect, 7.0f, Theme::BgHover);
+        else if (t > 0.001f) m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgHover, t));
+        else m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
+
+        float cy = (m_batteryRect.top + m_batteryRect.bottom) * 0.5f;
+        float cx = m_batteryRect.left + 6.0f + ringR;
+        D2D1_COLOR_F trackCol = WithAlpha(Theme::BorderSubtle, 0.9f);
+
+        for (size_t i = 0; i < count; ++i) {
+            const auto& d = devs[i];
+            D2D1_COLOR_F col = DeviceBatteryService::BatteryColor(d.batteryPercent, d.isCharging);
+            float frac = std::clamp(d.batteryPercent / 100.0f, 0.0f, 1.0f);
+            m_d2d.DrawCircularRing(cx, cy, ringR, 2.2f, frac, trackCol, col);
+
+            D2D1_RECT_F icR = D2D1::RectF(cx - ringR, cy - ringR, cx + ringR, cy + ringR);
+            m_d2d.DrawTextStr(DeviceBatteryService::EffectiveDeviceIcon(cfg, d), icR,
+                              m_d2d.FontIconMini(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            cx += ringDiam + ringGap;
+        }
+
+        if (alignRight) edgeX -= (totalW + 6.0f);
+        else edgeX += (totalW + 6.0f);
+        return;
+    }
+
+    // Modes 0..3: render up to maxShow devices in a single clean pill
+    size_t count = std::min<size_t>(devs.size(), static_cast<size_t>(maxShow));
+    struct EntryLayout {
+        std::wstring pctStr;
+        std::wstring shortName;
+        float itemW = 0.0f;
+        float nameW = 0.0f;
+        float pctW = 0.0f;
+    };
+    std::vector<EntryLayout> layouts(count);
+    float totalW = 12.0f; // left+right inner padding
+    for (size_t i = 0; i < count; ++i) {
+        auto& el = layouts[i];
+        el.pctStr = (devs[i].isCharging ? L"⚡" : L"") + std::to_wstring(devs[i].batteryPercent) + L"%";
+        el.pctW = measureW(el.pctStr, m_d2d.FontSmall());
+        if (mode == 0) {
+            // Icon + %
+            el.itemW = 18.0f + 3.0f + el.pctW;
+        } else if (mode == 1) {
+            // Icon + Name + %
+            el.shortName = DeviceBatteryService::EffectiveDeviceName(cfg, devs[i]);
+            if (el.shortName.size() > 14) el.shortName = el.shortName.substr(0, 13) + L"…";
+            el.nameW = std::min(78.0f, measureW(el.shortName, m_d2d.FontSmall()));
+            el.itemW = 18.0f + 4.0f + el.nameW + 5.0f + el.pctW;
+        } else if (mode == 2) {
+            // Icon + Battery Bar
+            el.itemW = 18.0f + 4.0f + 24.0f;
+        } else {
+            // % Only
+            el.itemW = el.pctW;
+        }
+        totalW += el.itemW;
+        if (i + 1 < count) totalW += 11.0f; // separator gap
+    }
+
+    m_batteryRect = alignRight
+        ? D2D1::RectF(edgeX - totalW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + totalW, pillY + pillH);
+
+    float t = m_animBattery;
+    bool popOpen = DeviceBatteryPopup::Instance().IsVisible();
+    ScopedHoverTransform tx(rt, m_batteryRect, t, 1.03f, 1.5f);
+    if (popOpen) {
+        m_d2d.FillRoundRect(m_batteryRect, 7.0f, Theme::BgHover);
+    } else if (t > 0.001f) {
+        m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgHover, t));
+    } else {
+        m_d2d.FillRoundRect(m_batteryRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
+    }
+
+    float curX = m_batteryRect.left + 6.0f;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& d = devs[i];
+        const auto& el = layouts[i];
+        D2D1_COLOR_F col = DeviceBatteryService::BatteryColor(d.batteryPercent, d.isCharging);
+
+        if (i > 0) {
+            m_d2d.DrawLine(curX + 4.0f, m_batteryRect.top + 7.0f, curX + 4.0f, m_batteryRect.bottom - 7.0f, Theme::BorderSubtle, 1.0f);
+            curX += 11.0f;
+        }
+
+        if (mode != 3) {
+            m_d2d.DrawTextStr(DeviceBatteryService::EffectiveDeviceIcon(cfg, d),
+                              D2D1::RectF(curX, m_batteryRect.top, curX + 18.0f, m_batteryRect.bottom),
+                              m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+            curX += 18.0f;
+        }
+
+        if (mode == 0) {
+            curX += 3.0f;
+            m_d2d.DrawTextStr(el.pctStr, D2D1::RectF(curX, m_batteryRect.top, curX + el.pctW + 2.0f, m_batteryRect.bottom),
+                              m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
+            curX += el.pctW;
+        } else if (mode == 1) {
+            curX += 4.0f;
+            m_d2d.DrawTextStr(el.shortName, D2D1::RectF(curX, m_batteryRect.top, curX + el.nameW + 2.0f, m_batteryRect.bottom),
+                              m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_LEADING);
+            curX += el.nameW + 5.0f;
+            m_d2d.DrawTextStr(el.pctStr, D2D1::RectF(curX, m_batteryRect.top, curX + el.pctW + 2.0f, m_batteryRect.bottom),
+                              m_d2d.FontSmall(), col, DWRITE_TEXT_ALIGNMENT_LEADING);
+            curX += el.pctW;
+        } else if (mode == 2) {
+            curX += 4.0f;
+            float cy = (m_batteryRect.top + m_batteryRect.bottom) * 0.5f;
+            D2D1_RECT_F barTrack = D2D1::RectF(curX, cy - 3.5f, curX + 24.0f, cy + 3.5f);
+            m_d2d.FillRoundRect(barTrack, 2.5f, Theme::BgElevated);
+            float frac = std::clamp(d.batteryPercent / 100.0f, 0.0f, 1.0f);
+            if (frac > 0.01f) {
+                float fw = std::max(3.0f, 24.0f * frac);
+                m_d2d.FillRoundRect(D2D1::RectF(barTrack.left, barTrack.top, barTrack.left + fw, barTrack.bottom), 2.5f, col);
+            }
+            curX += 24.0f;
+        } else {
+            m_d2d.DrawTextStr(el.pctStr, D2D1::RectF(curX, m_batteryRect.top, curX + el.pctW + 2.0f, m_batteryRect.bottom),
+                              m_d2d.FontSmall(), col, DWRITE_TEXT_ALIGNMENT_LEADING);
+            curX += el.pctW;
+        }
+    }
+
+    if (alignRight) edgeX -= (totalW + 6.0f);
+    else edgeX += (totalW + 6.0f);
+}
+
 TaskbarZone CustomTaskbar::GetZoneForX(float x) const {
     return (x < m_barWidthDip * 0.5f) ? TaskbarZone::Left : TaskbarZone::Right;
 }
@@ -3139,8 +5208,13 @@ bool CustomTaskbar::IsPointOnTaskbarItem(float x, float y) const {
     for (int i = 0; i < 3; ++i) if (PtIn(m_leftBtns[i], x, y)) return true;
     if (PtIn(m_weatherRect, x, y)) return true;
     if (PtIn(m_aiLimitsRect, x, y)) return true;
+    if (PtIn(m_mediaRect, x, y)) return true;
+    if (PtIn(m_batteryRect, x, y)) return true;
+    if (PtIn(m_speedTestRect, x, y)) return true;
     if (PtIn(m_chevronRect, x, y)) return true;
     for (int i = 0; i < 3; ++i) if (PtIn(m_trayBtns[i], x, y)) return true;
+    if (PtIn(m_recycleBinRect, x, y)) return true;
+    if (PtIn(m_drivesRect, x, y)) return true;
     if (PtIn(m_notifBadgeRect, x, y)) return true;
     if (PtIn(m_statsRect, x, y)) return true;
     if (PtIn(m_clockRect, x, y)) return true;
@@ -3154,17 +5228,21 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
     case TaskbarActionType::None:
     case TaskbarActionType::DefaultMenu:
         return false;
-    case TaskbarActionType::VolumeUp:
-        m_cachedVolPct = SystemMedia::AdjustVolume(5);
+    case TaskbarActionType::VolumeUp: {
+        int step = std::clamp(AppConfig::Instance().volumeStep, 1, 50);
+        m_cachedVolPct = SystemMedia::AdjustVolume(step);
         m_cachedMuted = false;
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
         return true;
-    case TaskbarActionType::VolumeDown:
-        m_cachedVolPct = SystemMedia::AdjustVolume(-5);
+    }
+    case TaskbarActionType::VolumeDown: {
+        int step = std::clamp(AppConfig::Instance().volumeStep, 1, 50);
+        m_cachedVolPct = SystemMedia::AdjustVolume(-step);
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
         MediaFlyout::Instance().ShowVolume();
         return true;
+    }
     case TaskbarActionType::VolumeMute:
         m_cachedMuted = SystemMedia::ToggleMute();
         if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
@@ -3188,14 +5266,18 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
     case TaskbarActionType::ShowVolumeFlyout:
         MediaFlyout::Instance().ShowVolume();
         return true;
-    case TaskbarActionType::BrightnessUp:
-        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(10));
+    case TaskbarActionType::BrightnessUp: {
+        int step = std::clamp(AppConfig::Instance().brightnessStep, 1, 50);
+        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(step));
         MediaFlyout::Instance().ShowBrightness();
         return true;
-    case TaskbarActionType::BrightnessDown:
-        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-10));
+    }
+    case TaskbarActionType::BrightnessDown: {
+        int step = std::clamp(AppConfig::Instance().brightnessStep, 1, 50);
+        NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-step));
         MediaFlyout::Instance().ShowBrightness();
         return true;
+    }
     case TaskbarActionType::ShowBrightnessFlyout:
         MediaFlyout::Instance().ShowBrightness();
         return true;
@@ -3239,7 +5321,7 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
         if (m_onControlCenter) m_onControlCenter();
         return true;
     case TaskbarActionType::ToggleNotifications:
-        NotificationCenter::Instance().Toggle();
+        ActionCenter::Instance().Toggle();
         return true;
     case TaskbarActionType::OpenClipboard:
         ClipboardHistory::Instance().Toggle();
@@ -3278,9 +5360,9 @@ bool CustomTaskbar::ExecuteTaskbarAction(const TaskbarActionBinding& binding, PO
 
 void CustomTaskbar::ShowClockContextMenu(POINT screenPt) {
     std::vector<DarkMenuItem> items;
-    if (AppConfig::Instance().notificationsEnabled) {
-        items.push_back({Loc(L"Open Notification Center", L"Bildirim Merkezini Aç"), L"Win+N", L"\uEA8F", false, true, false, true,
-                         []() { NotificationCenter::Instance().Toggle(); }});
+    if (AppConfig::Instance().quickSettingsEnabled || AppConfig::Instance().notificationsEnabled) {
+        items.push_back({Loc(L"Open Action Center", L"Eylem Merkezini Aç"), L"Win+A", L"\uE9E9", false, true, false, true,
+                         []() { ActionCenter::Instance().Toggle(); }});
         items.push_back(DarkMenuItem::Separator());
     }
     items.push_back({Loc(L"Date & Time Settings", L"Tarih ve Saat Ayarları"), L"", L"\uE823", false, false, false, true,
@@ -3300,7 +5382,7 @@ void CustomTaskbar::ShowClockContextMenu(POINT screenPt) {
                      []() { ShowDesktopToggle(); }});
     items.push_back(DarkMenuItem::Separator());
     items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
-                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Notifications); }});
+                     []() { ControlCenter::Instance().ShowTab(ControlCenterTab::ActionCenter); }});
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
@@ -3346,10 +5428,58 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
     if (PtIn(m_aiLimitsRect, x, y)) {
         KillTimer(m_hwnd, kTimerAiLimitsHover);
         WeatherPopup::Instance().Hide();
+        MediaPopup::Instance().Hide();
+        DeviceBatteryPopup::Instance().Hide();
         if (AiLimitsPopup::Instance().IsVisible()) {
             AiLimitsPopup::Instance().Hide();
         } else {
             AiLimitsPopup::Instance().ShowAnchored(GetAiLimitsAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (PtIn(m_mediaRect, x, y)) {
+        KillTimer(m_hwnd, kTimerMediaHover);
+        WeatherPopup::Instance().Hide();
+        AiLimitsPopup::Instance().Hide();
+        DeviceBatteryPopup::Instance().Hide();
+        if (m_mediaInfo.hasMedia) {
+            SystemMedia::MediaPlayPause();
+            RefreshMediaWidgetState();
+            MediaPopup::Instance().Refresh();
+        } else if (MediaPopup::Instance().IsVisible()) {
+            MediaPopup::Instance().Hide();
+        } else {
+            MediaPopup::Instance().ShowAnchored(GetMediaAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (PtIn(m_batteryRect, x, y)) {
+        KillTimer(m_hwnd, kTimerBatteryHover);
+        WeatherPopup::Instance().Hide();
+        AiLimitsPopup::Instance().Hide();
+        MediaPopup::Instance().Hide();
+        SpeedTestPopup::Instance().Hide();
+        if (DeviceBatteryPopup::Instance().IsVisible()) {
+            DeviceBatteryPopup::Instance().Hide();
+        } else {
+            DeviceBatteryService::Instance().RefreshAsync(true);
+            DeviceBatteryPopup::Instance().ShowAnchored(GetBatteryAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
+    if (PtIn(m_speedTestRect, x, y)) {
+        KillTimer(m_hwnd, kTimerSpeedTestHover);
+        WeatherPopup::Instance().Hide();
+        AiLimitsPopup::Instance().Hide();
+        MediaPopup::Instance().Hide();
+        DeviceBatteryPopup::Instance().Hide();
+        if (SpeedTestPopup::Instance().IsVisible()) {
+            SpeedTestPopup::Instance().Hide();
+        } else {
+            SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
         }
         InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
@@ -3378,7 +5508,25 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
         return;
     }
     if (PtIn(m_trayBtns[2], x, y)) { if (m_onControlCenter) m_onControlCenter(); return; }
-    if (PtIn(m_notifBadgeRect, x, y)) { NotificationCenter::Instance().Toggle(); return; }
+    if (PtIn(m_recycleBinRect, x, y)) {
+        EmptyRecycleBinFromTaskbar();
+        return;
+    }
+    if (PtIn(m_drivesRect, x, y)) {
+        for (const auto& d : m_drives) {
+            if (PtIn(d.rect, x, y)) {
+                if (AppConfig::Instance().explorerEnabled) {
+                    CustomFileExplorer::Instance().OpenPath(d.root);
+                } else {
+                    ShellExecuteW(nullptr, L"open", d.root.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+                return;
+            }
+        }
+        if (m_onExplorer) m_onExplorer();
+        return;
+    }
+    if (PtIn(m_notifBadgeRect, x, y)) { ActionCenter::Instance().Toggle(); return; }
 
     if (PtIn(m_statsRect, x, y)) {
         WinUtils::OpenWithDefaultApp(L"taskmgr.exe");
@@ -3400,10 +5548,20 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
     }
 
     if (PtIn(m_clockRect, x, y)) {
-        NotificationCenter::Instance().Toggle();
+        ActionCenter::Instance().Toggle();
         return;
     }
 
+    if (PtIn(m_speedTestRect, x, y)) {
+        if (SpeedTestService::Instance().IsRunning()) {
+            SpeedTestService::Instance().CancelTest();
+        } else {
+            SpeedTestService::Instance().StartTestAsync();
+            SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
     if (IsPointOnTaskbarItem(x, y)) return;
 
     // Empty area in Left / Right zone -> execute configured LeftClick binding
@@ -3414,6 +5572,16 @@ void CustomTaskbar::HandleLeftClick(float x, float y, POINT screenPt) {
 
 void CustomTaskbar::HandleDoubleClick(float x, float y, POINT screenPt) {
     HideTrayOverflowPopup();
+    if (PtIn(m_speedTestRect, x, y)) {
+        if (SpeedTestService::Instance().IsRunning()) {
+            SpeedTestService::Instance().CancelTest();
+        } else {
+            SpeedTestService::Instance().StartTestAsync();
+            SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
     if (IsPointOnTaskbarItem(x, y)) return;
 
     TaskbarZone zone = GetZoneForX(x);
@@ -3437,6 +5605,16 @@ void CustomTaskbar::HandleMiddleClick(float x, float y, POINT screenPt) {
     }
     if (PtIn(m_trayBtns[1], x, y)) {
         MediaFlyout::Instance().ShowBrightness();
+        return;
+    }
+    if (PtIn(m_speedTestRect, x, y)) {
+        if (SpeedTestService::Instance().IsRunning()) {
+            SpeedTestService::Instance().CancelTest();
+        } else {
+            SpeedTestService::Instance().StartTestAsync();
+            SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
         return;
     }
     if (IsPointOnTaskbarItem(x, y)) return;
@@ -3472,6 +5650,69 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
             items.push_back({Loc(L"Close", L"Kapat"), Loc(L"Middle Click", L"Orta Tık"), L"\uE8BB", false, false, true, true, [target]() {
                 PostMessageW(target, WM_CLOSE, 0, 0);
             }});
+            items.push_back({Loc(L"Force Close", L"Zorla Kapat"), L"", L"\uEA39", false, false, true, true,
+                             [target, appTitle = app.title, taskbarHwnd = m_hwnd]() {
+                                 if (!IsWindow(target)) return;
+                                 DWORD pid = 0;
+                                 GetWindowThreadProcessId(target, &pid);
+                                 if (pid == 0) return;
+
+                                 // For UWP apps hosted inside ApplicationFrameHost.exe, resolve the real app PID
+                                 if (GetExeBaseNameLower(pid) == L"applicationframehost.exe") {
+                                     struct UwpFind { DWORD hostPid; DWORD realPid = 0; };
+                                     UwpFind uf{pid, 0};
+                                     EnumChildWindows(target, [](HWND child, LPARAM lp) -> BOOL {
+                                         auto* u = reinterpret_cast<UwpFind*>(lp);
+                                         DWORD cpid = 0;
+                                         GetWindowThreadProcessId(child, &cpid);
+                                         if (cpid != 0 && cpid != u->hostPid) {
+                                             u->realPid = cpid;
+                                             return FALSE;
+                                         }
+                                         return TRUE;
+                                     }, reinterpret_cast<LPARAM>(&uf));
+                                     if (uf.realPid != 0) {
+                                         pid = uf.realPid;
+                                     } else {
+                                         PostMessageW(target, WM_CLOSE, 0, 0);
+                                         return;
+                                     }
+                                 }
+
+                                 if (pid == GetCurrentProcessId()) {
+                                     PostQuitMessage(0);
+                                     return;
+                                 }
+
+                                 HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+                                 if (!hProc) hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+                                 if (!hProc) {
+                                     std::wstring label = appTitle.empty() ? Loc(L"The application", L"Uygulama") : appTitle;
+                                     MediaFlyout::Instance().ShowToast(
+                                         Loc(L"Could Not Force Close (Admin Required)", L"Zorla Kapatılamadı (Yetki Gerekli)"),
+                                         label + Loc(L" may be running with administrator privileges.", L" yönetici yetkisiyle çalışıyor olabilir."),
+                                         L"\uE7BA");
+                                     return;
+                                 }
+
+                                 if (!TerminateProcess(hProc, 1)) {
+                                     CloseHandle(hProc);
+                                     std::wstring label = appTitle.empty() ? Loc(L"The application", L"Uygulama") : appTitle;
+                                     MediaFlyout::Instance().ShowToast(
+                                         Loc(L"Could Not Force Close", L"Zorla Kapatılamadı"),
+                                         label + Loc(L" could not be terminated.", L" sonlandırılamadı."),
+                                         L"\uE7BA");
+                                     return;
+                                 }
+
+                                 std::thread([hProc, taskbarHwnd]() {
+                                     WaitForSingleObject(hProc, 500);
+                                     CloseHandle(hProc);
+                                     if (taskbarHwnd && IsWindow(taskbarHwnd)) {
+                                         PostMessageW(taskbarHwnd, WM_APP_APPS_REFRESH, 0, 0);
+                                     }
+                                 }).detach();
+                             }});
             items.push_back(DarkMenuItem::Separator());
             items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
                              []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
@@ -3529,23 +5770,22 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
 
     // 5. Merged Display (Brightness + Monitor) tray icon -> combined right-click menu
     if (PtIn(m_trayBtns[1], x, y)) {
-        int bri = SystemMedia::GetBrightnessPercent();
-        m_cachedBriPct = bri;
-        auto setBri = [this](int val) {
-            SystemMedia::SetBrightnessPercent(val);
-            m_cachedBriPct = val;
-            if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
-            MediaFlyout::Instance().ShowBrightness();
-        };
+        auto monitors = SystemMedia::GetMonitorBrightnessList();
+        m_cachedBriPct = SystemMedia::GetBrightnessPercent();
         std::vector<DarkMenuItem> items;
-        items.push_back({std::wstring(Loc(L"Brightness Control (", L"Parlaklık Kontrolü (%")) + std::to_wstring(bri) + Loc(L"%)", L")"),
-                         Loc(L"Left Click: Min/Max", L"Sol Tık: Min/Max"), L"\uE706", false, true, false, true,
-                         []() { MediaFlyout::Instance().ShowBrightness(); }});
-        items.push_back({Loc(L"Brightness: 0% (Min)", L"Parlaklık: %0 (Min)"), L"", L"\uE706", false, bri == 0, false, true, [setBri]() { setBri(0); }});
-        items.push_back({Loc(L"Brightness: 25%", L"Parlaklık: %25"), L"", L"\uE706", false, (bri > 0 && bri <= 35), false, true, [setBri]() { setBri(25); }});
-        items.push_back({Loc(L"Brightness: 50%", L"Parlaklık: %50"), L"", L"\uE706", false, (bri > 35 && bri <= 62), false, true, [setBri]() { setBri(50); }});
-        items.push_back({Loc(L"Brightness: 75%", L"Parlaklık: %75"), L"", L"\uE706", false, (bri > 62 && bri < 95), false, true, [setBri]() { setBri(75); }});
-        items.push_back({Loc(L"Brightness: 100% (Max)", L"Parlaklık: %100 (Max)"), L"", L"\uE706", false, bri >= 95, false, true, [setBri]() { setBri(100); }});
+        for (const auto& mon : monitors) {
+            std::wstring monId = mon.id;
+            items.push_back(DarkMenuItem::Slider(
+                mon.name,
+                L"\uE706",
+                std::clamp(mon.brightnessPercent, 0, 100),
+                0, 100,
+                [this, monId](int val) {
+                    SystemMedia::SetMonitorBrightnessPercent(monId, val);
+                    m_cachedBriPct = SystemMedia::GetBrightnessPercent();
+                    if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+                }));
+        }
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"PC Screen Only", L"Yalnızca PC Ekranı"), L"Ctrl+Alt+1", L"\uE7F4", false, false, false, true,
                          []() { MonitorSwitcher::ApplyTopology(MonitorTopology::Internal, true); }});
@@ -3626,6 +5866,128 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         items.push_back({Loc(L"Refresh Limits", L"Limitleri Yenile"), L"", L"\uE72C", false, true, false, true,
                          []() { AiLimitsService::Instance().RefreshAsync(true); }});
         items.push_back(DarkMenuItem::Separator());
+        bool isRing = (AppConfig::Instance().taskbarAiLimitsDisplayMode == 1);
+        items.push_back({std::wstring(!isRing ? L"✓ " : L"   ") + Loc(L"Percentage (%)", L"Yüzde (%)"), L"", L"\uE94C", false, false, false, true,
+                         []() {
+                             auto& c = AppConfig::Instance();
+                             c.taskbarAiLimitsDisplayMode = 0;
+                             c.Save();
+                             CustomTaskbar::Instance().RefreshTheme();
+                         }});
+        items.push_back({std::wstring(isRing ? L"✓ " : L"   ") + Loc(L"Circular Ring", L"Yuvarlak Çember"), L"", L"\uEA3A", false, false, false, true,
+                         []() {
+                             auto& c = AppConfig::Instance();
+                             c.taskbarAiLimitsDisplayMode = 1;
+                             c.Save();
+                             CustomTaskbar::Instance().RefreshTheme();
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        bool isWeekly = (AppConfig::Instance().taskbarAiLimitsWindowMode == 1);
+        items.push_back({std::wstring(!isWeekly ? L"✓ " : L"   ") + Loc(L"5-Hour Limit", L"5 Saatlik Limit"), L"", L"\uE823", false, false, false, true,
+                         []() {
+                             auto& c = AppConfig::Instance();
+                             c.taskbarAiLimitsWindowMode = 0;
+                             c.Save();
+                             CustomTaskbar::Instance().RefreshTheme();
+                         }});
+        items.push_back({std::wstring(isWeekly ? L"✓ " : L"   ") + Loc(L"Weekly Limit", L"Haftalık Limit"), L"", L"\uE787", false, false, false, true,
+                         []() {
+                             auto& c = AppConfig::Instance();
+                             c.taskbarAiLimitsWindowMode = 1;
+                             c.Save();
+                             CustomTaskbar::Instance().RefreshTheme();
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_mediaRect, x, y)) {
+        if ((GetKeyState(VK_SHIFT) & 0x8000) == 0) {
+            SystemMedia::MediaNextTrack();
+            RefreshMediaWidgetState();
+            MediaPopup::Instance().Refresh();
+            if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+        KillTimer(m_hwnd, kTimerMediaHover);
+        MediaPopup::Instance().Hide();
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Play / Pause", L"Oynat / Duraklat"), L"", L"\uE768", false, true, false, true,
+                         []() { SystemMedia::MediaPlayPause(); }});
+        items.push_back({Loc(L"Previous Track", L"Önceki Parça"), L"", L"\uE892", false, false, false, true,
+                         []() { SystemMedia::MediaPrevTrack(); }});
+        items.push_back({Loc(L"Next Track", L"Sonraki Parça"), L"", L"\uE893", false, false, false, true,
+                         []() { SystemMedia::MediaNextTrack(); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_batteryRect, x, y)) {
+        KillTimer(m_hwnd, kTimerBatteryHover);
+        DeviceBatteryPopup::Instance().Hide();
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Refresh Devices", L"Cihazları Yenile"), L"", L"\uE72C", false, true, false, true,
+                         []() { DeviceBatteryService::Instance().RefreshAsync(true); }});
+        items.push_back(DarkMenuItem::Separator());
+        for (int m = 0; m <= 5; ++m) {
+            bool cur = (AppConfig::Instance().taskbarBatteryDisplayMode == m);
+            std::wstring lbl = std::wstring(cur ? L"✓ " : L"   ") + DeviceBatteryService::DisplayModeName(m);
+            items.push_back({lbl, L"", L"\uE83F", false, false, false, true, [m]() {
+                auto& cfg = AppConfig::Instance();
+                cfg.taskbarBatteryDisplayMode = m;
+                cfg.Save();
+                CustomTaskbar::Instance().RefreshTheme();
+            }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_speedTestRect, x, y)) {
+        KillTimer(m_hwnd, kTimerSpeedTestHover);
+        SpeedTestPopup::Instance().Hide();
+        bool running = SpeedTestService::Instance().IsRunning();
+        std::vector<DarkMenuItem> items;
+        if (running) {
+            items.push_back({Loc(L"Stop Speed Test", L"Hız Testini Durdur"), L"", L"\uE71A", false, true, true, true,
+                             []() { SpeedTestService::Instance().CancelTest(); }});
+        } else {
+            items.push_back({Loc(L"Start Speed Test", L"Hız Testini Başlat"), Loc(L"Middle Click", L"Orta Tık"), L"\uE768", false, true, false, true,
+                             [this]() {
+                                 SpeedTestService::Instance().StartTestAsync();
+                                 SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
+                             }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        bool isLeft = (AppConfig::Instance().taskbarSpeedTestPosition == 0);
+        items.push_back({std::wstring(isLeft ? L"✓ " : L"   ") + Loc(L"Position: Left", L"Konum: Sol"), L"", L"\uE76B", false, false, false, true,
+                         []() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarSpeedTestPosition = 0;
+                             cfg.Save();
+                             CustomTaskbar::Instance().ApplyConfig();
+                         }});
+        items.push_back({std::wstring(!isLeft ? L"✓ " : L"   ") + Loc(L"Position: Right", L"Konum: Sağ"), L"", L"\uE76C", false, false, false, true,
+                         []() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarSpeedTestPosition = 1;
+                             cfg.Save();
+                             CustomTaskbar::Instance().ApplyConfig();
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide Speed Test Widget", L"Hız Testi Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
+                         []() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarShowSpeedTest = false;
+                             cfg.Save();
+                             CustomTaskbar::Instance().ApplyConfig();
+                         }});
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
@@ -3633,11 +5995,11 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     }
     if (PtIn(m_notifBadgeRect, x, y)) {
         std::vector<DarkMenuItem> items;
-        items.push_back({Loc(L"Open Notification Center", L"Bildirim Merkezini Aç"), L"Win+N", L"\uEA8F", false, false, false, true,
-                         []() { NotificationCenter::Instance().Toggle(); }});
+        items.push_back({Loc(L"Open Action Center", L"Eylem Merkezini Aç"), L"Win+A", L"\uE9E9", false, false, false, true,
+                         []() { ActionCenter::Instance().Toggle(); }});
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
-                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Notifications); }});
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::ActionCenter); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
         return;
     }
@@ -3659,6 +6021,95 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     }
 
     // Ignore right-click shortcuts on any other taskbar item (Start, Explorer, stats, etc.)
+    if (PtIn(m_recycleBinRect, x, y)) {
+        RefreshRecycleBinState();
+        std::vector<DarkMenuItem> items;
+        items.push_back({Loc(L"Open Recycle Bin", L"Geri Dönüşüm Kutusunu Aç"), L"", L"\uE8B7", false, true, false, true,
+                         []() {
+                             if (AppConfig::Instance().explorerEnabled) {
+                                 CustomFileExplorer::Instance().OpenPath(WinUtils::kRecycleBinPath);
+                             } else {
+                                 ShellExecuteW(nullptr, L"open", L"shell:RecycleBinFolder", nullptr, nullptr, SW_SHOWNORMAL);
+                             }
+                         }});
+        items.push_back({Loc(L"Empty Recycle Bin", L"Geri Dönüşüm Kutusunu Boşalt"), L"", L"\uE74D", false, false, true, m_recycleItemCount > 0,
+                         [this]() { EmptyRecycleBinFromTaskbar(); }});
+        items.push_back({Loc(L"Properties", L"Özellikler"), L"", L"\uE946", false, false, false, true,
+                         [hwnd = m_hwnd]() { WinUtils::ShowRecycleBinProperties(hwnd); }});
+        items.push_back(DarkMenuItem::Separator());
+        std::wstring posLbl = std::wstring(Loc(L"Position: ", L"Konum: ")) +
+                              RecycleBinPositionName(AppConfig::Instance().taskbarRecycleBinPosition);
+        items.push_back({posLbl, L"", L"\uE7C2", false, false, false, true,
+                         [this]() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarRecycleBinPosition = (cfg.taskbarRecycleBinPosition + 1) % 4;
+                             cfg.Save();
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }});
+        items.push_back({Loc(L"Choose Custom Icon File...", L"Özel İkon Dosyası Seç..."), L"", L"\uE91B", false, false, false, true,
+                         [this]() {
+                             std::wstring picked;
+                             if (WinUtils::BrowseForIconFile(m_hwnd, picked) && !picked.empty()) {
+                                 auto& cfg = AppConfig::Instance();
+                                 cfg.taskbarRecycleBinIconPath = picked;
+                                 cfg.Save();
+                                 InvalidateRect(m_hwnd, nullptr, FALSE);
+                             }
+                         }});
+        items.push_back({Loc(L"Customize in Control Center...", L"Kontrol Merkezinde Özelleştir..."), L"", L"\uE70F", false, false, false, true,
+                         []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"), L"", L"\uED1A", false, false, false, true,
+                         [this]() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarShowRecycleBin = false;
+                             cfg.Save();
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+    if (PtIn(m_drivesRect, x, y)) {
+        std::vector<DarkMenuItem> items;
+        for (const auto& d : m_drives) {
+            std::wstring root = d.root;
+            std::wstring lbl = d.label + L" (" + std::wstring(1, d.letter) + L":) — " +
+                               WinUtils::FormatFileSize(d.freeBytes) + L" " + Loc(L"free", L"boş");
+            items.push_back({lbl, L"", L"\uEDA2", false, false, false, true, [root]() {
+                if (AppConfig::Instance().explorerEnabled) {
+                    CustomFileExplorer::Instance().OpenPath(root);
+                } else {
+                    ShellExecuteW(nullptr, L"open", root.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
+            }});
+        }
+        if (!items.empty()) items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Refresh Drives", L"Sürücüleri Yenile"), L"", L"\uE72C", false, false, false, true,
+                         [this]() {
+                             RefreshDriveStats();
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }});
+        items.push_back({Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"), L"", L"\uED1A", false, false, false, true,
+                         [this]() {
+                             auto& cfg = AppConfig::Instance();
+                             cfg.taskbarShowDrives = false;
+                             cfg.Save();
+                             InvalidateRect(m_hwnd, nullptr, FALSE);
+                         }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+
+    if (PtIn(m_speedTestRect, x, y)) {
+        if (SpeedTestService::Instance().IsRunning()) {
+            SpeedTestService::Instance().CancelTest();
+        } else {
+            SpeedTestService::Instance().StartTestAsync();
+            SpeedTestPopup::Instance().ShowAnchored(GetSpeedTestAnchorScreenRect());
+        }
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+        return;
+    }
     if (IsPointOnTaskbarItem(x, y)) return;
 
     // 9. Empty taskbar area (Left / Right zone)
@@ -3694,6 +6145,28 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     }
     if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    if (self->m_shellHookMsg != 0 && msg == self->m_shellHookMsg) {
+        HWND targetHwnd = reinterpret_cast<HWND>(lParam);
+        if (wParam == HSHELL_FLASH) {
+            if (targetHwnd && IsWindow(targetHwnd) && targetHwnd != GetForegroundWindow()) {
+                self->m_flashingWindows[targetHwnd] = GetTickCount64();
+                self->RefreshRunningApps();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == HSHELL_WINDOWACTIVATED || wParam == HSHELL_RUDEAPPACTIVATED) {
+            if (targetHwnd) self->m_flashingWindows.erase(targetHwnd);
+            self->RefreshRunningApps();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == HSHELL_WINDOWCREATED || wParam == HSHELL_WINDOWDESTROYED) {
+            if (wParam == HSHELL_WINDOWDESTROYED && targetHwnd) {
+                self->m_flashingWindows.erase(targetHwnd);
+            }
+            self->RefreshRunningApps();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+
     switch (msg) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -3703,7 +6176,11 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     }
     case WM_TIMER:
-        if (wParam == kTimerTraySync) {
+        if (wParam == kTimerHoverAnim) {
+            self->TickHoverAnimation();
+        } else if (wParam == kTimerIndicatorAnim) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == kTimerTraySync) {
             KillTimer(hwnd, kTimerTraySync);
             self->RefreshSystemTrayIcons();
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -3714,6 +6191,9 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             KillTimer(hwnd, kTimerWeatherHover);
             if (self->m_hoverWeather && AppConfig::Instance().taskbarShowWeather) {
                 AiLimitsPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
                 WeatherPopup::Instance().ShowAnchored(self->GetWeatherAnchorScreenRect());
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -3725,6 +6205,9 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             KillTimer(hwnd, kTimerAiLimitsHover);
             if (self->m_hoverAiLimits && AppConfig::Instance().taskbarShowAiLimits) {
                 WeatherPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
                 AiLimitsPopup::Instance().ShowAnchored(self->GetAiLimitsAnchorScreenRect());
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -3732,14 +6215,56 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (AppConfig::Instance().taskbarShowAiLimits) {
                 AiLimitsService::Instance().RefreshAsync(false);
             }
+        } else if (wParam == kTimerMediaHover) {
+            KillTimer(hwnd, kTimerMediaHover);
+            if (self->m_hoverMedia && AppConfig::Instance().taskbarShowMedia) {
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
+                MediaPopup::Instance().ShowAnchored(self->GetMediaAnchorScreenRect());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kTimerBatteryHover) {
+            KillTimer(hwnd, kTimerBatteryHover);
+            if (self->m_hoverBattery && AppConfig::Instance().taskbarShowBattery) {
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().ShowAnchored(self->GetBatteryAnchorScreenRect());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kTimerSpeedTestHover) {
+            KillTimer(hwnd, kTimerSpeedTestHover);
+            if (self->m_hoverSpeedTest && AppConfig::Instance().taskbarShowSpeedTest) {
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().ShowAnchored(self->GetSpeedTestAnchorScreenRect());
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        } else if (wParam == kTimerBatteryRefresh) {
+            if (AppConfig::Instance().taskbarShowBattery || AppConfig::Instance().taskbarDeviceConnectToast) {
+                DeviceBatteryService::Instance().RefreshAsync(false);
+            }
+        } else if (wParam == kTimerBatteryDebounce) {
+            KillTimer(hwnd, kTimerBatteryDebounce);
+            if (AppConfig::Instance().taskbarShowBattery || AppConfig::Instance().taskbarDeviceConnectToast) {
+                DeviceBatteryService::Instance().RefreshAsync(true);
+            }
         } else if (wParam == kTimerTaskbarRefresh) {
             self->UpdateFullscreenState();
             if (self->m_fullscreenHidden) return 0;
             if (self->m_active) self->SuppressNativeTaskbar();
             self->RefreshRunningApps();
-            if (++self->m_statsRefreshCounter >= 3) { // Refresh audio/brightness every ~1.2s
+            if (++self->m_statsRefreshCounter >= 3) { // Refresh audio/brightness/media every ~1.2s
                 self->m_statsRefreshCounter = 0;
                 self->RefreshAudioBrightnessState();
+                if (AppConfig::Instance().taskbarShowMedia) {
+                    self->RefreshMediaWidgetState();
+                }
             }
             {
                 ULONGLONG nowTick = GetTickCount64();
@@ -3753,6 +6278,14 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 self->m_bgRefreshCounter = 0;
                 self->RefreshSystemTrayIcons();
             }
+            if (++self->m_recycleRefreshCounter >= 5) { // Refresh Recycle Bin state every ~2s
+                self->m_recycleRefreshCounter = 0;
+                self->RefreshRecycleBinState();
+            }
+            if (++self->m_drivesRefreshCounter >= 12) { // Refresh drive free space every ~5s
+                self->m_drivesRefreshCounter = 0;
+                self->RefreshDriveStats();
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -3763,6 +6296,10 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         self->RefreshSystemTrayIcons();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_APP_APPS_REFRESH:
+        self->RefreshRunningApps();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
     case WM_APP_WEATHER_UPDATED:
         InvalidateRect(hwnd, nullptr, FALSE);
         WeatherPopup::Instance().Refresh();
@@ -3770,6 +6307,30 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     case WM_APP_AI_LIMITS_UPDATED:
         InvalidateRect(hwnd, nullptr, FALSE);
         AiLimitsPopup::Instance().Refresh();
+        return 0;
+    case WM_APP_BATTERY_UPDATED:
+        self->HandleDeviceBatteryUpdated();
+        return 0;
+    case WM_APP_SPEEDTEST_UPDATED:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        SpeedTestPopup::Instance().Refresh();
+        return 0;
+    case WM_APP_RECYCLE_REFRESH:
+        self->RefreshRecycleBinState();
+        self->RefreshDriveStats();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_DROPFILES:
+        self->HandleFileDrop(reinterpret_cast<HDROP>(wParam));
+        return 0;
+    case WM_DEVICECHANGE:
+        if (AppConfig::Instance().taskbarShowBattery || AppConfig::Instance().taskbarDeviceConnectToast) {
+            SetTimer(hwnd, kTimerBatteryDebounce, 450, nullptr);
+        }
+        if (AppConfig::Instance().taskbarShowDrives) {
+            self->RefreshDriveStats();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     case WM_DISPLAYCHANGE:
         if (self->m_active) self->RegisterAppBar();
@@ -3813,6 +6374,7 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     self->m_overflowAutoOpenedForDrag = true;
                 }
                 self->ShowDragGhost(self->m_dragApp.hIcon, sp);
+                self->StartHoverAnimation();
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             if (self->m_dragActive) {
@@ -3836,15 +6398,20 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
 
-        int hL = -1, hA = -1, hBg = -1, hT = -1;
+        int hL = -1, hA = -1, hBg = -1, hT = -1, hDrv = -1;
         bool hW = PtIn(self->m_weatherRect, x, y);
         bool hAi = PtIn(self->m_aiLimitsRect, x, y);
+        bool hMed = PtIn(self->m_mediaRect, x, y);
+        bool hBat = PtIn(self->m_batteryRect, x, y);
+        bool hSpd = PtIn(self->m_speedTestRect, x, y);
         bool hC = PtIn(self->m_clockRect, x, y);
         bool hNb = PtIn(self->m_notifBadgeRect, x, y);
         bool hCh = PtIn(self->m_chevronRect, x, y);
         bool hSt = PtIn(self->m_statsRect, x, y);
+        bool hRb = PtIn(self->m_recycleBinRect, x, y);
         for (int i = 0; i < 3; ++i) if (PtIn(self->m_leftBtns[i], x, y)) { hL = i; break; }
         for (int i = 0; i < 3; ++i) if (PtIn(self->m_trayBtns[i], x, y)) { hT = i; break; }
+        for (int i = 0; i < static_cast<int>(self->m_drives.size()); ++i) if (PtIn(self->m_drives[i].rect, x, y)) { hDrv = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_trayApps.size()); ++i) if (PtIn(self->m_trayApps[i].rect, x, y)) { hBg = i; break; }
         for (int i = 0; i < static_cast<int>(self->m_apps.size()); ++i) if (PtIn(self->m_apps[i].rect, x, y)) { hA = i; break; }
 
@@ -3866,13 +6433,46 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 KillTimer(hwnd, kTimerAiLimitsHover);
             }
         }
+        if (hMed != self->m_hoverMedia) {
+            if (hMed) {
+                if (!MediaPopup::Instance().IsVisible()) {
+                    SetTimer(hwnd, kTimerMediaHover, 160, nullptr);
+                }
+            } else {
+                KillTimer(hwnd, kTimerMediaHover);
+            }
+        }
+        if (hBat != self->m_hoverBattery) {
+            if (hBat) {
+                if (!DeviceBatteryPopup::Instance().IsVisible()) {
+                    SetTimer(hwnd, kTimerBatteryHover, 160, nullptr);
+                }
+            } else {
+                KillTimer(hwnd, kTimerBatteryHover);
+            }
+        }
+        if (hSpd != self->m_hoverSpeedTest) {
+            if (hSpd) {
+                if (!SpeedTestPopup::Instance().IsVisible()) {
+                    SetTimer(hwnd, kTimerSpeedTestHover, 160, nullptr);
+                }
+            } else {
+                KillTimer(hwnd, kTimerSpeedTestHover);
+            }
+        }
 
-        if (hL != self->m_hoverLeftBtn || hW != self->m_hoverWeather || hAi != self->m_hoverAiLimits || hA != self->m_hoverAppIdx || hBg != self->m_hoverBgAppIdx ||
+        if (hL != self->m_hoverLeftBtn || hW != self->m_hoverWeather || hAi != self->m_hoverAiLimits || hMed != self->m_hoverMedia || hBat != self->m_hoverBattery || hSpd != self->m_hoverSpeedTest || hA != self->m_hoverAppIdx || hBg != self->m_hoverBgAppIdx ||
             hCh != self->m_hoverChevron || hT != self->m_hoverTrayIdx || hC != self->m_hoverClock ||
-            hNb != self->m_hoverNotifBadge || hSt != self->m_hoverStats) {
-            self->m_hoverLeftBtn = hL; self->m_hoverWeather = hW; self->m_hoverAiLimits = hAi; self->m_hoverAppIdx = hA; self->m_hoverBgAppIdx = hBg;
+            hNb != self->m_hoverNotifBadge || hSt != self->m_hoverStats ||
+            hRb != self->m_hoverRecycleBin || hDrv != self->m_hoverDriveIdx) {
+            if (hRb && !self->m_hoverRecycleBin) {
+                self->RefreshRecycleBinState();
+            }
+            self->m_hoverLeftBtn = hL; self->m_hoverWeather = hW; self->m_hoverAiLimits = hAi; self->m_hoverMedia = hMed; self->m_hoverBattery = hBat; self->m_hoverSpeedTest = hSpd; self->m_hoverAppIdx = hA; self->m_hoverBgAppIdx = hBg;
             self->m_hoverChevron = hCh; self->m_hoverTrayIdx = hT; self->m_hoverClock = hC;
             self->m_hoverNotifBadge = hNb; self->m_hoverStats = hSt;
+            self->m_hoverRecycleBin = hRb; self->m_hoverDriveIdx = hDrv;
+            self->StartHoverAnimation();
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (hL == 0) {
@@ -3889,6 +6489,10 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             UiTooltip::Instance().Update(hwnd, tip, self->m_trayBtns[1]);
         } else if (hT == 2) {
             UiTooltip::Instance().Update(hwnd, Loc(L"Control Center", L"Kontrol Merkezi"), self->m_trayBtns[2]);
+        } else if (hRb) {
+            UiTooltip::Instance().Update(hwnd, self->BuildRecycleBinTooltip(), self->m_recycleBinRect);
+        } else if (hDrv >= 0 && hDrv < static_cast<int>(self->m_drives.size())) {
+            UiTooltip::Instance().Update(hwnd, self->BuildDriveTooltip(self->m_drives[hDrv]), self->m_drives[hDrv].rect);
         } else if (hCh) {
             UiTooltip::Instance().Update(hwnd, Loc(L"Hidden Icons", L"Gizli Simgeler"), self->m_chevronRect);
         } else if (hNb) {
@@ -3906,9 +6510,13 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         self->m_trackingMouse = false;
         KillTimer(hwnd, kTimerWeatherHover);
         KillTimer(hwnd, kTimerAiLimitsHover);
+        KillTimer(hwnd, kTimerMediaHover);
+        KillTimer(hwnd, kTimerBatteryHover);
+        KillTimer(hwnd, kTimerSpeedTestHover);
         UiTooltip::Instance().Hide(hwnd);
-        self->m_hoverLeftBtn = self->m_hoverAppIdx = self->m_hoverBgAppIdx = self->m_hoverTrayIdx = -1;
-        self->m_hoverWeather = self->m_hoverAiLimits = self->m_hoverChevron = self->m_hoverClock = self->m_hoverNotifBadge = self->m_hoverStats = false;
+        self->m_hoverLeftBtn = self->m_hoverAppIdx = self->m_hoverBgAppIdx = self->m_hoverTrayIdx = self->m_hoverDriveIdx = -1;
+        self->m_hoverWeather = self->m_hoverAiLimits = self->m_hoverMedia = self->m_hoverBattery = self->m_hoverSpeedTest = self->m_hoverChevron = self->m_hoverClock = self->m_hoverNotifBadge = self->m_hoverStats = self->m_hoverRecycleBin = false;
+        self->StartHoverAnimation();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDBLCLK: {

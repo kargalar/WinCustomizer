@@ -32,6 +32,7 @@ struct BuiltInSpec {
 
 constexpr BuiltInSpec kBuiltInSpecs[] = {
     {L"open",                 L"Open",                    L"Aç",                      L"",          L"",          L"\uE8E5", false, CTX_SCOPE_FILE,                           CTX_LOC_ALL,             false, false, true,  false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpen},
+    {L"open_with",            L"Open with...",            L"Birlikte Aç...",          L"",          L"",          L"\uE7AC", true,  CTX_SCOPE_FILE,                           CTX_LOC_ALL,             true,  false, false, false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpenWith},
     {L"open_explorer",        L"Open in Custom Explorer", L"Özel Explorer'da Aç",     L"",          L"",          L"\uE8B7", false, CTX_SCOPE_ALL,                            CTX_LOC_ALL,             false, false, true,  false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpenExplorer},
     {L"file_locksmith",       L"Who's Using It? (Lock)",  L"Kim Kullanıyor? (Kilit)", L"Find Lock", L"Kilit Bul", L"\uE72E", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_CUSTOM_EXPLORER, false, false, false, false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowFileLocksmith},
     {L"new_folder",           L"New Folder",              L"Yeni Klasör",             L"",          L"",          L"\uE8F4", false, CTX_SCOPE_BACKGROUND,                     CTX_LOC_ALL,             false, false, false, false, L"New & Paste",    L"Yeni & Yapıştır", &AppConfig::ctxShowNewFolder},

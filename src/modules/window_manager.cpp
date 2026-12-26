@@ -26,6 +26,10 @@ constexpr int kZoneMergeDist           = 96;
 constexpr int kSnapThreshold      = 14;
 constexpr int kMinWinW            = 180;
 constexpr int kMinWinH            = 100;
+constexpr DWORD kDwmwaBorderColor     = 34;         // DWMWA_BORDER_COLOR (Win11 22000+)
+constexpr DWORD kDwmwaColorNone       = 0xFFFFFFFE; // DWMWA_COLOR_NONE
+constexpr DWORD kDwmwaColorDefault    = 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
+constexpr DWORD kEventObjectUncloaked = 0x8018;     // EVENT_OBJECT_UNCLOAKED
 
 bool IsAltPressed() {
     return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
@@ -110,6 +114,20 @@ void WindowManager::Shutdown() {
         UnhookWinEvent(m_showEventHook);
         m_showEventHook = nullptr;
     }
+    if (m_borderShowHook) {
+        UnhookWinEvent(m_borderShowHook);
+        m_borderShowHook = nullptr;
+    }
+    if (m_borderUncloakHook) {
+        UnhookWinEvent(m_borderUncloakHook);
+        m_borderUncloakHook = nullptr;
+    }
+    if (m_borderFgHook) {
+        UnhookWinEvent(m_borderFgHook);
+        m_borderFgHook = nullptr;
+    }
+    RestoreAllInvisibleBorders();
+    m_invisibleBordersActive = false;
     m_pendingAutoPlace.clear();
     m_knownWindows.clear();
     ZoneOverlay::Instance().Hide();
@@ -173,6 +191,49 @@ void WindowManager::ApplyConfig() {
         if (m_autoPlaceTimerId && m_hostHwnd) {
             KillTimer(m_hostHwnd, m_autoPlaceTimerId);
             m_autoPlaceTimerId = 0;
+        }
+    }
+
+    bool needInvisibleBorders = cfg.windowManagerEnabled && cfg.wmInvisibleBorders;
+    if (needInvisibleBorders) {
+        if (!m_borderShowHook) {
+            m_borderShowHook = SetWinEventHook(
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
+                nullptr, WinEventProc, 0, 0,
+                WINEVENT_OUTOFCONTEXT);
+        }
+        if (!m_borderUncloakHook) {
+            m_borderUncloakHook = SetWinEventHook(
+                kEventObjectUncloaked, kEventObjectUncloaked,
+                nullptr, WinEventProc, 0, 0,
+                WINEVENT_OUTOFCONTEXT);
+        }
+        if (!m_borderFgHook) {
+            m_borderFgHook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                nullptr, WinEventProc, 0, 0,
+                WINEVENT_OUTOFCONTEXT);
+        }
+        if (!m_invisibleBordersActive) {
+            m_invisibleBordersActive = true;
+            ApplyInvisibleBordersToAll();
+        }
+    } else {
+        if (m_borderShowHook) {
+            UnhookWinEvent(m_borderShowHook);
+            m_borderShowHook = nullptr;
+        }
+        if (m_borderUncloakHook) {
+            UnhookWinEvent(m_borderUncloakHook);
+            m_borderUncloakHook = nullptr;
+        }
+        if (m_borderFgHook) {
+            UnhookWinEvent(m_borderFgHook);
+            m_borderFgHook = nullptr;
+        }
+        if (m_invisibleBordersActive || !m_invisibleBorderWindows.empty()) {
+            m_invisibleBordersActive = false;
+            RestoreAllInvisibleBorders();
         }
     }
 
@@ -512,7 +573,15 @@ bool WindowManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUCT&
 void CALLBACK WindowManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG idChild, DWORD, DWORD) {
     if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd) return;
     auto& self = Instance();
-    if (!AppConfig::Instance().windowManagerEnabled || !AppConfig::Instance().zonesEnabled) return;
+    const auto& cfg = AppConfig::Instance();
+    if (!cfg.windowManagerEnabled) return;
+
+    if (cfg.wmInvisibleBorders &&
+        (event == EVENT_OBJECT_SHOW || event == kEventObjectUncloaked || event == EVENT_SYSTEM_FOREGROUND)) {
+        self.ApplyInvisibleBorder(hwnd);
+    }
+
+    if (!cfg.zonesEnabled) return;
 
     if (event == EVENT_SYSTEM_MOVESIZESTART) {
         if (self.m_dragKind == DragKind::None && self.IsManageableWindow(hwnd)) {
@@ -523,7 +592,6 @@ void CALLBACK WindowManager::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
             self.EndDrag(false);
         }
     } else if (event == EVENT_OBJECT_SHOW) {
-        const auto& cfg = AppConfig::Instance();
         if (cfg.zoneAutoPlaceNew && self.m_dragKind == DragKind::None) {
             self.QueueAutoPlaceWindow(hwnd);
         }
@@ -555,13 +623,18 @@ void WindowManager::QueueAutoPlaceWindow(HWND hwnd) {
     if (GetAncestor(hwnd, GA_ROOT) != hwnd) return;
     if (IsIgnoredWindowClass(hwnd)) return;
 
-    // Don't auto-place WinCustomizer's own Control Center or Shortcut Editor dialogs
+    // Don't auto-place WinCustomizer's own Control Center, Shortcut Editor, or Folder Picker dialogs
+    if (GetPropW(hwnd, L"WinCustomizer_IsPicker") != nullptr) {
+        m_knownWindows.insert(hwnd);
+        return;
+    }
     wchar_t cls[128] = {};
     if (GetClassNameW(hwnd, cls, 128) > 0) {
         if (_wcsicmp(cls, L"WinCustomizer_ControlCenter") == 0 ||
             _wcsicmp(cls, L"WinCustomizer_ShortcutEditor") == 0 ||
             _wcsicmp(cls, L"WinCustomizer_DarkInputDialog") == 0 ||
             _wcsicmp(cls, L"WinCustomizer_FileDialog") == 0 ||
+            _wcsicmp(cls, L"WinCustomizer_QuickSettings") == 0 ||
             _wcsicmp(cls, L"WinCustomizer_Taskbar") == 0) {
             m_knownWindows.insert(hwnd);
             return;
@@ -1224,6 +1297,40 @@ void WindowManager::ClearAllTopmostBorders() {
         KillTimer(m_hostHwnd, m_topmostBorderTimerId);
         m_topmostBorderTimerId = 0;
     }
+}
+
+void WindowManager::ApplyInvisibleBorder(HWND hwnd) {
+    if (!IsManageableWindow(hwnd)) return;
+    DWORD colorNone = kDwmwaColorNone;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &colorNone, sizeof(colorNone)))) {
+        m_invisibleBorderWindows.insert(hwnd);
+        if (m_invisibleBorderWindows.size() > 256) {
+            for (auto it = m_invisibleBorderWindows.begin(); it != m_invisibleBorderWindows.end(); ) {
+                if (!IsWindow(*it)) it = m_invisibleBorderWindows.erase(it);
+                else ++it;
+            }
+        }
+    }
+}
+
+void WindowManager::ApplyInvisibleBordersToAll() {
+    EnumWindows([](HWND w, LPARAM lp) -> BOOL {
+        auto* self = reinterpret_cast<WindowManager*>(lp);
+        self->ApplyInvisibleBorder(w);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(this));
+}
+
+void WindowManager::RestoreAllInvisibleBorders() {
+    DWORD ownPid = GetCurrentProcessId();
+    for (HWND hwnd : m_invisibleBorderWindows) {
+        if (!IsWindow(hwnd)) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        DWORD restoreColor = (pid == ownPid) ? static_cast<DWORD>(Theme::ColorRefBorder) : kDwmwaColorDefault;
+        DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &restoreColor, sizeof(restoreColor));
+    }
+    m_invisibleBorderWindows.clear();
 }
 
 void WindowManager::UpdateAllTopmostBorders() {

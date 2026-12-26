@@ -45,8 +45,13 @@ private:
 
     int m_masterVol = 100;
     bool m_masterMuted = false;
+    std::vector<SystemMedia::AudioOutputDevice> m_outputDevices;
     std::vector<SystemMedia::AudioSessionInfo> m_sessions;
     std::vector<RowLayout> m_rows;
+
+    bool m_devicePickerOpen = false;
+    D2D1_RECT_F m_deviceBtn{};
+    std::vector<D2D1_RECT_F> m_deviceRowRects;
 
     D2D1_RECT_F m_settingsBtn{};
     D2D1_RECT_F m_winMixerBtn{};
@@ -57,11 +62,13 @@ private:
     float m_listBottom = 0.0f;
     ScrollUI::Controller m_scroll;
 
+    bool m_hoverDeviceBtn = false;
+    int m_hoverDeviceIdx = -1;
     int m_hoverMuteIdx = -99; // -99=none, -1=master, >=0=session
     int m_hoverFooterBtn = -1; // 0=settings, 1=win mixer
     int m_dragRowIdx = -99; // -99=none, -1=master, >=0=session
     bool m_trackingMouse = false;
 
-    std::map<std::wstring, HICON> m_iconHandles;
+    ID2D1HwndRenderTarget* m_iconCacheTarget = nullptr;
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
 };

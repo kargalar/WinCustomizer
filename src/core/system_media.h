@@ -45,6 +45,25 @@ bool SetAudioSessionVolume(const std::wstring& sessionId, int percent);
 bool SetAudioSessionMute(const std::wstring& sessionId, bool muted);
 bool ToggleAudioSessionMute(const std::wstring& sessionId);
 
+// Audio Output Devices (Playback Endpoints)
+enum class AudioDeviceType {
+    Speaker = 0,
+    Headphones,
+    Headset,
+    Monitor,
+    Other
+};
+
+struct AudioOutputDevice {
+    std::wstring id;
+    std::wstring name;
+    bool isDefault = false;
+    AudioDeviceType type = AudioDeviceType::Speaker;
+};
+std::vector<AudioOutputDevice> GetAudioOutputDevices();
+AudioDeviceType GetDefaultAudioOutputDeviceType();
+bool SetDefaultAudioOutputDevice(const std::wstring& deviceId);
+
 // Monitor Brightness (Laptop LCD IOCTL + External DDC/CI Dxva2)
 struct MonitorBrightnessInfo {
     std::wstring id;

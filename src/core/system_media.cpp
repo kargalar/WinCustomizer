@@ -1508,6 +1508,220 @@ bool ToggleAudioSessionMute(const std::wstring& sessionId) {
     return newMuted;
 }
 
+namespace {
+
+constexpr PROPERTYKEY kPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14
+};
+
+constexpr PROPERTYKEY kPkeyAudioEndpointFormFactor = {
+    {0x1da5d803, 0xd492, 0x4edd, {0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e}}, 0
+};
+
+constexpr CLSID kClsidPolicyConfigClient = {
+    0x870af99c, 0x171d, 0x4f9e, {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}
+};
+
+constexpr IID kIidPolicyConfig = {
+    0xf8679f50, 0x850a, 0x41cf, {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}
+};
+
+struct IPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, void**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, void*, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+AudioDeviceType ClassifyEndpointFormFactor(UINT ff, const std::wstring& name) {
+    switch (ff) {
+    case Headphones:
+        return AudioDeviceType::Headphones;
+    case Headset:
+        return AudioDeviceType::Headset;
+    case DigitalAudioDisplayDevice:
+        return AudioDeviceType::Monitor;
+    case LineLevel:
+    case SPDIF:
+        return AudioDeviceType::Speaker;
+    default:
+        break;
+    }
+    std::wstring low = ToLowerStr(name);
+    const bool mentionsSpeaker =
+        low.find(L"speaker") != std::wstring::npos ||
+        low.find(L"hoparl") != std::wstring::npos;
+    if (!(ff == Speakers && mentionsSpeaker)) {
+        if (low.find(L"headset") != std::wstring::npos) {
+            return AudioDeviceType::Headset;
+        }
+        if (low.find(L"headphone") != std::wstring::npos || low.find(L"kulakl") != std::wstring::npos ||
+            low.find(L"earphone") != std::wstring::npos || low.find(L"buds") != std::wstring::npos ||
+            low.find(L"airpods") != std::wstring::npos) {
+            return AudioDeviceType::Headphones;
+        }
+    }
+    if (ff == Speakers) {
+        return AudioDeviceType::Speaker;
+    }
+    if (low.find(L"hdmi") != std::wstring::npos || low.find(L"displayport") != std::wstring::npos ||
+        low.find(L"monitor") != std::wstring::npos || low.find(L"nvidia") != std::wstring::npos ||
+        low.find(L"amd high definition") != std::wstring::npos) {
+        return AudioDeviceType::Monitor;
+    }
+    return AudioDeviceType::Speaker;
+}
+
+} // namespace
+
+std::vector<AudioOutputDevice> GetAudioOutputDevices() {
+    std::vector<AudioOutputDevice> devices;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return devices;
+    }
+
+    std::wstring defaultId;
+    {
+        ComPtr<IMMDevice> defDev;
+        if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) && defDev) {
+            LPWSTR idStr = nullptr;
+            if (SUCCEEDED(defDev->GetId(&idStr)) && idStr) {
+                defaultId = idStr;
+                CoTaskMemFree(idStr);
+            }
+        }
+    }
+
+    ComPtr<IMMDeviceCollection> collection;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) || !collection) {
+        return devices;
+    }
+
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count)) || count == 0) {
+        return devices;
+    }
+
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(collection->Item(i, &dev)) || !dev) continue;
+
+        LPWSTR idStr = nullptr;
+        std::wstring devId;
+        if (SUCCEEDED(dev->GetId(&idStr)) && idStr) {
+            devId = idStr;
+            CoTaskMemFree(idStr);
+        }
+        if (devId.empty()) continue;
+
+        std::wstring friendlyName;
+        UINT formFactor = UnknownFormFactor;
+        ComPtr<IPropertyStore> props;
+        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+            PROPVARIANT pvName;
+            PropVariantInit(&pvName);
+            if (SUCCEEDED(props->GetValue(kPkeyDeviceFriendlyName, &pvName))) {
+                if (pvName.vt == VT_LPWSTR && pvName.pwszVal) {
+                    friendlyName = TrimStr(pvName.pwszVal);
+                }
+                PropVariantClear(&pvName);
+            }
+
+            PROPVARIANT pvForm;
+            PropVariantInit(&pvForm);
+            if (SUCCEEDED(props->GetValue(kPkeyAudioEndpointFormFactor, &pvForm))) {
+                if (pvForm.vt == VT_UI4) {
+                    formFactor = pvForm.uintVal;
+                }
+                PropVariantClear(&pvForm);
+            }
+        }
+
+        if (friendlyName.empty()) {
+            friendlyName = Loc(L"Audio Output", L"Ses Çıkışı");
+        }
+
+        AudioOutputDevice info;
+        info.id = std::move(devId);
+        info.isDefault = (!defaultId.empty() && info.id == defaultId);
+        info.type = ClassifyEndpointFormFactor(formFactor, friendlyName);
+        info.name = std::move(friendlyName);
+        devices.push_back(std::move(info));
+    }
+
+    std::stable_sort(devices.begin(), devices.end(), [](const AudioOutputDevice& a, const AudioOutputDevice& b) {
+        if (a.isDefault != b.isDefault) return a.isDefault;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return devices;
+}
+
+AudioDeviceType GetDefaultAudioOutputDeviceType() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return AudioDeviceType::Speaker;
+    }
+
+    ComPtr<IMMDevice> defDev;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &defDev)) || !defDev) {
+        return AudioDeviceType::Speaker;
+    }
+
+    std::wstring friendlyName;
+    UINT formFactor = UnknownFormFactor;
+    ComPtr<IPropertyStore> props;
+    if (SUCCEEDED(defDev->OpenPropertyStore(STGM_READ, &props)) && props) {
+        PROPVARIANT pvName;
+        PropVariantInit(&pvName);
+        if (SUCCEEDED(props->GetValue(kPkeyDeviceFriendlyName, &pvName))) {
+            if (pvName.vt == VT_LPWSTR && pvName.pwszVal) {
+                friendlyName = TrimStr(pvName.pwszVal);
+            }
+            PropVariantClear(&pvName);
+        }
+
+        PROPVARIANT pvForm;
+        PropVariantInit(&pvForm);
+        if (SUCCEEDED(props->GetValue(kPkeyAudioEndpointFormFactor, &pvForm))) {
+            if (pvForm.vt == VT_UI4) {
+                formFactor = pvForm.uintVal;
+            }
+            PropVariantClear(&pvForm);
+        }
+    }
+
+    return ClassifyEndpointFormFactor(formFactor, friendlyName);
+}
+
+bool SetDefaultAudioOutputDevice(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+
+    ComPtr<IPolicyConfig> policyConfig;
+    HRESULT hr = CoCreateInstance(kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+                                  kIidPolicyConfig, reinterpret_cast<void**>(policyConfig.GetAddressOf()));
+    if (FAILED(hr) || !policyConfig) return false;
+
+    HRESULT hrConsole = policyConfig->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+    HRESULT hrMedia   = policyConfig->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+    HRESULT hrComm    = policyConfig->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+
+    if (SUCCEEDED(hrConsole) || SUCCEEDED(hrMedia) || SUCCEEDED(hrComm)) {
+        VolumeMonitor::Instance().Rebind();
+        return true;
+    }
+    return false;
+}
+
 std::vector<MonitorBrightnessInfo> GetMonitorBrightnessList() {
     return BrightnessWorker::Instance().GetMonitorList();
 }

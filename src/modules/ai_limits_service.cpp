@@ -537,14 +537,17 @@ bool TryFetchAntigravityGeminiQuota(AiProviderQuota& out) {
 
             if (winStr == "5h") {
                 b.label = Loc(L"5h Limit", L"5 Saatlik Limit");
+                b.windowKind = AiQuotaWindowKind::FiveHour;
                 fiveHourBucket = std::move(b);
                 hasFiveHour = true;
             } else if (winStr == "weekly") {
                 b.label = Loc(L"Weekly Limit", L"Haftalık Limit");
+                b.windowKind = AiQuotaWindowKind::Weekly;
                 weeklyBucket = std::move(b);
                 hasWeekly = true;
             } else {
                 b.label = Utf8ToWide(nameStr.empty() ? winStr : nameStr);
+                b.windowKind = AiQuotaWindowKind::Other;
                 otherBuckets.push_back(std::move(b));
             }
         }
@@ -827,7 +830,15 @@ void AiLimitsService::FetchGptQuota(AiProviderQuota& out) {
         ExtractJsonNumber(winObj, "reset_after_seconds", resetAfter);
 
         AiQuotaBucket b;
-        b.label = FormatWindowLabel(static_cast<int64_t>(winSec), isSecondary);
+        int64_t winSecInt = static_cast<int64_t>(winSec);
+        b.label = FormatWindowLabel(winSecInt, isSecondary);
+        if (winSecInt >= 5 * 86400 || (winSecInt == 0 && isSecondary)) {
+            b.windowKind = AiQuotaWindowKind::Weekly;
+        } else if ((winSecInt > 0 && winSecInt <= 12 * 3600) || (winSecInt == 0 && !isSecondary)) {
+            b.windowKind = AiQuotaWindowKind::FiveHour;
+        } else {
+            b.windowKind = AiQuotaWindowKind::Other;
+        }
         b.remainingPct = std::clamp(static_cast<int>(std::lround(100.0 - usedPct)), 0, 100);
         if (resetAt > 0.0) {
             b.resetAtEpochSec = static_cast<int64_t>(resetAt);
@@ -1139,6 +1150,21 @@ void AiLimitsService::SwitchAntigravityAccountAsync() {
         RunCommandCaptureStdout(agyPath + L" login", tmp, 180000);
         RefreshAsync(true);
     }).detach();
+}
+
+int AiLimitsService::GetDisplayRemainingPct(const AiProviderQuota& q, int windowMode) {
+    if (!q.available) return -1;
+    AiQuotaWindowKind target = (windowMode == 1) ? AiQuotaWindowKind::Weekly : AiQuotaWindowKind::FiveHour;
+    for (const auto& b : q.buckets) {
+        if (b.windowKind == target && b.remainingPct >= 0) {
+            return b.remainingPct;
+        }
+    }
+    if (q.summaryRemainingPct >= 0) return q.summaryRemainingPct;
+    for (const auto& b : q.buckets) {
+        if (b.remainingPct >= 0) return b.remainingPct;
+    }
+    return -1;
 }
 
 std::wstring AiLimitsService::FormatCountdown(int64_t resetAtEpochSec) {

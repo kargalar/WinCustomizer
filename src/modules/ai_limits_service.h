@@ -6,10 +6,17 @@
 #include <vector>
 #include <windows.h>
 
+enum class AiQuotaWindowKind : int {
+    Other = 0,
+    FiveHour = 1,
+    Weekly = 2
+};
+
 struct AiQuotaBucket {
     std::wstring label;
     int remainingPct = -1;       // 0..100, -1 if unavailable
     int64_t resetAtEpochSec = 0; // Unix epoch seconds, 0 if unknown
+    AiQuotaWindowKind windowKind = AiQuotaWindowKind::Other;
 };
 
 struct AiProviderQuota {
@@ -47,6 +54,7 @@ public:
     void LaunchCodexLogin();
     void SwitchAntigravityAccountAsync();
 
+    static int GetDisplayRemainingPct(const AiProviderQuota& q, int windowMode);
     static std::wstring FormatCountdown(int64_t resetAtEpochSec);
     static D2D1_COLOR_F ColorForRemainingPct(int pct);
     static void DrawGeminiIcon(D2DRenderer& d2d, const D2D1_RECT_F& rect);

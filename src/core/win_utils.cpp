@@ -5,6 +5,7 @@
 #include "ui/file_dialog.h"
 #include "ui/file_op_progress.h"
 #include "ui/input_dialog.h"
+#include "ui/open_with_dialog.h"
 #include "core/theme.h"
 #include <algorithm>
 #include <commdlg.h>
@@ -439,6 +440,13 @@ bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog, HWND own
     if (ShellExecuteExW(&sei)) return true;
 
     DWORD err = GetLastError();
+    if (err == ERROR_NO_ASSOCIATION && !IsDirectory(path)) {
+        const auto& cfg = AppConfig::Instance();
+        if (cfg.explorerEnabled && cfg.explorerInterceptOpenWith) {
+            OpenWithDialog::Instance().Show(path);
+            return true;
+        }
+    }
     if (showErrorDialog && err != ERROR_CANCELLED) {
         ShowFileErrorDialog(owner, Loc(L"Could Not Open File", L"Dosya Açılamadı"),
                             Loc(L"This file could not be opened with the default application.", L"Bu dosya varsayılan uygulama ile açılamadı."),

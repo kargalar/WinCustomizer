@@ -1,6 +1,8 @@
 #include "core/d2d_renderer.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
+#include <algorithm>
+#include <cmath>
 #include <commoncontrols.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -76,6 +78,7 @@ void D2DRenderer::CreateTextFormats() {
     makeFmt(L"Segoe UI Variable Text",    11.5f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtSmall);
     makeFmt(L"Cascadia Mono",             11.5f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtMono);
     makeFmt(L"Segoe Fluent Icons",        14.0f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtIcon);
+    makeFmt(L"Segoe Fluent Icons",        10.5f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtIconMini);
     makeFmt(L"Segoe Fluent Icons",        24.0f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtIconLarge);
     makeFmt(L"Segoe UI Emoji",            15.0f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtEmoji);
     makeFmt(L"Segoe UI Emoji",            26.0f, DWRITE_FONT_WEIGHT_NORMAL,    m_fmtEmojiLarge);
@@ -150,6 +153,52 @@ void D2DRenderer::StrokeRoundRect(const D2D1_RECT_F& r, float radius, const D2D1
 void D2DRenderer::DrawLine(float x1, float y1, float x2, float y2, const D2D1_COLOR_F& color, float width) {
     if (!m_rt || !m_brush) return;
     m_rt->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2), Brush(color), width);
+}
+
+void D2DRenderer::DrawCircularRing(float cx, float cy, float radius, float strokeWidth, float fraction,
+                                   const D2D1_COLOR_F& trackColor, const D2D1_COLOR_F& fillColor) {
+    if (!m_rt || !m_brush || !g_d2dFactory || radius <= 0.5f) return;
+
+    // Background track circle
+    D2D1_ELLIPSE ellipse = D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius);
+    m_rt->DrawEllipse(ellipse, Brush(trackColor), strokeWidth);
+
+    float f = std::clamp(fraction, 0.0f, 1.0f);
+    if (f <= 0.005f) return;
+
+    if (f >= 0.995f) {
+        m_rt->DrawEllipse(ellipse, Brush(fillColor), strokeWidth);
+        return;
+    }
+
+    constexpr float kTwoPi = 6.28318530718f;
+    float angle = f * kTwoPi;
+    D2D1_POINT_2F startPt = D2D1::Point2F(cx, cy - radius);
+    D2D1_POINT_2F endPt   = D2D1::Point2F(cx + radius * std::sin(angle), cy - radius * std::cos(angle));
+
+    ComPtr<ID2D1PathGeometry> geo;
+    if (FAILED(g_d2dFactory->CreatePathGeometry(&geo)) || !geo) return;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink)) || !sink) return;
+
+    sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+    D2D1_ARC_SEGMENT arc{};
+    arc.point = endPt;
+    arc.size = D2D1::SizeF(radius, radius);
+    arc.rotationAngle = 0.0f;
+    arc.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+    arc.arcSize = (f > 0.5f) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+    sink->AddArc(arc);
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+    sink->Close();
+
+    ComPtr<ID2D1StrokeStyle> strokeStyle;
+    D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND);
+    g_d2dFactory->CreateStrokeStyle(ssp, nullptr, 0, &strokeStyle);
+
+    m_rt->DrawGeometry(geo.Get(), Brush(fillColor), strokeWidth, strokeStyle.Get());
 }
 
 void D2DRenderer::DrawTextStr(const std::wstring& text, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,

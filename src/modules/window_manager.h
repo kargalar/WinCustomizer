@@ -100,6 +100,9 @@ private:
     void DetachTopmostBorder(HWND target);
     void UpdateAllTopmostBorders();
     void ClearAllTopmostBorders();
+    void ApplyInvisibleBorder(HWND hwnd);
+    void ApplyInvisibleBordersToAll();
+    void RestoreAllInvisibleBorders();
     void ToggleBorderless(HWND hwnd);
     void ToggleRoll(HWND hwnd, int forceDir = 0); // 0=toggle, 1=roll, -1=unroll
     void AdjustOpacity(HWND hwnd, int delta);
@@ -112,6 +115,11 @@ private:
     HWND m_hostHwnd = nullptr;
     HWINEVENTHOOK m_winEventHook = nullptr;
     HWINEVENTHOOK m_showEventHook = nullptr;
+    HWINEVENTHOOK m_borderShowHook = nullptr;
+    HWINEVENTHOOK m_borderUncloakHook = nullptr;
+    HWINEVENTHOOK m_borderFgHook = nullptr;
+    bool m_invisibleBordersActive = false;
+    std::set<HWND> m_invisibleBorderWindows;
     UINT_PTR m_dragTimerId = 0;
     UINT_PTR m_autoPlaceTimerId = 0;
     UINT_PTR m_topmostBorderTimerId = 0;

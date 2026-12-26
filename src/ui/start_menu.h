@@ -1,8 +1,10 @@
 #pragma once
 #include "core/d2d_renderer.h"
+#include "core/math_eval.h"
 #include "core/scroll_helper.h"
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <windows.h>
@@ -46,7 +48,14 @@ private:
     void IndexInstalledApps();
     void UpdateFilteredList();
     void SyncSearchQueryFromEdit();
+    bool HasMathResult() const { return m_mathResult.has_value(); }
+    int MathRowOffset() const { return m_mathResult.has_value() ? 1 : 0; }
     int GetListRowCount() const;
+    float GetListRowTop(int row) const;
+    float GetListRowHeight(int row) const;
+    float GetListTotalHeight(int totalRows) const;
+    int HitTestListRow(float y) const;
+    void CopyMathResult(bool withExpression = false);
     void EnsureSelectedRowVisible();
     void LaunchApp(const StartAppEntry& app);
     void SearchOnGoogle(const std::wstring& query);
@@ -81,6 +90,7 @@ private:
     bool m_appsIndexed = false;
 
     std::wstring m_searchQuery;
+    std::optional<MathEvalResult> m_mathResult;
     bool m_showAllApps = false;
     bool m_suppressDeactivate = false;
     float m_scrollY = 0.0f;

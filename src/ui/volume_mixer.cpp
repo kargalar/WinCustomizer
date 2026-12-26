@@ -1,4 +1,5 @@
 #include "ui/volume_mixer.h"
+#include "core/config.h"
 #include "core/i18n.h"
 #include "core/theme.h"
 #include "core/ui_tooltip.h"
@@ -8,13 +9,15 @@
 #include <shellapi.h>
 
 namespace {
-constexpr float kPopupWidth  = 340.0f;
-constexpr float kHeaderH     = 38.0f;
-constexpr float kMasterRowH  = 54.0f;
-constexpr float kSessionRowH = 54.0f;
-constexpr float kFooterH     = 42.0f;
-constexpr float kPad         = 12.0f;
-constexpr float kMaxListH    = 320.0f;
+constexpr float kPopupWidth   = 348.0f;
+constexpr float kHeaderH      = 38.0f;
+constexpr float kDeviceBarH   = 40.0f;
+constexpr float kDeviceRowH   = 32.0f;
+constexpr float kMasterRowH   = 56.0f;
+constexpr float kSessionRowH  = 56.0f;
+constexpr float kFooterH      = 42.0f;
+constexpr float kPad          = 12.0f;
+constexpr float kMaxListH     = 300.0f;
 constexpr UINT_PTR kTimerRefresh = 7301;
 
 std::wstring ToLowerKey(std::wstring s) {
@@ -23,7 +26,8 @@ std::wstring ToLowerKey(std::wstring s) {
 }
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
-    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+    return (r.right > r.left) && (r.bottom > r.top) &&
+           x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
 const wchar_t* VolumeGlyphFor(int pct, bool muted) {
@@ -31,6 +35,16 @@ const wchar_t* VolumeGlyphFor(int pct, bool muted) {
     if (pct < 33) return L"\uE993";          // Volume1
     if (pct < 66) return L"\uE994";          // Volume2
     return L"\uE767";                        // Volume3
+}
+
+const wchar_t* DeviceGlyphFor(SystemMedia::AudioDeviceType type) {
+    switch (type) {
+    case SystemMedia::AudioDeviceType::Headphones: return L"\uE7F6"; // Headphone
+    case SystemMedia::AudioDeviceType::Headset:    return L"\uE95B"; // Headset
+    case SystemMedia::AudioDeviceType::Monitor:    return L"\uE7F4"; // TVMonitor
+    case SystemMedia::AudioDeviceType::Speaker:
+    default:                                       return L"\uE7F5"; // Speakers
+    }
 }
 } // namespace
 
@@ -80,6 +94,9 @@ void VolumeMixerPopup::Show(POINT anchorScreenPt, std::function<void()> onChange
     m_anchorPt = anchorScreenPt;
     m_onChanged = std::move(onChanged);
     m_scrollY = 0.0f;
+    m_devicePickerOpen = false;
+    m_hoverDeviceBtn = false;
+    m_hoverDeviceIdx = -1;
     m_dragRowIdx = -99;
     m_hoverMuteIdx = -99;
     m_hoverFooterBtn = -1;
@@ -103,6 +120,7 @@ void VolumeMixerPopup::Hide() {
         m_scroll.StopAutoScroll(m_hwnd);
         if (GetCapture() == m_hwnd) ReleaseCapture();
         m_dragRowIdx = -99;
+        m_devicePickerOpen = false;
         if (IsWindowVisible(m_hwnd)) ShowWindow(m_hwnd, SW_HIDE);
     }
 }
@@ -110,95 +128,49 @@ void VolumeMixerPopup::Hide() {
 void VolumeMixerPopup::RefreshSessions() {
     m_masterVol = SystemMedia::GetVolumePercent();
     m_masterMuted = SystemMedia::IsMuted();
+    m_outputDevices = SystemMedia::GetAudioOutputDevices();
     m_sessions = SystemMedia::GetAudioSessions();
 }
 
 void VolumeMixerPopup::ClearIconCache() {
     m_iconCache.clear();
-    for (auto& [k, h] : m_iconHandles) {
-        if (h) DestroyIcon(h);
-    }
-    m_iconHandles.clear();
+    m_iconCacheTarget = nullptr;
 }
 
 ID2D1Bitmap* VolumeMixerPopup::GetAppIconBitmap(const std::wstring& exePath) {
     if (exePath.empty() || !m_d2d.Target()) return nullptr;
+    if (m_iconCacheTarget != m_d2d.Target()) {
+        m_iconCache.clear();
+        m_iconCacheTarget = m_d2d.Target();
+    }
+
     std::wstring key = ToLowerKey(exePath);
     auto cached = m_iconCache.find(key);
     if (cached != m_iconCache.end()) return cached->second.Get();
 
-    HICON hIcon = nullptr;
-    auto hIt = m_iconHandles.find(key);
-    if (hIt != m_iconHandles.end()) {
-        hIcon = hIt->second;
-    } else {
-        SHFILEINFOW sfi{};
-        if (SHGetFileInfoW(exePath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
-            hIcon = sfi.hIcon;
-            m_iconHandles[key] = hIcon;
-        }
-    }
-    if (!hIcon) return nullptr;
-
-    constexpr int sz = 32;
-    BITMAPV5HEADER bi{};
-    bi.bV5Size = sizeof(bi);
-    bi.bV5Width = sz;
-    bi.bV5Height = -sz;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask   = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask  = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    HDC screenDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screenDc);
-    void* bits = nullptr;
-    HBITMAP hBmp = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
-    ReleaseDC(nullptr, screenDc);
-
-    ComPtr<ID2D1Bitmap> d2dBmp;
-    if (hBmp && bits) {
-        HGDIOBJ old = SelectObject(memDc, hBmp);
-        memset(bits, 0, sz * sz * 4);
-        DrawIconEx(memDc, 0, 0, hIcon, sz, sz, 0, nullptr, DI_NORMAL);
-        SelectObject(memDc, old);
-
-        auto* px = static_cast<uint8_t*>(bits);
-        for (int i = 0; i < sz * sz; ++i) {
-            uint8_t a = px[i * 4 + 3];
-            px[i * 4 + 0] = static_cast<uint8_t>((px[i * 4 + 0] * a) / 255);
-            px[i * 4 + 1] = static_cast<uint8_t>((px[i * 4 + 1] * a) / 255);
-            px[i * 4 + 2] = static_cast<uint8_t>((px[i * 4 + 2] * a) / 255);
-        }
-
-        D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-        m_d2d.Target()->CreateBitmap(D2D1::SizeU(sz, sz), bits, sz * 4, props, &d2dBmp);
-    }
-    if (hBmp) DeleteObject(hBmp);
-    DeleteDC(memDc);
-
-    if (d2dBmp) {
-        m_iconCache[key] = d2dBmp;
-        return d2dBmp.Get();
-    }
-    return nullptr;
+    ComPtr<ID2D1Bitmap> d2dBmp = m_d2d.CreateBitmapFromShellPath(exePath);
+    m_iconCache[key] = d2dBmp;
+    return d2dBmp.Get();
 }
 
 void VolumeMixerPopup::LayoutAndPosition(POINT anchorScreenPt) {
     if (!m_hwnd) return;
+
+    float deviceListH = 0.0f;
+    if (m_devicePickerOpen) {
+        size_t cnt = std::max<size_t>(1, m_outputDevices.size());
+        deviceListH = static_cast<float>(cnt) * kDeviceRowH + 8.0f;
+    }
 
     float contentListH = m_sessions.empty() ? 40.0f : static_cast<float>(m_sessions.size()) * kSessionRowH;
     float visibleListH = std::min(contentListH, kMaxListH);
     m_maxScrollY = std::max(0.0f, contentListH - visibleListH);
     m_scrollY = std::clamp(m_scrollY, 0.0f, m_maxScrollY);
 
-    float totalDipH = kHeaderH + kMasterRowH + 10.0f + visibleListH + kFooterH;
-    m_listTop = kHeaderH + kMasterRowH + 10.0f;
+    float masterTop = kHeaderH + kDeviceBarH + deviceListH + 2.0f;
+    m_listTop = masterTop + kMasterRowH + 10.0f;
     m_listBottom = m_listTop + visibleListH;
+    float totalDipH = m_listBottom + kFooterH;
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
     int pxW = WinUtils::Scale(static_cast<int>(kPopupWidth), scale);
@@ -233,6 +205,88 @@ void VolumeMixerPopup::Paint() {
     m_d2d.DrawTextStr(Loc(L"Volume Mixer", L"Ses Karıştırıcısı"), hdrTitle, m_d2d.FontHeading(), Theme::TextPrimary);
     m_d2d.DrawLine(kPad, kHeaderH, sz.width - kPad, kHeaderH, Theme::BorderSubtle, 1.0f);
 
+    // Output Device Selector Bar
+    float curY = kHeaderH + 6.0f;
+    m_deviceBtn = D2D1::RectF(kPad, curY, sz.width - kPad, curY + kDeviceBarH - 8.0f);
+    D2D1_COLOR_F devBg = m_devicePickerOpen
+        ? Theme::BgSelected
+        : (m_hoverDeviceBtn ? Theme::BgHover : Theme::BgElevated);
+    D2D1_COLOR_F devBorder = m_devicePickerOpen
+        ? Theme::BorderAccent
+        : (m_hoverDeviceBtn ? Theme::BorderHover : Theme::BorderSubtle);
+    m_d2d.FillRoundRect(m_deviceBtn, 8.0f, devBg);
+    m_d2d.StrokeRoundRect(m_deviceBtn, 8.0f, devBorder, 1.0f);
+
+    const SystemMedia::AudioOutputDevice* activeDev = nullptr;
+    for (const auto& d : m_outputDevices) {
+        if (d.isDefault) { activeDev = &d; break; }
+    }
+    if (!activeDev && !m_outputDevices.empty()) activeDev = &m_outputDevices[0];
+
+    D2D1_RECT_F devIconR = D2D1::RectF(m_deviceBtn.left + 8.0f, m_deviceBtn.top,
+                                       m_deviceBtn.left + 30.0f, m_deviceBtn.bottom);
+    m_d2d.DrawTextStr(activeDev ? DeviceGlyphFor(activeDev->type) : L"\uE7F5",
+                      devIconR, m_d2d.FontIcon(), Theme::AccentHover,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+    D2D1_RECT_F devNameR = D2D1::RectF(devIconR.right + 6.0f, m_deviceBtn.top,
+                                       m_deviceBtn.right - 26.0f, m_deviceBtn.bottom);
+    m_d2d.DrawTextStr(activeDev ? activeDev->name : Loc(L"No Output Device", L"Ses Çıkış Cihazı Yok"),
+                      devNameR, m_d2d.FontSmall(), Theme::TextPrimary);
+
+    D2D1_RECT_F chevR = D2D1::RectF(m_deviceBtn.right - 24.0f, m_deviceBtn.top,
+                                    m_deviceBtn.right - 6.0f, m_deviceBtn.bottom);
+    m_d2d.DrawTextStr(m_devicePickerOpen ? L"\uE70E" : L"\uE70D",
+                      chevR, m_d2d.FontIconMini(), Theme::TextSecondary,
+                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+    curY = m_deviceBtn.bottom + 4.0f;
+
+    // Expandable Output Device List
+    m_deviceRowRects.clear();
+    if (m_devicePickerOpen) {
+        size_t cnt = std::max<size_t>(1, m_outputDevices.size());
+        float boxH = static_cast<float>(cnt) * kDeviceRowH + 4.0f;
+        D2D1_RECT_F boxR = D2D1::RectF(kPad, curY, sz.width - kPad, curY + boxH);
+        m_d2d.FillRoundRect(boxR, 8.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(boxR, 8.0f, Theme::BorderSubtle, 1.0f);
+
+        if (m_outputDevices.empty()) {
+            m_d2d.DrawTextStr(Loc(L"No active output devices", L"Aktif ses çıkış cihazı bulunamadı"),
+                              boxR, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else {
+            float ry = curY + 2.0f;
+            for (int i = 0; i < static_cast<int>(m_outputDevices.size()); ++i) {
+                const auto& dev = m_outputDevices[i];
+                D2D1_RECT_F rowR = D2D1::RectF(boxR.left + 3.0f, ry + 1.0f, boxR.right - 3.0f, ry + kDeviceRowH - 1.0f);
+                m_deviceRowRects.push_back(rowR);
+
+                if (dev.isDefault) {
+                    m_d2d.FillRoundRect(rowR, 6.0f, Theme::BgSelected);
+                } else if (m_hoverDeviceIdx == i) {
+                    m_d2d.FillRoundRect(rowR, 6.0f, Theme::BgHover);
+                }
+
+                D2D1_RECT_F icR = D2D1::RectF(rowR.left + 6.0f, rowR.top, rowR.left + 28.0f, rowR.bottom);
+                m_d2d.DrawTextStr(DeviceGlyphFor(dev.type), icR, m_d2d.FontIcon(),
+                                  dev.isDefault ? Theme::AccentHover : Theme::TextSecondary,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+                D2D1_RECT_F txtR = D2D1::RectF(icR.right + 6.0f, rowR.top, rowR.right - 26.0f, rowR.bottom);
+                m_d2d.DrawTextStr(dev.name, txtR, m_d2d.FontSmall(),
+                                  dev.isDefault ? Theme::TextPrimary : Theme::TextSecondary);
+
+                if (dev.isDefault) {
+                    D2D1_RECT_F chkR = D2D1::RectF(rowR.right - 24.0f, rowR.top, rowR.right - 6.0f, rowR.bottom);
+                    m_d2d.DrawTextStr(L"\uE73E", chkR, m_d2d.FontIconMini(), Theme::AccentHover,
+                                      DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                }
+                ry += kDeviceRowH;
+            }
+        }
+        curY = boxR.bottom + 4.0f;
+    }
+
     m_rows.clear();
 
     auto drawSliderRow = [&](int rowIdx, float topY, const std::wstring& label, const std::wstring& exePath,
@@ -243,18 +297,21 @@ void VolumeMixerPopup::Paint() {
 
         // Top sub-row: Icon + Name + %
         float labelY = row.rowRect.top + 2.0f;
-        float iconSz = 18.0f;
-        D2D1_RECT_F icR = D2D1::RectF(row.rowRect.left + 2.0f, labelY + 1.0f,
-                                      row.rowRect.left + 2.0f + iconSz, labelY + 1.0f + iconSz);
+        float iconSz = 20.0f;
+        D2D1_RECT_F icR = D2D1::RectF(row.rowRect.left + 2.0f, labelY,
+                                      row.rowRect.left + 2.0f + iconSz, labelY + iconSz);
         if (rowIdx == -1) {
-            m_d2d.DrawTextStr(VolumeGlyphFor(volPct, muted), icR, m_d2d.FontSmall(),
-                              muted ? Theme::TextMuted : Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_d2d.DrawTextStr(VolumeGlyphFor(volPct, muted), icR, m_d2d.FontIcon(),
+                              muted ? Theme::TextMuted : Theme::AccentHover,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         } else if (isSysSounds) {
-            m_d2d.DrawTextStr(L"\uE7F6", icR, m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_d2d.DrawTextStr(L"\uE7F5", icR, m_d2d.FontIcon(), Theme::TextSecondary,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         } else if (ID2D1Bitmap* bmp = GetAppIconBitmap(exePath)) {
             rt->DrawBitmap(bmp, icR, muted ? 0.5f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
         } else {
-            m_d2d.DrawTextStr(L"\uE767", icR, m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+            m_d2d.DrawTextStr(L"\uE8D6", icR, m_d2d.FontIcon(), Theme::TextSecondary,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         }
 
         D2D1_RECT_F nameR = D2D1::RectF(icR.right + 8.0f, labelY, row.rowRect.right - 46.0f, labelY + 20.0f);
@@ -268,20 +325,20 @@ void VolumeMixerPopup::Paint() {
                           muted ? Theme::TextMuted : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
 
         // Bottom sub-row: Mute button + Slider
-        float ctrlY = row.rowRect.top + 25.0f;
-        row.muteBtn = D2D1::RectF(row.rowRect.left, ctrlY, row.rowRect.left + 26.0f, ctrlY + 22.0f);
+        float ctrlY = row.rowRect.top + 26.0f;
+        row.muteBtn = D2D1::RectF(row.rowRect.left, ctrlY, row.rowRect.left + 28.0f, ctrlY + 24.0f);
         if (m_hoverMuteIdx == rowIdx) {
             m_d2d.FillRoundRect(row.muteBtn, 6.0f, Theme::BgHover);
         }
-        m_d2d.DrawTextStr(VolumeGlyphFor(volPct, muted), row.muteBtn, m_d2d.FontSmall(),
+        m_d2d.DrawTextStr(VolumeGlyphFor(volPct, muted), row.muteBtn, m_d2d.FontIcon(),
                           muted ? Theme::Danger : (m_hoverMuteIdx == rowIdx ? Theme::TextPrimary : Theme::TextSecondary),
-                          DWRITE_TEXT_ALIGNMENT_CENTER);
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
         float trackL = row.muteBtn.right + 8.0f;
         float trackR = row.rowRect.right - 4.0f;
-        float trackCY = ctrlY + 11.0f;
+        float trackCY = ctrlY + 12.0f;
         row.sliderTrack = D2D1::RectF(trackL, trackCY - 2.0f, trackR, trackCY + 2.0f);
-        row.sliderHit = D2D1::RectF(trackL - 6.0f, ctrlY, trackR + 6.0f, ctrlY + 22.0f);
+        row.sliderHit = D2D1::RectF(trackL - 6.0f, ctrlY, trackR + 6.0f, ctrlY + 24.0f);
 
         m_d2d.FillRoundRect(row.sliderTrack, 2.0f, Theme::BgSelected);
         float frac = muted ? 0.0f : (static_cast<float>(std::clamp(volPct, 0, 100)) / 100.0f);
@@ -297,10 +354,10 @@ void VolumeMixerPopup::Paint() {
     };
 
     // Master row
-    drawSliderRow(-1, kHeaderH + 2.0f, Loc(L"Master Volume", L"Ana Ses"), L"", false, m_masterVol, m_masterMuted);
+    drawSliderRow(-1, curY, Loc(L"Master Volume", L"Ana Ses"), L"", false, m_masterVol, m_masterMuted);
 
     // Divider between Master and Per-App sessions
-    float divY = kHeaderH + kMasterRowH + 4.0f;
+    float divY = curY + kMasterRowH + 4.0f;
     m_d2d.DrawLine(kPad, divY, sz.width - kPad, divY, Theme::BorderSubtle, 1.0f);
 
     // Clipped scrollable per-app session list
@@ -391,8 +448,10 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
     case WM_TIMER:
         if (wParam == kTimerRefresh && self->m_dragRowIdx == -99) {
             size_t oldCount = self->m_sessions.size();
+            size_t oldDevCount = self->m_outputDevices.size();
             self->RefreshSessions();
-            if (self->m_sessions.size() != oldCount) {
+            if (self->m_sessions.size() != oldCount ||
+                (self->m_devicePickerOpen && self->m_outputDevices.size() != oldDevCount)) {
                 self->LayoutAndPosition(self->m_anchorPt);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -414,6 +473,35 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
                 self->m_scrollY = std::clamp(newScroll, 0.0f, self->m_maxScrollY);
             })) {
             return 0;
+        }
+
+        if (PtIn(self->m_deviceBtn, x, y)) {
+            self->m_devicePickerOpen = !self->m_devicePickerOpen;
+            self->m_hoverDeviceIdx = -1;
+            if (self->m_devicePickerOpen) {
+                self->m_outputDevices = SystemMedia::GetAudioOutputDevices();
+            }
+            self->LayoutAndPosition(self->m_anchorPt);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+
+        if (self->m_devicePickerOpen) {
+            for (int i = 0; i < static_cast<int>(self->m_deviceRowRects.size()) &&
+                            i < static_cast<int>(self->m_outputDevices.size()); ++i) {
+                if (PtIn(self->m_deviceRowRects[i], x, y)) {
+                    if (!self->m_outputDevices[i].isDefault) {
+                        SystemMedia::SetDefaultAudioOutputDevice(self->m_outputDevices[i].id);
+                    }
+                    self->m_devicePickerOpen = false;
+                    self->m_hoverDeviceIdx = -1;
+                    self->RefreshSessions();
+                    self->LayoutAndPosition(self->m_anchorPt);
+                    if (self->m_onChanged) self->m_onChanged();
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+            }
         }
 
         if (PtIn(self->m_settingsBtn, x, y)) {
@@ -489,6 +577,13 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
             self->m_trackingMouse = true;
         }
 
+        bool hDevBtn = PtIn(self->m_deviceBtn, x, y);
+        int hDevIdx = -1;
+        if (self->m_devicePickerOpen) {
+            for (int i = 0; i < static_cast<int>(self->m_deviceRowRects.size()); ++i) {
+                if (PtIn(self->m_deviceRowRects[i], x, y)) { hDevIdx = i; break; }
+            }
+        }
         int hMute = -99;
         for (const auto& r : self->m_rows) {
             if (r.index >= 0 && (y < self->m_listTop || y > self->m_listBottom)) continue;
@@ -498,12 +593,17 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         if (PtIn(self->m_settingsBtn, x, y)) hFoot = 0;
         else if (PtIn(self->m_winMixerBtn, x, y)) hFoot = 1;
 
-        if (sbHoverChanged || hMute != self->m_hoverMuteIdx || hFoot != self->m_hoverFooterBtn) {
+        if (sbHoverChanged || hDevBtn != self->m_hoverDeviceBtn || hDevIdx != self->m_hoverDeviceIdx ||
+            hMute != self->m_hoverMuteIdx || hFoot != self->m_hoverFooterBtn) {
+            self->m_hoverDeviceBtn = hDevBtn;
+            self->m_hoverDeviceIdx = hDevIdx;
             self->m_hoverMuteIdx = hMute;
             self->m_hoverFooterBtn = hFoot;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
-        if (hMute != -99) {
+        if (hDevBtn) {
+            UiTooltip::Instance().Update(hwnd, Loc(L"Switch Audio Output Device", L"Ses Çıkış Cihazını Değiştir"), self->m_deviceBtn);
+        } else if (hMute != -99) {
             bool found = false;
             for (const auto& r : self->m_rows) {
                 if (r.index != hMute) continue;
@@ -531,7 +631,10 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         self->m_trackingMouse = false;
         UiTooltip::Instance().Hide(hwnd);
         self->m_scroll.OnMouseLeave();
-        if (self->m_hoverMuteIdx != -99 || self->m_hoverFooterBtn != -1) {
+        if (self->m_hoverDeviceBtn || self->m_hoverDeviceIdx != -1 ||
+            self->m_hoverMuteIdx != -99 || self->m_hoverFooterBtn != -1) {
+            self->m_hoverDeviceBtn = false;
+            self->m_hoverDeviceIdx = -1;
             self->m_hoverMuteIdx = -99;
             self->m_hoverFooterBtn = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -546,7 +649,8 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         float x = sp.x / scale;
         float y = sp.y / scale;
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        int step = (delta > 0) ? 5 : -5;
+        int stepVal = std::clamp(AppConfig::Instance().volumeStep, 1, 50);
+        int step = (delta > 0) ? stepVal : -stepVal;
 
         // If hovering over Master or a session slider, adjust its volume directly
         for (const auto& r : self->m_rows) {
@@ -583,7 +687,14 @@ LRESULT CALLBACK VolumeMixerPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         return 0;
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
-            if (!self->m_scroll.StopAutoScroll(hwnd)) self->Hide();
+            if (self->m_devicePickerOpen) {
+                self->m_devicePickerOpen = false;
+                self->m_hoverDeviceIdx = -1;
+                self->LayoutAndPosition(self->m_anchorPt);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else if (!self->m_scroll.StopAutoScroll(hwnd)) {
+                self->Hide();
+            }
         }
         return 0;
     case WM_CAPTURECHANGED:

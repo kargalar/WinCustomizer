@@ -39,7 +39,7 @@ void HookManager::ApplyConfig() {
     bool needMouse = (cfg.contextMenuEnabled && cfg.contextMenuDesktop) ||
                      (cfg.windowManagerEnabled && cfg.altSnapEnabled) ||
                      cfg.shortcutsEnabled ||
-                     (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty()) ||
+                     (cfg.textCaptureEnabled && (!cfg.textCaptureShortcut.empty() || !cfg.textTranslateShortcut.empty())) ||
                      (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty());
     if (needMouse && !m_mouseHook) {
         m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandleW(nullptr), 0);
@@ -52,11 +52,13 @@ void HookManager::ApplyConfig() {
                         (cfg.startMenuEnabled && cfg.interceptWinKey) ||
                         (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty()) ||
                         (cfg.notificationsEnabled && cfg.notificationsInterceptWinN) ||
+                        (cfg.quickSettingsEnabled && cfg.quickSettingsInterceptWinA) ||
                         cfg.windowManagerEnabled ||
                         cfg.shortcutsEnabled ||
                         cfg.monitorSwitcherEnabled ||
                         cfg.mediaFlyoutEnabled ||
-                        cfg.textCaptureEnabled;
+                        cfg.textCaptureEnabled ||
+                        cfg.taskbarDeviceConnectToast;
     if (needKeyboard && !m_keyboardHook) {
         m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
     } else if (!needKeyboard && m_keyboardHook) {
@@ -103,6 +105,21 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
             }
             if (!TextCapture::Instance().IsActive()) {
                 PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_CAPTURE, 0, 0);
+            }
+            return 1;
+        }
+
+        // Configurable Screen Text Translate (OCR + Translate) mouse shortcut
+        if (TextCapture::Instance().MatchesTranslateMouseShortcut(wParam, *info, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            if (!TextCapture::Instance().IsActive()) {
+                PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_TRANSLATE, 0, 0);
             }
             return 1;
         }
@@ -205,6 +222,20 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
         bool isUp   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         const auto& cfg = AppConfig::Instance();
 
+        // Caps Lock & Num Lock OSD toast notifications (non-injected, non-repeat keydowns)
+        if ((kb->vkCode == VK_CAPITAL || kb->vkCode == VK_NUMLOCK) && (kb->flags & LLKHF_INJECTED) == 0) {
+            bool& held = (kb->vkCode == VK_CAPITAL) ? self.m_capsLockDown : self.m_numLockDown;
+            if (isDown) {
+                if (!held && cfg.taskbarDeviceConnectToast && self.m_msgHwnd) {
+                    bool nextOn = (GetKeyState(static_cast<int>(kb->vkCode)) & 1) == 0;
+                    PostMessageW(self.m_msgHwnd, WM_APP_LOCK_KEY_CHANGED, kb->vkCode, nextOn ? 1 : 0);
+                }
+                held = true;
+            } else if (isUp) {
+                held = false;
+            }
+        }
+
         // Configurable Screen Text Capture (OCR) shortcut
         if (TextCapture::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
             if (self.m_winKeyDown) {
@@ -216,6 +247,21 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
             }
             if (!TextCapture::Instance().IsActive()) {
                 PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_CAPTURE, 0, 0);
+            }
+            return 1; // Swallow shortcut
+        }
+
+        // Configurable Screen Text Translate (OCR + Translate) shortcut
+        if (TextCapture::Instance().MatchesTranslateKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            if (!TextCapture::Instance().IsActive()) {
+                PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_TRANSLATE, 0, 0);
             }
             return 1; // Swallow shortcut
         }
@@ -276,6 +322,20 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
                 dummy.ki.dwFlags = KEYEVENTF_KEYUP;
                 SendInput(1, &dummy, sizeof(INPUT));
                 return 1; // Consume Win+N so native Windows Notification Center doesn't open
+            }
+            if (kb->vkCode == 'A' && cfg.quickSettingsEnabled && cfg.quickSettingsInterceptWinA && self.m_msgHwnd) {
+                bool noOtherMods = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0) &&
+                                   ((GetAsyncKeyState(VK_MENU) & 0x8000) == 0) &&
+                                   ((GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0);
+                if (noOtherMods) {
+                    PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_QUICK_SETTINGS, 0, 0);
+                    INPUT dummy{};
+                    dummy.type = INPUT_KEYBOARD;
+                    dummy.ki.wVk = 0xFF;
+                    dummy.ki.dwFlags = KEYEVENTF_KEYUP;
+                    SendInput(1, &dummy, sizeof(INPUT));
+                    return 1; // Consume Win+A so native Windows Quick Settings doesn't open
+                }
             }
         }
     }

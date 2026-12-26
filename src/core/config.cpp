@@ -55,6 +55,8 @@ void AppConfig::Load() {
     explorerEnabled      = ReadBool(L"Explorer", L"Enabled", true, path);
     interceptWinE        = ReadBool(L"Explorer", L"InterceptWinE", true, path);
     registerFolderOpen   = ReadBool(L"Explorer", L"RegisterFolderOpen", true, path);
+    explorerInterceptFolderDialog = ReadBool(L"Explorer", L"InterceptFolderDialog", true, path);
+    explorerInterceptOpenWith     = ReadBool(L"Explorer", L"InterceptOpenWith", true, path);
     showHiddenFiles      = ReadBool(L"Explorer", L"ShowHiddenFiles", false, path);
     explorerShowRecycleBin = ReadBool(L"Explorer", L"ShowRecycleBin", true, path);
     explorerShowSettingsBtn = ReadBool(L"Explorer", L"ShowSettingsBtn", false, path);
@@ -74,6 +76,7 @@ void AppConfig::Load() {
     contextMenuEnabled   = ReadBool(L"ContextMenu", L"Enabled", true, path);
     contextMenuDesktop   = ReadBool(L"ContextMenu", L"Desktop", true, path);
     ctxShowOpen          = ReadBool(L"ContextMenu", L"ShowOpen", false, path);
+    ctxShowOpenWith      = ReadBool(L"ContextMenu", L"ShowOpenWith", true, path);
     ctxShowOpenExplorer  = ReadBool(L"ContextMenu", L"ShowOpenExplorer", false, path);
     ctxShowTerminal      = ReadBool(L"ContextMenu", L"ShowTerminal", true, path);
     ctxShowFolderIcon    = ReadBool(L"ContextMenu", L"ShowFolderIcon", true, path);
@@ -101,7 +104,7 @@ void AppConfig::Load() {
         ResetCtxItemGroupsToDefault();
     } else {
         static const wchar_t* kAllCtxIds[] = {
-            L"open", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
+            L"open", L"open_with", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
             L"pin_start", L"new_folder", L"new_text", L"cut", L"copy", L"paste",
             L"copy_path", L"rename", L"delete", L"refresh", L"properties",
             L"control_center", L"native_menu", L"toggle_hidden", L"toggle_extensions",
@@ -122,12 +125,15 @@ void AppConfig::Load() {
     startMenuIconSize    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"IconSize", 30, path.c_str())), 20, 64);
     startMenuPinGap      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"PinGap", 4, path.c_str())), 4, 24);
     startMenuPosition    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Position", 0, path.c_str())), 0, 2);
+    startMenuOpacity     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"StartMenu", L"Opacity", 100, path.c_str())), 50, 100);
     startMenuFreeLayout  = ReadBool(L"StartMenu", L"FreeLayout", true, path);
     startMenuIconsOnly   = ReadBool(L"StartMenu", L"IconsOnly", false, path);
+    startMenuAlwaysShowSearch = ReadBool(L"StartMenu", L"AlwaysShowSearch", false, path);
     startMenuUseCustomBg = ReadBool(L"StartMenu", L"UseCustomBg", false, path);
     startMenuBgColor     = static_cast<COLORREF>(GetPrivateProfileIntW(L"StartMenu", L"BgColor", RGB(9, 9, 9), path.c_str()));
     startShowAllAppsBtn  = ReadBool(L"StartMenu", L"ShowAllAppsBtn", false, path);
     startShowAddBtn      = ReadBool(L"StartMenu", L"ShowAddBtn", false, path);
+    startShowFooter      = ReadBool(L"StartMenu", L"ShowFooter", true, path);
     startShowUser        = ReadBool(L"StartMenu", L"ShowUser", false, path);
     startShowExplorerBtn = ReadBool(L"StartMenu", L"ShowExplorerBtn", false, path);
     startShowLockBtn     = ReadBool(L"StartMenu", L"ShowLockBtn", false, path);
@@ -154,6 +160,7 @@ void AppConfig::Load() {
     zoneActiveBorderColor     = static_cast<COLORREF>(GetPrivateProfileIntW(L"WindowManager", L"ZoneActiveBorderColor", RGB(4, 123, 145), path.c_str()));
     zoneActiveBorderThickness = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"WindowManager", L"ZoneActiveBorderThickness", 2, path.c_str())), 0, 10);
     zoneShowNumbers           = ReadBool(L"WindowManager", L"ZoneShowNumbers", false, path);
+    wmInvisibleBorders        = ReadBool(L"WindowManager", L"InvisibleBorders", false, path);
     wmAlwaysOnTopEnabled = ReadBool(L"WindowManager", L"AlwaysOnTopEnabled", true, path);
     wmTopmostBorderColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"WindowManager", L"TopmostBorderColor", RGB(255, 160, 0), path.c_str()));
     {
@@ -163,6 +170,8 @@ void AppConfig::Load() {
     }
 
     mediaFlyoutEnabled     = ReadBool(L"MediaFlyout", L"Enabled", true, path);
+    volumeStep             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"MediaFlyout", L"VolumeStep", 5, path.c_str())), 1, 50);
+    brightnessStep         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"MediaFlyout", L"BrightnessStep", 10, path.c_str())), 1, 50);
     monitorSwitcherEnabled = ReadBool(L"MonitorSwitcher", L"Enabled", true, path);
     shortcutsEnabled       = ReadBool(L"Shortcuts", L"Enabled", true, path);
     textCaptureEnabled     = ReadBool(L"TextCapture", L"Enabled", true, path);
@@ -174,6 +183,12 @@ void AppConfig::Load() {
         wchar_t scBuf[128] = {};
         GetPrivateProfileStringW(L"TextCapture", L"Shortcut", L"Alt+Q", scBuf, 128, path.c_str());
         textCaptureShortcut = scBuf;
+        wchar_t trScBuf[128] = {};
+        GetPrivateProfileStringW(L"TextCapture", L"TranslateShortcut", L"Alt+T", trScBuf, 128, path.c_str());
+        textTranslateShortcut = trScBuf;
+        wchar_t trLangBuf[32] = {};
+        GetPrivateProfileStringW(L"TextCapture", L"TranslateTargetLang", L"tr", trLangBuf, 32, path.c_str());
+        textTranslateTargetLang = trLangBuf[0] ? trLangBuf : L"tr";
     }
 
     clipboardEnabled       = ReadBool(L"Clipboard", L"Enabled", true, path);
@@ -201,6 +216,44 @@ void AppConfig::Load() {
     notificationsDurationSec    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"DurationSec", 2, path.c_str())), 2, 15);
     notificationsMaxVisible     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"MaxVisible", 4, path.c_str())), 1, 8);
     notificationsMaxHistory     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"MaxHistory", 100, path.c_str())), 20, 300);
+    notificationsPanelWidth       = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"PanelWidth", 396, path.c_str())), 280, 900);
+    notificationsPanelHeight      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"PanelHeight", 560, path.c_str())), 300, 1400);
+    notificationsPanelPosition    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Notifications", L"PanelPosition", 0, path.c_str())), 0, 6);
+    notificationsPanelUseCustomBg = ReadBool(L"Notifications", L"PanelUseCustomBg", false, path);
+    notificationsPanelBgColor     = static_cast<COLORREF>(GetPrivateProfileIntW(L"Notifications", L"PanelBgColor", RGB(9, 9, 9), path.c_str()));
+
+    actionCenterWidth                 = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ActionCenter", L"Width", 760, path.c_str())), 580, 1100);
+    actionCenterHeight                = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ActionCenter", L"Height", 610, path.c_str())), 480, 960);
+    actionCenterOpacity               = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"ActionCenter", L"Opacity", 100, path.c_str())), 50, 100);
+    actionCenterShowNotifications     = ReadBool(L"ActionCenter", L"ShowNotifications", true, path);
+    actionCenterShowCalendar          = ReadBool(L"ActionCenter", L"ShowCalendar", true, path);
+
+    quickSettingsEnabled              = ReadBool(L"QuickSettings", L"Enabled", true, path);
+    quickSettingsInterceptWinA        = ReadBool(L"QuickSettings", L"InterceptWinA", true, path);
+    quickSettingsWidth                = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"QuickSettings", L"Width", 372, path.c_str())), 280, 680);
+    {
+        int rawQsH = static_cast<int>(GetPrivateProfileIntW(L"QuickSettings", L"Height", 0, path.c_str()));
+        quickSettingsHeight = (rawQsH <= 0) ? 0 : std::clamp(rawQsH, 220, 900);
+    }
+    quickSettingsPosition             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"QuickSettings", L"Position", 0, path.c_str())), 0, 6);
+    quickSettingsColumns              = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"QuickSettings", L"Columns", 3, path.c_str())), 2, 4);
+    quickSettingsTileHeight           = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"QuickSettings", L"TileHeight", 68, path.c_str())), 48, 96);
+    quickSettingsUseCustomBg          = ReadBool(L"QuickSettings", L"UseCustomBg", false, path);
+    quickSettingsBgColor              = static_cast<COLORREF>(GetPrivateProfileIntW(L"QuickSettings", L"BgColor", RGB(9, 9, 9), path.c_str()));
+    quickSettingsShowWifi             = ReadBool(L"QuickSettings", L"ShowWifi", true, path);
+    quickSettingsShowBluetooth        = ReadBool(L"QuickSettings", L"ShowBluetooth", true, path);
+    quickSettingsShowDnd              = ReadBool(L"QuickSettings", L"ShowDnd", true, path);
+    quickSettingsShowPower            = ReadBool(L"QuickSettings", L"ShowPower", true, path);
+    quickSettingsShowDisplay          = ReadBool(L"QuickSettings", L"ShowDisplay", true, path);
+    quickSettingsShowMixer            = ReadBool(L"QuickSettings", L"ShowMixer", true, path);
+    quickSettingsShowBrightness       = ReadBool(L"QuickSettings", L"ShowBrightness", true, path);
+    quickSettingsShowVolume           = ReadBool(L"QuickSettings", L"ShowVolume", true, path);
+    quickSettingsShowMedia            = ReadBool(L"QuickSettings", L"ShowMedia", true, path);
+    quickSettingsShowFooter           = ReadBool(L"QuickSettings", L"ShowFooter", true, path);
+    quickSettingsShowBattery          = ReadBool(L"QuickSettings", L"ShowBattery", true, path);
+    quickSettingsShowNotifBtn         = ReadBool(L"QuickSettings", L"ShowNotifBtn", true, path);
+    quickSettingsShowWinSettingsBtn   = ReadBool(L"QuickSettings", L"ShowWinSettingsBtn", true, path);
+    quickSettingsShowControlCenterBtn = ReadBool(L"QuickSettings", L"ShowControlCenterBtn", true, path);
 
     taskbarEnabled          = ReadBool(L"Taskbar", L"Enabled", true, path);
     taskbarHeight           = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"Height", 36, path.c_str())), 36, 60);
@@ -208,19 +261,112 @@ void AppConfig::Load() {
     taskbarWidthPercent     = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"WidthPercent", 100, path.c_str())), 40, 100);
     taskbarOpacity          = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"Opacity", 100, path.c_str())), 20, 100);
     taskbarDockMode         = ReadBool(L"Taskbar", L"DockMode", false, path);
+    taskbarStateIndicators        = ReadBool(L"Taskbar", L"StateIndicators", true, path);
+    taskbarIndicatorMaxStyle      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorMaxStyle", 0, path.c_str())), 0, 1);
+    taskbarIndicatorDimmedCorners = ReadBool(L"Taskbar", L"IndicatorDimmedCorners", false, path);
+    taskbarIndicatorWindowCount   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorWindowCount", 2, path.c_str())), 0, 2);
+    taskbarIndicatorNotifBadge    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorNotifBadge", 2, path.c_str())), 0, 2);
+    taskbarIndicatorPinnedDot     = ReadBool(L"Taskbar", L"IndicatorPinnedDot", true, path);
+    taskbarIndicatorProgress      = ReadBool(L"Taskbar", L"IndicatorProgress", true, path);
     taskbarUseCustomBg      = ReadBool(L"Taskbar", L"UseCustomBg", false, path);
     taskbarBgColor          = static_cast<COLORREF>(GetPrivateProfileIntW(L"Taskbar", L"BgColor", RGB(9, 9, 9), path.c_str()));
     taskbarTrayGroupLineColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Taskbar", L"TrayGroupLineColor", RGB(120, 160, 255), path.c_str()));
+    taskbarTrayOverflowIconSize = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"TrayOverflowIconSize", 22, path.c_str())), 14, 48);
+    taskbarTrayOverflowGap      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"TrayOverflowGap", 4, path.c_str())), 0, 24);
+    taskbarTrayOverflowColumns  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"TrayOverflowColumns", 0, path.c_str())), 0, 12);
+    {
+        int rawOvW = static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"TrayOverflowWidth", 0, path.c_str()));
+        taskbarTrayOverflowWidth = (rawOvW <= 0) ? 0 : std::clamp(rawOvW, 120, 800);
+    }
+    taskbarTrayOverflowPadding  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"TrayOverflowPadding", 8, path.c_str())), 4, 24);
     taskbarShowStart        = ReadBool(L"Taskbar", L"ShowStart", false, path);
     taskbarShowExplorer     = ReadBool(L"Taskbar", L"ShowExplorer", false, path);
     taskbarShowWeather      = ReadBool(L"Taskbar", L"ShowWeather", true, path);
     taskbarShowAiLimits     = ReadBool(L"Taskbar", L"ShowAiLimits", true, path);
+    taskbarShowSpeedTest    = ReadBool(L"Taskbar", L"ShowSpeedTest", true, path);
+    taskbarSpeedTestPosition = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"SpeedTestPosition", 1, path.c_str())), 0, 1);
+    taskbarAiLimitsDisplayMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AiLimitsDisplayMode", 0, path.c_str())), 0, 1);
+    taskbarAiLimitsWindowMode  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AiLimitsWindowMode", 0, path.c_str())), 0, 1);
+    taskbarShowMedia        = ReadBool(L"Taskbar", L"ShowMedia", true, path);
+    taskbarMediaHideWhenIdle = ReadBool(L"Taskbar", L"MediaHideWhenIdle", false, path);
+    taskbarMediaShowArt     = ReadBool(L"Taskbar", L"MediaShowArt", true, path);
+    taskbarMediaShowArtist  = ReadBool(L"Taskbar", L"MediaShowArtist", true, path);
+    taskbarMediaMaxWidth    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"MediaMaxWidth", 200, path.c_str())), 110, 340);
+    taskbarShowBattery      = ReadBool(L"Taskbar", L"ShowBattery", true, path);
+    taskbarBatteryDisplayMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"BatteryDisplayMode", 0, path.c_str())), 0, 5);
+    taskbarBatteryPosition  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"BatteryPosition", 1, path.c_str())), 0, 1);
+    taskbarBatteryMaxVisible = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"BatteryMaxVisible", 3, path.c_str())), 1, 5);
+    taskbarBatteryShowAudio    = ReadBool(L"Taskbar", L"BatteryShowAudio", true, path);
+    taskbarBatteryShowMouse    = ReadBool(L"Taskbar", L"BatteryShowMouse", true, path);
+    taskbarBatteryShowKeyboard = ReadBool(L"Taskbar", L"BatteryShowKeyboard", true, path);
+    taskbarBatteryShowGamepad  = ReadBool(L"Taskbar", L"BatteryShowGamepad", true, path);
+    taskbarBatteryShowSystem   = ReadBool(L"Taskbar", L"BatteryShowSystem", true, path);
+    taskbarBatteryShowOther    = ReadBool(L"Taskbar", L"BatteryShowOther", true, path);
+    {
+        wchar_t hidBuf[2048] = {};
+        GetPrivateProfileStringW(L"Taskbar", L"BatteryHiddenDevices", L"", hidBuf, 2048, path.c_str());
+        taskbarBatteryHiddenDevices = hidBuf;
+    }
+    taskbarBatteryCustomNames.clear();
+    {
+        std::vector<wchar_t> secBuf(8192, L'\0');
+        DWORD n = GetPrivateProfileSectionW(L"BatteryDeviceNames", secBuf.data(), static_cast<DWORD>(secBuf.size()), path.c_str());
+        const wchar_t* p = secBuf.data();
+        while (n > 0 && *p) {
+            std::wstring entry(p);
+            size_t eq = entry.find(L'=');
+            if (eq != std::wstring::npos && eq > 0 && eq + 1 < entry.size()) {
+                taskbarBatteryCustomNames[entry.substr(0, eq)] = entry.substr(eq + 1);
+            }
+            p += entry.size() + 1;
+        }
+    }
+    taskbarBatteryCustomIcons.clear();
+    {
+        std::vector<wchar_t> secBuf(8192, L'\0');
+        DWORD n = GetPrivateProfileSectionW(L"BatteryDeviceIcons", secBuf.data(), static_cast<DWORD>(secBuf.size()), path.c_str());
+        const wchar_t* p = secBuf.data();
+        while (n > 0 && *p) {
+            std::wstring entry(p);
+            size_t eq = entry.find(L'=');
+            if (eq != std::wstring::npos && eq > 0 && eq + 1 < entry.size()) {
+                std::wstring k = entry.substr(0, eq);
+                std::wstring hexVal = entry.substr(eq + 1);
+                try {
+                    unsigned long cp = std::stoul(hexVal, nullptr, 16);
+                    if (cp > 0 && cp <= 0xFFFF) {
+                        taskbarBatteryCustomIcons[k] = std::wstring(1, static_cast<wchar_t>(cp));
+                    }
+                } catch (...) {}
+            }
+            p += entry.size() + 1;
+        }
+    }
+    taskbarDeviceConnectToast = ReadBool(L"Taskbar", L"DeviceConnectToast", true, path);
     taskbarShowTrayIcons    = ReadBool(L"Taskbar", L"ShowTrayIcons", true, path);
     taskbarShowVolume       = ReadBool(L"Taskbar", L"ShowVolume", true, path);
     taskbarShowDisplay      = ReadBool(L"Taskbar", L"ShowDisplay", true, path);
     taskbarShowSettings     = ReadBool(L"Taskbar", L"ShowSettings", true, path);
     taskbarShowNotifBadge   = ReadBool(L"Taskbar", L"ShowNotifBadge", true, path);
     taskbarShowClock        = ReadBool(L"Taskbar", L"ShowClock", true, path);
+    taskbarShowRecycleBin   = ReadBool(L"Taskbar", L"ShowRecycleBin", true, path);
+    taskbarRecycleBinPosition = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"RecycleBinPosition", 0, path.c_str())), 0, 3);
+    {
+        wchar_t rbGlyphBuf[16] = {};
+        GetPrivateProfileStringW(L"Taskbar", L"RecycleBinGlyphHex", L"E74D", rbGlyphBuf, 16, path.c_str());
+        try {
+            unsigned long cp = std::stoul(rbGlyphBuf, nullptr, 16);
+            if (cp > 0 && cp <= 0xFFFF) {
+                taskbarRecycleBinGlyph = std::wstring(1, static_cast<wchar_t>(cp));
+            }
+        } catch (...) {
+            taskbarRecycleBinGlyph = L"\uE74D";
+        }
+        wchar_t rbIconBuf[MAX_PATH] = {};
+        GetPrivateProfileStringW(L"Taskbar", L"RecycleBinIconPath", L"", rbIconBuf, MAX_PATH, path.c_str());
+        taskbarRecycleBinIconPath = rbIconBuf;
+    }
+    taskbarShowDrives       = ReadBool(L"Taskbar", L"ShowDrives", true, path);
     taskbarShowCpu          = ReadBool(L"Taskbar", L"ShowCpu", false, path);
     taskbarShowRam          = ReadBool(L"Taskbar", L"ShowRam", false, path);
     taskbarShowGpu          = ReadBool(L"Taskbar", L"ShowGpu", false, path);
@@ -305,6 +451,15 @@ void AppConfig::Load() {
     accentColor = static_cast<COLORREF>(GetPrivateProfileIntW(L"Theme", L"AccentColor", RGB(59, 130, 246), path.c_str()));
     Theme::SetAccentColor(accentColor);
 
+    {
+        wchar_t curBuf[256] = {};
+        GetPrivateProfileStringW(L"Cursors", L"ThemeId", L"windows_default", curBuf, 256, path.c_str());
+        cursorThemeId = curBuf;
+        cursorCustomFill    = static_cast<COLORREF>(GetPrivateProfileIntW(L"Cursors", L"CustomFill", RGB(24, 24, 28), path.c_str()));
+        cursorCustomOutline = static_cast<COLORREF>(GetPrivateProfileIntW(L"Cursors", L"CustomOutline", RGB(255, 255, 255), path.c_str()));
+        cursorStyle         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Cursors", L"Style", 0, path.c_str())), 0, 3);
+    }
+
     wchar_t buf[MAX_PATH] = {};
     GetPrivateProfileStringW(L"Explorer", L"LastPath", L"", buf, MAX_PATH, path.c_str());
     lastExplorerPath = buf;
@@ -315,6 +470,8 @@ void AppConfig::Save() const {
     WriteBool(L"Explorer", L"Enabled", explorerEnabled, path);
     WriteBool(L"Explorer", L"InterceptWinE", interceptWinE, path);
     WriteBool(L"Explorer", L"RegisterFolderOpen", registerFolderOpen, path);
+    WriteBool(L"Explorer", L"InterceptFolderDialog", explorerInterceptFolderDialog, path);
+    WriteBool(L"Explorer", L"InterceptOpenWith", explorerInterceptOpenWith, path);
     WriteBool(L"Explorer", L"ShowHiddenFiles", showHiddenFiles, path);
     WriteBool(L"Explorer", L"ShowRecycleBin", explorerShowRecycleBin, path);
     WriteBool(L"Explorer", L"ShowSettingsBtn", explorerShowSettingsBtn, path);
@@ -334,6 +491,7 @@ void AppConfig::Save() const {
     WriteBool(L"ContextMenu", L"Enabled", contextMenuEnabled, path);
     WriteBool(L"ContextMenu", L"Desktop", contextMenuDesktop, path);
     WriteBool(L"ContextMenu", L"ShowOpen", ctxShowOpen, path);
+    WriteBool(L"ContextMenu", L"ShowOpenWith", ctxShowOpenWith, path);
     WriteBool(L"ContextMenu", L"ShowOpenExplorer", ctxShowOpenExplorer, path);
     WriteBool(L"ContextMenu", L"ShowTerminal", ctxShowTerminal, path);
     WriteBool(L"ContextMenu", L"ShowFolderIcon", ctxShowFolderIcon, path);
@@ -359,7 +517,7 @@ void AppConfig::Save() const {
     WriteBool(L"ContextMenuGroups", L"Initialized", true, path);
     {
         static const wchar_t* kAllCtxIds[] = {
-            L"open", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
+            L"open", L"open_with", L"open_explorer", L"terminal", L"folder_icon", L"file_locksmith",
             L"pin_start", L"new_folder", L"new_text", L"cut", L"copy", L"paste",
             L"copy_path", L"rename", L"delete", L"refresh", L"properties",
             L"control_center", L"native_menu", L"toggle_hidden", L"toggle_extensions",
@@ -380,12 +538,15 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"StartMenu", L"IconSize", std::to_wstring(startMenuIconSize).c_str(), path.c_str());
     WritePrivateProfileStringW(L"StartMenu", L"PinGap", std::to_wstring(startMenuPinGap).c_str(), path.c_str());
     WritePrivateProfileStringW(L"StartMenu", L"Position", std::to_wstring(startMenuPosition).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"StartMenu", L"Opacity", std::to_wstring(startMenuOpacity).c_str(), path.c_str());
     WriteBool(L"StartMenu", L"FreeLayout", startMenuFreeLayout, path);
     WriteBool(L"StartMenu", L"IconsOnly", startMenuIconsOnly, path);
+    WriteBool(L"StartMenu", L"AlwaysShowSearch", startMenuAlwaysShowSearch, path);
     WriteBool(L"StartMenu", L"UseCustomBg", startMenuUseCustomBg, path);
     WritePrivateProfileStringW(L"StartMenu", L"BgColor", std::to_wstring(static_cast<unsigned long>(startMenuBgColor)).c_str(), path.c_str());
     WriteBool(L"StartMenu", L"ShowAllAppsBtn", startShowAllAppsBtn, path);
     WriteBool(L"StartMenu", L"ShowAddBtn", startShowAddBtn, path);
+    WriteBool(L"StartMenu", L"ShowFooter", startShowFooter, path);
     WriteBool(L"StartMenu", L"ShowUser", startShowUser, path);
     WriteBool(L"StartMenu", L"ShowExplorerBtn", startShowExplorerBtn, path);
     WriteBool(L"StartMenu", L"ShowLockBtn", startShowLockBtn, path);
@@ -412,17 +573,22 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"WindowManager", L"ZoneActiveBorderColor", std::to_wstring(static_cast<unsigned long>(zoneActiveBorderColor)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"WindowManager", L"ZoneActiveBorderThickness", std::to_wstring(zoneActiveBorderThickness).c_str(), path.c_str());
     WriteBool(L"WindowManager", L"ZoneShowNumbers", zoneShowNumbers, path);
+    WriteBool(L"WindowManager", L"InvisibleBorders", wmInvisibleBorders, path);
     WriteBool(L"WindowManager", L"AlwaysOnTopEnabled", wmAlwaysOnTopEnabled, path);
     WritePrivateProfileStringW(L"WindowManager", L"TopmostBorderColor", std::to_wstring(static_cast<unsigned long>(wmTopmostBorderColor)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"WindowManager", L"OpacityShortcut", wmOpacityShortcut.c_str(), path.c_str());
 
     WriteBool(L"MediaFlyout", L"Enabled", mediaFlyoutEnabled, path);
+    WritePrivateProfileStringW(L"MediaFlyout", L"VolumeStep", std::to_wstring(volumeStep).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"MediaFlyout", L"BrightnessStep", std::to_wstring(brightnessStep).c_str(), path.c_str());
     WriteBool(L"MonitorSwitcher", L"Enabled", monitorSwitcherEnabled, path);
     WriteBool(L"Shortcuts", L"Enabled", shortcutsEnabled, path);
     WriteBool(L"TextCapture", L"Enabled", textCaptureEnabled, path);
     WriteBool(L"FileLocksmith", L"Enabled", fileLocksmithEnabled, path);
     WritePrivateProfileStringW(L"TextCapture", L"Language", textCaptureLanguage.c_str(), path.c_str());
     WritePrivateProfileStringW(L"TextCapture", L"Shortcut", textCaptureShortcut.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"TextCapture", L"TranslateShortcut", textTranslateShortcut.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"TextCapture", L"TranslateTargetLang", textTranslateTargetLang.c_str(), path.c_str());
 
     WriteBool(L"Clipboard", L"Enabled", clipboardEnabled, path);
     WriteBool(L"Clipboard", L"InterceptWinV", !clipboardShortcut.empty(), path);
@@ -440,6 +606,41 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"Notifications", L"DurationSec", std::to_wstring(notificationsDurationSec).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Notifications", L"MaxVisible", std::to_wstring(notificationsMaxVisible).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Notifications", L"MaxHistory", std::to_wstring(notificationsMaxHistory).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"PanelWidth", std::to_wstring(notificationsPanelWidth).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"PanelHeight", std::to_wstring(notificationsPanelHeight).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Notifications", L"PanelPosition", std::to_wstring(notificationsPanelPosition).c_str(), path.c_str());
+    WriteBool(L"Notifications", L"PanelUseCustomBg", notificationsPanelUseCustomBg, path);
+    WritePrivateProfileStringW(L"Notifications", L"PanelBgColor", std::to_wstring(static_cast<unsigned long>(notificationsPanelBgColor)).c_str(), path.c_str());
+
+    WritePrivateProfileStringW(L"ActionCenter", L"Width", std::to_wstring(actionCenterWidth).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"ActionCenter", L"Height", std::to_wstring(actionCenterHeight).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"ActionCenter", L"Opacity", std::to_wstring(actionCenterOpacity).c_str(), path.c_str());
+    WriteBool(L"ActionCenter", L"ShowNotifications", actionCenterShowNotifications, path);
+    WriteBool(L"ActionCenter", L"ShowCalendar", actionCenterShowCalendar, path);
+
+    WriteBool(L"QuickSettings", L"Enabled", quickSettingsEnabled, path);
+    WriteBool(L"QuickSettings", L"InterceptWinA", quickSettingsInterceptWinA, path);
+    WritePrivateProfileStringW(L"QuickSettings", L"Width", std::to_wstring(quickSettingsWidth).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"QuickSettings", L"Height", std::to_wstring(quickSettingsHeight).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"QuickSettings", L"Position", std::to_wstring(quickSettingsPosition).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"QuickSettings", L"Columns", std::to_wstring(quickSettingsColumns).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"QuickSettings", L"TileHeight", std::to_wstring(quickSettingsTileHeight).c_str(), path.c_str());
+    WriteBool(L"QuickSettings", L"UseCustomBg", quickSettingsUseCustomBg, path);
+    WritePrivateProfileStringW(L"QuickSettings", L"BgColor", std::to_wstring(static_cast<unsigned long>(quickSettingsBgColor)).c_str(), path.c_str());
+    WriteBool(L"QuickSettings", L"ShowWifi", quickSettingsShowWifi, path);
+    WriteBool(L"QuickSettings", L"ShowBluetooth", quickSettingsShowBluetooth, path);
+    WriteBool(L"QuickSettings", L"ShowDnd", quickSettingsShowDnd, path);
+    WriteBool(L"QuickSettings", L"ShowPower", quickSettingsShowPower, path);
+    WriteBool(L"QuickSettings", L"ShowDisplay", quickSettingsShowDisplay, path);
+    WriteBool(L"QuickSettings", L"ShowMixer", quickSettingsShowMixer, path);
+    WriteBool(L"QuickSettings", L"ShowBrightness", quickSettingsShowBrightness, path);
+    WriteBool(L"QuickSettings", L"ShowVolume", quickSettingsShowVolume, path);
+    WriteBool(L"QuickSettings", L"ShowMedia", quickSettingsShowMedia, path);
+    WriteBool(L"QuickSettings", L"ShowFooter", quickSettingsShowFooter, path);
+    WriteBool(L"QuickSettings", L"ShowBattery", quickSettingsShowBattery, path);
+    WriteBool(L"QuickSettings", L"ShowNotifBtn", quickSettingsShowNotifBtn, path);
+    WriteBool(L"QuickSettings", L"ShowWinSettingsBtn", quickSettingsShowWinSettingsBtn, path);
+    WriteBool(L"QuickSettings", L"ShowControlCenterBtn", quickSettingsShowControlCenterBtn, path);
 
     WriteBool(L"Taskbar", L"Enabled", taskbarEnabled, path);
     WritePrivateProfileStringW(L"Taskbar", L"Height", std::to_wstring(taskbarHeight).c_str(), path.c_str());
@@ -447,19 +648,76 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"Taskbar", L"WidthPercent", std::to_wstring(taskbarWidthPercent).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"Opacity", std::to_wstring(taskbarOpacity).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"DockMode", taskbarDockMode, path);
+    WriteBool(L"Taskbar", L"StateIndicators", taskbarStateIndicators, path);
+    WritePrivateProfileStringW(L"Taskbar", L"IndicatorMaxStyle", std::to_wstring(taskbarIndicatorMaxStyle).c_str(), path.c_str());
+    WriteBool(L"Taskbar", L"IndicatorDimmedCorners", taskbarIndicatorDimmedCorners, path);
+    WritePrivateProfileStringW(L"Taskbar", L"IndicatorWindowCount", std::to_wstring(taskbarIndicatorWindowCount).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"IndicatorNotifBadge", std::to_wstring(taskbarIndicatorNotifBadge).c_str(), path.c_str());
+    WriteBool(L"Taskbar", L"IndicatorPinnedDot", taskbarIndicatorPinnedDot, path);
+    WriteBool(L"Taskbar", L"IndicatorProgress", taskbarIndicatorProgress, path);
     WriteBool(L"Taskbar", L"UseCustomBg", taskbarUseCustomBg, path);
     WritePrivateProfileStringW(L"Taskbar", L"BgColor", std::to_wstring(static_cast<unsigned long>(taskbarBgColor)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"TrayGroupLineColor", std::to_wstring(static_cast<unsigned long>(taskbarTrayGroupLineColor)).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"TrayOverflowIconSize", std::to_wstring(taskbarTrayOverflowIconSize).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"TrayOverflowGap", std::to_wstring(taskbarTrayOverflowGap).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"TrayOverflowColumns", std::to_wstring(taskbarTrayOverflowColumns).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"TrayOverflowWidth", std::to_wstring(taskbarTrayOverflowWidth).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"TrayOverflowPadding", std::to_wstring(taskbarTrayOverflowPadding).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowStart", taskbarShowStart, path);
     WriteBool(L"Taskbar", L"ShowExplorer", taskbarShowExplorer, path);
     WriteBool(L"Taskbar", L"ShowWeather", taskbarShowWeather, path);
     WriteBool(L"Taskbar", L"ShowAiLimits", taskbarShowAiLimits, path);
+    WriteBool(L"Taskbar", L"ShowSpeedTest", taskbarShowSpeedTest, path);
+    WritePrivateProfileStringW(L"Taskbar", L"SpeedTestPosition", std::to_wstring(taskbarSpeedTestPosition).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"AiLimitsDisplayMode", std::to_wstring(taskbarAiLimitsDisplayMode).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"AiLimitsWindowMode", std::to_wstring(taskbarAiLimitsWindowMode).c_str(), path.c_str());
+    WriteBool(L"Taskbar", L"ShowMedia", taskbarShowMedia, path);
+    WriteBool(L"Taskbar", L"MediaHideWhenIdle", taskbarMediaHideWhenIdle, path);
+    WriteBool(L"Taskbar", L"MediaShowArt", taskbarMediaShowArt, path);
+    WriteBool(L"Taskbar", L"MediaShowArtist", taskbarMediaShowArtist, path);
+    WritePrivateProfileStringW(L"Taskbar", L"MediaMaxWidth", std::to_wstring(taskbarMediaMaxWidth).c_str(), path.c_str());
+    WriteBool(L"Taskbar", L"ShowBattery", taskbarShowBattery, path);
+    WritePrivateProfileStringW(L"Taskbar", L"BatteryDisplayMode", std::to_wstring(taskbarBatteryDisplayMode).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"BatteryPosition", std::to_wstring(taskbarBatteryPosition).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"BatteryMaxVisible", std::to_wstring(taskbarBatteryMaxVisible).c_str(), path.c_str());
+    WriteBool(L"Taskbar", L"BatteryShowAudio", taskbarBatteryShowAudio, path);
+    WriteBool(L"Taskbar", L"BatteryShowMouse", taskbarBatteryShowMouse, path);
+    WriteBool(L"Taskbar", L"BatteryShowKeyboard", taskbarBatteryShowKeyboard, path);
+    WriteBool(L"Taskbar", L"BatteryShowGamepad", taskbarBatteryShowGamepad, path);
+    WriteBool(L"Taskbar", L"BatteryShowSystem", taskbarBatteryShowSystem, path);
+    WriteBool(L"Taskbar", L"BatteryShowOther", taskbarBatteryShowOther, path);
+    WritePrivateProfileStringW(L"Taskbar", L"BatteryHiddenDevices", taskbarBatteryHiddenDevices.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"BatteryDeviceNames", nullptr, nullptr, path.c_str());
+    for (const auto& [k, v] : taskbarBatteryCustomNames) {
+        if (!k.empty() && !v.empty()) {
+            WritePrivateProfileStringW(L"BatteryDeviceNames", k.c_str(), v.c_str(), path.c_str());
+        }
+    }
+    WritePrivateProfileStringW(L"BatteryDeviceIcons", nullptr, nullptr, path.c_str());
+    for (const auto& [k, v] : taskbarBatteryCustomIcons) {
+        if (!k.empty() && !v.empty()) {
+            wchar_t hexBuf[16]{};
+            swprintf_s(hexBuf, L"%04X", static_cast<unsigned int>(v[0]));
+            WritePrivateProfileStringW(L"BatteryDeviceIcons", k.c_str(), hexBuf, path.c_str());
+        }
+    }
+    WriteBool(L"Taskbar", L"DeviceConnectToast", taskbarDeviceConnectToast, path);
     WriteBool(L"Taskbar", L"ShowTrayIcons", taskbarShowTrayIcons, path);
     WriteBool(L"Taskbar", L"ShowVolume", taskbarShowVolume, path);
     WriteBool(L"Taskbar", L"ShowDisplay", taskbarShowDisplay, path);
     WriteBool(L"Taskbar", L"ShowSettings", taskbarShowSettings, path);
     WriteBool(L"Taskbar", L"ShowNotifBadge", taskbarShowNotifBadge, path);
     WriteBool(L"Taskbar", L"ShowClock", taskbarShowClock, path);
+    WriteBool(L"Taskbar", L"ShowRecycleBin", taskbarShowRecycleBin, path);
+    WritePrivateProfileStringW(L"Taskbar", L"RecycleBinPosition", std::to_wstring(taskbarRecycleBinPosition).c_str(), path.c_str());
+    {
+        wchar_t hexBuf[16] = {};
+        wchar_t ch = taskbarRecycleBinGlyph.empty() ? L'\uE74D' : taskbarRecycleBinGlyph[0];
+        swprintf_s(hexBuf, L"%04X", static_cast<unsigned int>(ch));
+        WritePrivateProfileStringW(L"Taskbar", L"RecycleBinGlyphHex", hexBuf, path.c_str());
+        WritePrivateProfileStringW(L"Taskbar", L"RecycleBinIconPath", taskbarRecycleBinIconPath.c_str(), path.c_str());
+    }
+    WriteBool(L"Taskbar", L"ShowDrives", taskbarShowDrives, path);
     WriteBool(L"Taskbar", L"ShowCpu", taskbarShowCpu, path);
     WriteBool(L"Taskbar", L"ShowRam", taskbarShowRam, path);
     WriteBool(L"Taskbar", L"ShowGpu", taskbarShowGpu, path);
@@ -497,6 +755,10 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"System", L"Language", language.c_str(), path.c_str());
 
     WritePrivateProfileStringW(L"Theme", L"AccentColor", std::to_wstring(static_cast<unsigned long>(accentColor)).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Cursors", L"ThemeId", cursorThemeId.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Cursors", L"CustomFill", std::to_wstring(static_cast<unsigned long>(cursorCustomFill)).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Cursors", L"CustomOutline", std::to_wstring(static_cast<unsigned long>(cursorCustomOutline)).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Cursors", L"Style", std::to_wstring(cursorStyle).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Explorer", L"LastPath", lastExplorerPath.c_str(), path.c_str());
 }
 
@@ -550,4 +812,87 @@ void AppConfig::ResetTaskbarActionsToDefault() {
     taskbarActions[rz][static_cast<int>(TaskbarGesture::LeftClick)].action  = TaskbarActionType::VolumeMute;
     taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelUp)].action    = TaskbarActionType::VolumeUp;
     taskbarActions[rz][static_cast<int>(TaskbarGesture::WheelDown)].action  = TaskbarActionType::VolumeDown;
+}
+
+static std::wstring NormalizeBatteryKey(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t c : s) {
+        if (c == L'|') continue;
+        out.push_back(static_cast<wchar_t>(towlower(c)));
+    }
+    return out;
+}
+
+bool AppConfig::IsBatteryDeviceHidden(const std::wstring& deviceKey) const {
+    if (taskbarBatteryHiddenDevices.empty() || deviceKey.empty()) return false;
+    std::wstring needle = NormalizeBatteryKey(deviceKey);
+    if (needle.empty()) return false;
+    size_t start = 0;
+    while (start <= taskbarBatteryHiddenDevices.size()) {
+        size_t sep = taskbarBatteryHiddenDevices.find(L'|', start);
+        std::wstring tok = (sep == std::wstring::npos)
+            ? taskbarBatteryHiddenDevices.substr(start)
+            : taskbarBatteryHiddenDevices.substr(start, sep - start);
+        if (!tok.empty() && tok == needle) return true;
+        if (sep == std::wstring::npos) break;
+        start = sep + 1;
+    }
+    return false;
+}
+
+void AppConfig::SetBatteryDeviceHidden(const std::wstring& deviceKey, bool hidden) {
+    std::wstring needle = NormalizeBatteryKey(deviceKey);
+    if (needle.empty()) return;
+    std::vector<std::wstring> tokens;
+    size_t start = 0;
+    while (start <= taskbarBatteryHiddenDevices.size()) {
+        size_t sep = taskbarBatteryHiddenDevices.find(L'|', start);
+        std::wstring tok = (sep == std::wstring::npos)
+            ? taskbarBatteryHiddenDevices.substr(start)
+            : taskbarBatteryHiddenDevices.substr(start, sep - start);
+        if (!tok.empty() && tok != needle) {
+            tokens.push_back(tok);
+        }
+        if (sep == std::wstring::npos) break;
+        start = sep + 1;
+    }
+    if (hidden) tokens.push_back(needle);
+    taskbarBatteryHiddenDevices.clear();
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (i > 0) taskbarBatteryHiddenDevices += L'|';
+        taskbarBatteryHiddenDevices += tokens[i];
+    }
+}
+
+std::wstring AppConfig::GetBatteryDeviceCustomName(const std::wstring& deviceKey) const {
+    std::wstring k = NormalizeBatteryKey(deviceKey);
+    auto it = taskbarBatteryCustomNames.find(k);
+    return (it != taskbarBatteryCustomNames.end()) ? it->second : L"";
+}
+
+void AppConfig::SetBatteryDeviceCustomName(const std::wstring& deviceKey, const std::wstring& customName) {
+    std::wstring k = NormalizeBatteryKey(deviceKey);
+    if (k.empty()) return;
+    if (customName.empty()) {
+        taskbarBatteryCustomNames.erase(k);
+    } else {
+        taskbarBatteryCustomNames[k] = customName;
+    }
+}
+
+std::wstring AppConfig::GetBatteryDeviceCustomIcon(const std::wstring& deviceKey) const {
+    std::wstring k = NormalizeBatteryKey(deviceKey);
+    auto it = taskbarBatteryCustomIcons.find(k);
+    return (it != taskbarBatteryCustomIcons.end()) ? it->second : L"";
+}
+
+void AppConfig::SetBatteryDeviceCustomIcon(const std::wstring& deviceKey, const std::wstring& customIcon) {
+    std::wstring k = NormalizeBatteryKey(deviceKey);
+    if (k.empty()) return;
+    if (customIcon.empty()) {
+        taskbarBatteryCustomIcons.erase(k);
+    } else {
+        taskbarBatteryCustomIcons[k] = customIcon;
+    }
 }

@@ -68,6 +68,8 @@ struct AppConfig {
     bool explorerEnabled      = true;
     bool interceptWinE        = true;
     bool registerFolderOpen   = true;  // Opt-in registry integration (safely reversible)
+    bool explorerInterceptFolderDialog = true; // Intercept system-wide Windows "Open Folder" dialogs
+    bool explorerInterceptOpenWith     = true; // Replace Windows "Open With" dialog with custom panel
     bool showHiddenFiles      = false;
     bool explorerShowRecycleBin = true;
     bool explorerShowSettingsBtn = false;
@@ -87,6 +89,7 @@ struct AppConfig {
     bool contextMenuEnabled   = true;
     bool contextMenuDesktop   = true;
     bool ctxShowOpen          = false;
+    bool ctxShowOpenWith      = true;
     bool ctxShowOpenExplorer  = false;
     bool ctxShowTerminal      = true;
     bool ctxShowFolderIcon    = true;
@@ -118,12 +121,15 @@ struct AppConfig {
     int  startMenuIconSize    = 30;   // 20..64
     int  startMenuPinGap      = 4;    // 4..24
     int  startMenuPosition    = 0;    // 0=Orta, 1=Sol, 2=Sağ
+    int  startMenuOpacity     = 100;  // 50..100 (% window opacity)
     bool startMenuFreeLayout  = true; // false=Sıralı, true=Serbest
     bool startMenuIconsOnly   = false; // Sadece simge olarak göster
+    bool startMenuAlwaysShowSearch = false; // Keep search bar visible even when empty
     bool startMenuUseCustomBg = false;
     COLORREF startMenuBgColor = RGB(9, 9, 9);
     bool startShowAllAppsBtn  = false;
     bool startShowAddBtn      = false;
+    bool startShowFooter      = true;
     bool startShowUser        = false;
     bool startShowExplorerBtn = false;
     bool startShowLockBtn     = false;
@@ -151,18 +157,23 @@ struct AppConfig {
     COLORREF zoneActiveBorderColor = RGB(4, 123, 145);   // Active zone border color
     int  zoneActiveBorderThickness = 2;   // 0..10 (px active zone border thickness)
     bool zoneShowNumbers           = false; // Show zone number badges on overlay
+    bool wmInvisibleBorders        = false; // Hide Windows 11 DWM window border outline (DWMWA_COLOR_NONE)
     bool wmAlwaysOnTopEnabled = true;
     COLORREF wmTopmostBorderColor = RGB(255, 160, 0); // Vivid Amber border for Always-On-Top windows
     std::wstring wmOpacityShortcut; // Empty by default (e.g. "Ctrl+Shift+Wheel" if assigned)
 
     // Media Flyout, Monitor Switcher, Shortcuts, Screen Text Capture (OCR)
     bool mediaFlyoutEnabled     = true;
+    int  volumeStep             = 5;  // 1..50 (% step for taskbar & shortcuts)
+    int  brightnessStep         = 10; // 1..50 (% step for taskbar & shortcuts)
     bool monitorSwitcherEnabled = true;
     bool shortcutsEnabled       = true;
     bool textCaptureEnabled     = true;
     bool fileLocksmithEnabled   = true;
     std::wstring textCaptureLanguage; // Empty = Auto (User Profile Languages)
     std::wstring textCaptureShortcut = L"Alt+Q";
+    std::wstring textTranslateShortcut = L"Alt+T";
+    std::wstring textTranslateTargetLang = L"tr";
 
     // Custom Clipboard History (configurable shortcut, default Win+V)
     bool clipboardEnabled       = true;
@@ -182,6 +193,43 @@ struct AppConfig {
     int  notificationsDurationSec    = 2;   // 2..15 seconds
     int  notificationsMaxVisible     = 4;   // 1..8 stacked toasts
     int  notificationsMaxHistory     = 100; // 20..300 stored items
+    int  notificationsPanelWidth     = 396; // 280..900 DIP
+    int  notificationsPanelHeight    = 560; // 300..1400 DIP
+    int  notificationsPanelPosition  = 0;   // 0=Sağ Alt, 1=Sağ Üst, 2=Sol Alt, 3=Sol Üst, 4=Alt Orta, 5=Üst Orta, 6=Orta
+    bool     notificationsPanelUseCustomBg = false;
+    COLORREF notificationsPanelBgColor     = RGB(9, 9, 9);
+
+    // Unified Action Center (Win+A: Notifications + Calendar + Quick Settings)
+    int  actionCenterWidth                 = 760; // 580..1100 DIP
+    int  actionCenterHeight                = 610; // 480..960 DIP
+    int  actionCenterOpacity               = 100; // 50..100 (% window opacity)
+    bool actionCenterShowNotifications     = true;
+    bool actionCenterShowCalendar          = true;
+
+    // Custom Quick Settings Panel (Win+A)
+    bool quickSettingsEnabled              = true;
+    bool quickSettingsInterceptWinA        = true;
+    int  quickSettingsWidth                = 372; // 280..680 DIP
+    int  quickSettingsHeight               = 0;   // 0=Auto, or 220..900 DIP
+    int  quickSettingsPosition             = 0;   // 0=Sağ Alt, 1=Sağ Üst, 2=Sol Alt, 3=Sol Üst, 4=Alt Orta, 5=Üst Orta, 6=Orta
+    int  quickSettingsColumns              = 3;   // 2..4
+    int  quickSettingsTileHeight           = 68;  // 48..96 DIP
+    bool quickSettingsUseCustomBg          = false;
+    COLORREF quickSettingsBgColor          = RGB(9, 9, 9);
+    bool quickSettingsShowWifi             = true;
+    bool quickSettingsShowBluetooth        = true;
+    bool quickSettingsShowDnd              = true;
+    bool quickSettingsShowPower            = true;
+    bool quickSettingsShowDisplay          = true;
+    bool quickSettingsShowMixer            = true;
+    bool quickSettingsShowBrightness       = true;
+    bool quickSettingsShowVolume           = true;
+    bool quickSettingsShowMedia            = true;
+    bool quickSettingsShowFooter           = true;
+    bool quickSettingsShowBattery          = true;
+    bool quickSettingsShowNotifBtn         = true;
+    bool quickSettingsShowWinSettingsBtn   = true;
+    bool quickSettingsShowControlCenterBtn = true;
 
     // Custom Dark Taskbar
     bool taskbarEnabled         = true; // Opt-in toggle (cleanly restores native taskbar on off/exit)
@@ -193,22 +241,64 @@ struct AppConfig {
     bool taskbarUseCustomBg     = false;
     COLORREF taskbarBgColor     = RGB(9, 9, 9);
     COLORREF taskbarTrayGroupLineColor = RGB(120, 160, 255);
+    int  taskbarTrayOverflowIconSize = 22; // 14..48 px
+    int  taskbarTrayOverflowGap      = 4;  // 0..24 px
+    int  taskbarTrayOverflowColumns  = 0;  // 0=Auto, 1..12 fixed columns
+    int  taskbarTrayOverflowWidth    = 0;  // 0=Auto, 120..800 px
+    int  taskbarTrayOverflowPadding  = 8;  // 4..24 px
     bool taskbarShowStart       = false;
     bool taskbarShowExplorer    = false;
     bool taskbarShowWeather     = true;
     bool taskbarShowAiLimits    = true;
+    bool taskbarShowSpeedTest   = true;
+    int  taskbarSpeedTestPosition = 1;  // 0=Left, 1=Right
+    int  taskbarAiLimitsDisplayMode = 0; // 0=Percentage (%), 1=Circular Ring
+    int  taskbarAiLimitsWindowMode  = 0; // 0=5-Hour Limit, 1=Weekly Limit
+    bool taskbarShowMedia       = true;
+    bool taskbarMediaHideWhenIdle = false;
+    bool taskbarMediaShowArt    = true;
+    bool taskbarMediaShowArtist = true;
+    int  taskbarMediaMaxWidth   = 200; // 110..340 DIP
+    bool taskbarShowBattery     = true;
+    int  taskbarBatteryDisplayMode = 0; // 0=Icon+%, 1=Icon+Name+%, 2=Icon+Bar, 3=% Only, 4=Compact, 5=Circular Ring
+    int  taskbarBatteryPosition = 1;    // 0=Left, 1=Right
+    int  taskbarBatteryMaxVisible = 3;  // 1..5
+    bool taskbarBatteryShowAudio    = true;
+    bool taskbarBatteryShowMouse    = true;
+    bool taskbarBatteryShowKeyboard = true;
+    bool taskbarBatteryShowGamepad  = true;
+    bool taskbarBatteryShowSystem   = true;
+    bool taskbarBatteryShowOther    = true;
+    std::wstring taskbarBatteryHiddenDevices; // '|'-delimited lowercase keys
+    std::map<std::wstring, std::wstring> taskbarBatteryCustomNames; // normalized key -> display name
+    std::map<std::wstring, std::wstring> taskbarBatteryCustomIcons; // normalized key -> glyph string
+    bool taskbarDeviceConnectToast  = true;
     bool taskbarShowTrayIcons   = true;
     bool taskbarShowVolume      = true;
     bool taskbarShowDisplay     = true;
     bool taskbarShowSettings    = true;
     bool taskbarShowNotifBadge  = true;
     bool taskbarShowClock       = true;
+    bool taskbarShowRecycleBin  = true;
+    int  taskbarRecycleBinPosition = 0; // 0=Right(Tray), 1=FarRight, 2=FarLeft, 3=Left(Widgets)
+    std::wstring taskbarRecycleBinGlyph = L"\uE74D";
+    std::wstring taskbarRecycleBinIconPath;
+    bool taskbarShowDrives      = true;
     bool taskbarShowCpu         = false;
     bool taskbarShowRam         = false;
     bool taskbarShowGpu         = false;
     bool taskbarShowNet         = true;
     int  taskbarStatsIntervalSec = 1;     // 1..30 seconds
     bool taskbarAutoHide        = false;
+
+    // Taskbar App State Indicators (frame marks, edge badges, progress & attention)
+    bool taskbarStateIndicators         = true;
+    int  taskbarIndicatorMaxStyle       = 0;    // 0=Cap & Cup, 1=Full Frame
+    bool taskbarIndicatorDimmedCorners  = false; // Faint missing corners when Open
+    int  taskbarIndicatorWindowCount    = 2;    // 0=Off, 1=Dot, 2=Count (up to 99)
+    int  taskbarIndicatorNotifBadge     = 2;    // 0=Off, 1=Dot, 2=Count (up to 99)
+    bool taskbarIndicatorPinnedDot      = true; // Top-center dot for Always-on-Top windows
+    bool taskbarIndicatorProgress       = true; // Progress, Paused, Error, Busy & Attention marks
     std::wstring weatherCity;
     double weatherLat           = 0.0;
     double weatherLon           = 0.0;
@@ -227,6 +317,12 @@ struct AppConfig {
 
     COLORREF accentColor      = RGB(59, 130, 246); // Default Vivid Blue (#3B82F6)
 
+    // Mouse Cursor Themes
+    std::wstring cursorThemeId   = L"windows_default";
+    COLORREF cursorCustomFill    = RGB(24, 24, 28);
+    COLORREF cursorCustomOutline = RGB(255, 255, 255);
+    int  cursorStyle             = 0; // 0=Modern, 1=Classic, 2=Sharp, 3=Rounded
+
     std::wstring lastExplorerPath;
 
     static AppConfig& Instance();
@@ -239,4 +335,11 @@ struct AppConfig {
     void SetCtxItemGroup(const std::wstring& itemId, const std::wstring& groupName);
     void ResetCtxItemGroupsToDefault();
     std::vector<std::wstring> GetCtxGroupNames() const;
+
+    bool IsBatteryDeviceHidden(const std::wstring& deviceKey) const;
+    void SetBatteryDeviceHidden(const std::wstring& deviceKey, bool hidden);
+    std::wstring GetBatteryDeviceCustomName(const std::wstring& deviceKey) const;
+    void SetBatteryDeviceCustomName(const std::wstring& deviceKey, const std::wstring& customName);
+    std::wstring GetBatteryDeviceCustomIcon(const std::wstring& deviceKey) const;
+    void SetBatteryDeviceCustomIcon(const std::wstring& deviceKey, const std::wstring& customIcon);
 };

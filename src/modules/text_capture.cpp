@@ -7,8 +7,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <thread>
+#include <winhttp.h>
+
+#ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+#define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
+#endif
 
 #include <unknwn.h>
 #include <winrt/Windows.Foundation.h>
@@ -106,6 +112,329 @@ std::wstring MakePreviewLine(const std::wstring& text) {
     return single;
 }
 
+struct TranslateLangEntry {
+    const wchar_t* code;
+    const wchar_t* nameEn;
+    const wchar_t* nameTr;
+};
+
+constexpr TranslateLangEntry kTranslateLangs[] = {
+    {L"tr",    L"Turkish (TR)",    L"Türkçe (TR)"},
+    {L"en",    L"English (EN)",    L"İngilizce (EN)"},
+    {L"de",    L"German (DE)",     L"Almanca (DE)"},
+    {L"fr",    L"French (FR)",     L"Fransızca (FR)"},
+    {L"es",    L"Spanish (ES)",    L"İspanyolca (ES)"},
+    {L"it",    L"Italian (IT)",    L"İtalyanca (IT)"},
+    {L"ru",    L"Russian (RU)",    L"Rusça (RU)"},
+    {L"ar",    L"Arabic (AR)",     L"Arapça (AR)"},
+    {L"ja",    L"Japanese (JA)",   L"Japonca (JA)"},
+    {L"ko",    L"Korean (KO)",     L"Korece (KO)"},
+    {L"zh-CN", L"Chinese (ZH)",    L"Çince (ZH)"},
+};
+
+std::wstring GetTranslateLangDisplay(const std::wstring& code) {
+    for (const auto& entry : kTranslateLangs) {
+        if (_wcsicmp(entry.code, code.c_str()) == 0) {
+            return Loc(entry.nameEn, entry.nameTr);
+        }
+    }
+    return code.empty() ? std::wstring(Loc(L"Turkish (TR)", L"Türkçe (TR)")) : code;
+}
+
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string UrlEncodeUtf8(const std::string& s) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+void AppendCodepointUtf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool ParseHex4(const std::string& s, size_t pos, uint32_t& out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        char c = s[pos + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+bool DecodeJsonStringAt(const std::string& json, size_t& pos, std::string& out) {
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    while (pos < json.size()) {
+        char c = json[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < json.size()) {
+            char esc = json[pos++];
+            switch (esc) {
+            case '"':  out.push_back('"');  break;
+            case '\\': out.push_back('\\'); break;
+            case '/':  out.push_back('/');  break;
+            case 'b':  out.push_back('\b'); break;
+            case 'f':  out.push_back('\f'); break;
+            case 'n':  out.push_back('\n'); break;
+            case 'r':  out.push_back('\r'); break;
+            case 't':  out.push_back('\t'); break;
+            case 'u': {
+                uint32_t u1 = 0;
+                if (ParseHex4(json, pos, u1)) {
+                    pos += 4;
+                    if (u1 >= 0xD800 && u1 <= 0xDBFF && pos + 6 <= json.size() &&
+                        json[pos] == '\\' && json[pos + 1] == 'u') {
+                        uint32_t u2 = 0;
+                        if (ParseHex4(json, pos + 2, u2) && u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                            pos += 6;
+                            uint32_t cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                            AppendCodepointUtf8(out, cp);
+                            break;
+                        }
+                    }
+                    AppendCodepointUtf8(out, u1);
+                }
+                break;
+            }
+            default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+void SkipJsonWs(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+        ++pos;
+    }
+}
+
+bool SkipToMatchingBracket(const std::string& s, size_t& pos) {
+    int depth = 1;
+    while (pos < s.size() && depth > 0) {
+        char c = s[pos++];
+        if (c == '"') {
+            while (pos < s.size()) {
+                char sc = s[pos++];
+                if (sc == '\\' && pos < s.size()) { ++pos; continue; }
+                if (sc == '"') break;
+            }
+        } else if (c == '[') {
+            ++depth;
+        } else if (c == ']') {
+            --depth;
+        }
+    }
+    return depth == 0;
+}
+
+bool ParseGoogleTranslateResponse(const std::string& json, std::wstring& outText) {
+    size_t pos = 0;
+    SkipJsonWs(json, pos);
+    if (pos >= json.size() || json[pos] != '[') return false;
+    ++pos;
+    SkipJsonWs(json, pos);
+    if (pos >= json.size() || json[pos] != '[') return false;
+    ++pos;
+
+    std::string combinedUtf8;
+    while (pos < json.size()) {
+        SkipJsonWs(json, pos);
+        if (pos >= json.size()) break;
+        if (json[pos] == ']') {
+            ++pos;
+            break;
+        }
+        if (json[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (json[pos] != '[') break;
+        ++pos;
+        SkipJsonWs(json, pos);
+        if (pos < json.size() && json[pos] == '"') {
+            std::string seg;
+            if (DecodeJsonStringAt(json, pos, seg)) {
+                combinedUtf8 += seg;
+            }
+        }
+        if (!SkipToMatchingBracket(json, pos)) break;
+    }
+
+    if (combinedUtf8.empty()) return false;
+    outText = TrimWhitespace(Utf8ToWide(combinedUtf8));
+    return !outText.empty();
+}
+
+struct WinHttpGuard {
+    HINTERNET h = nullptr;
+    explicit WinHttpGuard(HINTERNET handle = nullptr) : h(handle) {}
+    ~WinHttpGuard() { if (h) WinHttpCloseHandle(h); }
+    WinHttpGuard(const WinHttpGuard&) = delete;
+    WinHttpGuard& operator=(const WinHttpGuard&) = delete;
+    operator HINTERNET() const { return h; }
+    bool valid() const { return h != nullptr; }
+};
+
+bool TranslateTextViaHttp(const std::wstring& sourceText, const std::wstring& targetLang,
+                          std::wstring& outTranslated, std::wstring& outError) {
+    outTranslated.clear();
+    outError.clear();
+
+    std::wstring tl = targetLang.empty() ? L"tr" : targetLang;
+    std::string utf8 = WideToUtf8(sourceText);
+    if (utf8.empty()) {
+        outError = Loc(L"No text to translate.", L"Çevrilecek metin bulunamadı.");
+        return false;
+    }
+    std::string postBody = "q=" + UrlEncodeUtf8(utf8);
+
+    HINTERNET rawSession = WinHttpOpen(L"WinCustomizer-Translate/1.0",
+                                       WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!rawSession) {
+        rawSession = WinHttpOpen(L"WinCustomizer-Translate/1.0",
+                                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    WinHttpGuard hSession(rawSession);
+    if (!hSession.valid()) {
+        outError = Loc(L"Could not initialize network session.", L"Ağ oturumu başlatılamadı.");
+        return false;
+    }
+
+    constexpr int kTimeoutMs = 6000;
+    WinHttpSetTimeouts(hSession, kTimeoutMs, kTimeoutMs, kTimeoutMs, kTimeoutMs);
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols))) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+    }
+
+    WinHttpGuard hConnect(WinHttpConnect(hSession, L"translate.googleapis.com", INTERNET_DEFAULT_HTTPS_PORT, 0));
+    if (!hConnect.valid()) {
+        outError = Loc(L"Could not connect to translation service.", L"Çeviri servisine bağlanılamadı.");
+        return false;
+    }
+
+    std::wstring path = L"/translate_a/single?client=gtx&sl=auto&tl=" + tl + L"&dt=t";
+    WinHttpGuard hRequest(WinHttpOpenRequest(hConnect, L"POST", path.c_str(),
+                                             nullptr, WINHTTP_NO_REFERER,
+                                             WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                             WINHTTP_FLAG_SECURE));
+    if (!hRequest.valid()) {
+        outError = Loc(L"Could not create translation request.", L"Çeviri isteği oluşturulamadı.");
+        return false;
+    }
+
+    const wchar_t* headers = L"Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\nAccept: application/json\r\n";
+    if (!WinHttpSendRequest(hRequest, headers, static_cast<DWORD>(-1),
+                            postBody.data(), static_cast<DWORD>(postBody.size()),
+                            static_cast<DWORD>(postBody.size()), 0) ||
+        !WinHttpReceiveResponse(hRequest, nullptr)) {
+        outError = Loc(L"Translation request failed (check internet connection).", L"Çeviri isteği başarısız oldu (internet bağlantınızı kontrol edin).");
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX) ||
+        statusCode < 200 || statusCode >= 300) {
+        outError = Loc(L"Translation service returned an error.", L"Çeviri servisi hata döndürdü.");
+        return false;
+    }
+
+    std::string responseBody;
+    constexpr size_t kMaxBytes = 256 * 1024;
+    while (true) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &avail) || avail == 0) break;
+        if (responseBody.size() + avail > kMaxBytes) break;
+        size_t oldSz = responseBody.size();
+        responseBody.resize(oldSz + avail);
+        DWORD readBytes = 0;
+        if (!WinHttpReadData(hRequest, responseBody.data() + oldSz, avail, &readBytes) || readBytes == 0) {
+            responseBody.resize(oldSz);
+            break;
+        }
+        responseBody.resize(oldSz + readBytes);
+    }
+
+    if (!ParseGoogleTranslateResponse(responseBody, outTranslated)) {
+        outError = Loc(L"Could not parse translation result.", L"Çeviri sonucu çözümlenemedi.");
+        return false;
+    }
+    return true;
+}
+
+float DistPointToSegment(float px, float py, float ax, float ay, float bx, float by) {
+    float abx = bx - ax;
+    float aby = by - ay;
+    float apx = px - ax;
+    float apy = py - ay;
+    float lenSq = abx * abx + aby * aby;
+    float t = (lenSq > 0.0001f) ? std::clamp((apx * abx + apy * aby) / lenSq, 0.0f, 1.0f) : 0.0f;
+    float cx = ax + t * abx;
+    float cy = ay + t * aby;
+    return std::hypot(px - cx, py - cy);
+}
+
+float Smoothstep(float edge0, float edge1, float x) {
+    float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 } // namespace
 
 TextCapture& TextCapture::Instance() {
@@ -122,25 +451,35 @@ void TextCapture::ReloadShortcut() {
     const auto& cfg = AppConfig::Instance();
     m_shortcutTrigger = {};
     m_shortcutValid = false;
-    if (cfg.textCaptureShortcut.empty()) return;
+    if (!cfg.textCaptureShortcut.empty()) {
+        m_shortcutTrigger.isTextTrigger = false;
+        m_shortcutTrigger.trigger = cfg.textCaptureShortcut;
+        ShortcutManager::ParseTrigger(m_shortcutTrigger);
+        m_shortcutValid = (m_shortcutTrigger.vk != 0);
+    }
 
-    m_shortcutTrigger.isTextTrigger = false;
-    m_shortcutTrigger.trigger = cfg.textCaptureShortcut;
-    ShortcutManager::ParseTrigger(m_shortcutTrigger);
-    m_shortcutValid = (m_shortcutTrigger.vk != 0);
+    m_translateTrigger = {};
+    m_translateShortcutValid = false;
+    if (!cfg.textTranslateShortcut.empty()) {
+        m_translateTrigger.isTextTrigger = false;
+        m_translateTrigger.trigger = cfg.textTranslateShortcut;
+        ShortcutManager::ParseTrigger(m_translateTrigger);
+        m_translateShortcutValid = (m_translateTrigger.vk != 0);
+    }
 }
 
-bool TextCapture::MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const {
-    if (!m_shortcutValid || !AppConfig::Instance().textCaptureEnabled) return false;
+bool TextCapture::MatchesTriggerKeyboard(const ShortcutTrigger& trig, bool valid,
+                                         WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) {
+    if (!valid || !AppConfig::Instance().textCaptureEnabled) return false;
     bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     if (!isDown) return false;
-    if (m_shortcutTrigger.vk >= 0x1001) return false;
-    if (m_shortcutTrigger.vk == VK_LBUTTON || m_shortcutTrigger.vk == VK_RBUTTON ||
-        m_shortcutTrigger.vk == VK_MBUTTON || m_shortcutTrigger.vk == VK_XBUTTON1 ||
-        m_shortcutTrigger.vk == VK_XBUTTON2) {
+    if (trig.vk >= 0x1001) return false;
+    if (trig.vk == VK_LBUTTON || trig.vk == VK_RBUTTON ||
+        trig.vk == VK_MBUTTON || trig.vk == VK_XBUTTON1 ||
+        trig.vk == VK_XBUTTON2) {
         return false;
     }
-    if (kb.vkCode != m_shortcutTrigger.vk) return false;
+    if (kb.vkCode != trig.vk) return false;
 
     bool altHeld   = ((kb.flags & LLKHF_ALTDOWN) != 0) || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
     bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -149,14 +488,15 @@ bool TextCapture::MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& 
                      ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
                      ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
-    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
-            altHeld == m_shortcutTrigger.modAlt &&
-            shiftHeld == m_shortcutTrigger.modShift &&
-            winHeld == m_shortcutTrigger.modWin);
+    return (ctrlHeld == trig.modCtrl &&
+            altHeld == trig.modAlt &&
+            shiftHeld == trig.modShift &&
+            winHeld == trig.modWin);
 }
 
-bool TextCapture::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const {
-    if (!m_shortcutValid || !AppConfig::Instance().textCaptureEnabled) return false;
+bool TextCapture::MatchesTriggerMouse(const ShortcutTrigger& trig, bool valid,
+                                      WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) {
+    if (!valid || !AppConfig::Instance().textCaptureEnabled) return false;
     UINT vk = 0;
     if (wParam == WM_LBUTTONDOWN) vk = VK_LBUTTON;
     else if (wParam == WM_RBUTTONDOWN) vk = VK_RBUTTON;
@@ -171,9 +511,9 @@ bool TextCapture::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info
         else if (delta < 0) vk = VK_MOUSE_WHEEL_DOWN;
     }
     if (vk == 0) return false;
-    if (m_shortcutTrigger.vk == VK_MOUSE_WHEEL_ANY) {
+    if (trig.vk == VK_MOUSE_WHEEL_ANY) {
         if (vk != VK_MOUSE_WHEEL_UP && vk != VK_MOUSE_WHEEL_DOWN) return false;
-    } else if (vk != m_shortcutTrigger.vk) {
+    } else if (vk != trig.vk) {
         return false;
     }
 
@@ -184,57 +524,52 @@ bool TextCapture::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info
                      ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
                      ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
 
-    return (ctrlHeld == m_shortcutTrigger.modCtrl &&
-            altHeld == m_shortcutTrigger.modAlt &&
-            shiftHeld == m_shortcutTrigger.modShift &&
-            winHeld == m_shortcutTrigger.modWin);
+    return (ctrlHeld == trig.modCtrl &&
+            altHeld == trig.modAlt &&
+            shiftHeld == trig.modShift &&
+            winHeld == trig.modWin);
+}
+
+bool TextCapture::MatchesKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const {
+    return MatchesTriggerKeyboard(m_shortcutTrigger, m_shortcutValid, wParam, kb, winKeyDown);
+}
+
+bool TextCapture::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const {
+    return MatchesTriggerMouse(m_shortcutTrigger, m_shortcutValid, wParam, info, winKeyDown);
+}
+
+bool TextCapture::MatchesTranslateKeyboardShortcut(WPARAM wParam, const KBDLLHOOKSTRUCT& kb, bool winKeyDown) const {
+    return MatchesTriggerKeyboard(m_translateTrigger, m_translateShortcutValid, wParam, kb, winKeyDown);
+}
+
+bool TextCapture::MatchesTranslateMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const {
+    return MatchesTriggerMouse(m_translateTrigger, m_translateShortcutValid, wParam, info, winKeyDown);
 }
 
 HCURSOR TextCapture::EnsureCaptureCursor() {
-    if (m_captureCursor) return m_captureCursor;
+    int desiredSize = std::clamp(GetSystemMetrics(SM_CXCURSOR), 32, 64);
+    if (m_captureCursor && m_captureCursorSize == desiredSize) {
+        return m_captureCursor;
+    }
+    if (m_captureCursor && m_ownsCaptureCursor) {
+        DestroyCursor(m_captureCursor);
+    }
+    m_captureCursor = nullptr;
+    m_ownsCaptureCursor = false;
+    m_captureCursorSize = desiredSize;
 
-    constexpr int kSize = 32;
-    constexpr int kCenter = 16;
+    const int kSize = desiredSize;
+    const int kHot = kSize / 2;
+    const float scale = static_cast<float>(kSize) / 32.0f;
+    const float cx = static_cast<float>(kHot);
+    const float cy = static_cast<float>(kHot);
 
-    // 0 = transparent, 1 = dark outline, 2 = white fill
-    uint8_t grid[kSize][kSize]{};
-    auto setPx = [&](int x, int y, uint8_t val) {
-        if (x >= 0 && x < kSize && y >= 0 && y < kSize) {
-            if (val > grid[y][x]) grid[y][x] = val;
-        }
-    };
-    auto drawOutlinedLine = [&](int x0, int y0, int x1, int y1) {
-        int dx = (x1 > x0) ? 1 : ((x1 < x0) ? -1 : 0);
-        int dy = (y1 > y0) ? 1 : ((y1 < y0) ? -1 : 0);
-        int x = x0, y = y0;
-        while (true) {
-            setPx(x, y, 2);
-            for (int oy = -1; oy <= 1; ++oy) {
-                for (int ox = -1; ox <= 1; ++ox) {
-                    if (ox != 0 || oy != 0) setPx(x + ox, y + oy, 1);
-                }
-            }
-            if (x == x1 && y == y1) break;
-            x += dx;
-            y += dy;
-        }
-    };
-
-    // Precision crosshair arms with a crisp open center gap
-    drawOutlinedLine(kCenter, 4, kCenter, kCenter - 4);
-    drawOutlinedLine(kCenter, kCenter + 4, kCenter, kSize - 5);
-    drawOutlinedLine(4, kCenter, kCenter - 4, kCenter);
-    drawOutlinedLine(kCenter + 4, kCenter, kSize - 5, kCenter);
-
-    // Subtle corner scan brackets (signals OCR / text capture mode)
-    drawOutlinedLine(7, 7, 10, 7);
-    drawOutlinedLine(7, 7, 7, 10);
-    drawOutlinedLine(kSize - 8, 7, kSize - 11, 7);
-    drawOutlinedLine(kSize - 8, 7, kSize - 8, 10);
-    drawOutlinedLine(7, kSize - 8, 10, kSize - 8);
-    drawOutlinedLine(7, kSize - 8, 7, kSize - 11);
-    drawOutlinedLine(kSize - 8, kSize - 8, kSize - 11, kSize - 8);
-    drawOutlinedLine(kSize - 8, kSize - 8, kSize - 8, kSize - 11);
+    // Sleek, minimalist, anti-aliased precision crosshair (no cluttered corner brackets)
+    const float innerGap  = 3.0f * scale;
+    const float outerLen  = 11.0f * scale;
+    const float coreHalfW = 0.78f * scale;
+    const float haloHalfW = coreHalfW + 1.25f * scale;
+    const float aaWidth   = 0.75f;
 
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
@@ -255,25 +590,55 @@ HCURSOR TextCapture::EnsureCaptureCursor() {
     ReleaseDC(nullptr, hdc);
 
     if (hColor && bits) {
-        std::vector<uint8_t> maskBits(static_cast<size_t>(kSize * (kSize / 8)), 0xFF);
+        const int maskStride = ((kSize + 31) / 32) * 4;
+        std::vector<uint8_t> maskBits(static_cast<size_t>(kSize * maskStride), 0xFF);
+
         for (int y = 0; y < kSize; ++y) {
             for (int x = 0; x < kSize; ++x) {
-                uint8_t v = grid[y][x];
-                uint32_t argb = 0x00000000;
-                if (v == 1) argb = 0xFF101010;      // dark outline
-                else if (v == 2) argb = 0xFFFFFFFF; // crisp white
-                bits[y * kSize + x] = argb;
-                if (v != 0) {
-                    maskBits[y * (kSize / 8) + (x / 8)] &= static_cast<uint8_t>(~(0x80 >> (x % 8)));
+                float px = static_cast<float>(x);
+                float py = static_cast<float>(y);
+
+                float dTop   = DistPointToSegment(px, py, cx, cy - outerLen, cx, cy - innerGap);
+                float dBot   = DistPointToSegment(px, py, cx, cy + innerGap, cx, cy + outerLen);
+                float dLeft  = DistPointToSegment(px, py, cx - outerLen, cy, cx - innerGap, cy);
+                float dRight = DistPointToSegment(px, py, cx + innerGap, cy, cx + outerLen, cy);
+                float d = std::min({dTop, dBot, dLeft, dRight});
+
+                // Subtle drop-shadow offset slightly downward for crisp contrast on any background
+                float pyS = py - 0.5f * scale;
+                float ds = std::min({
+                    DistPointToSegment(px, pyS, cx, cy - outerLen, cx, cy - innerGap),
+                    DistPointToSegment(px, pyS, cx, cy + innerGap, cx, cy + outerLen),
+                    DistPointToSegment(px, pyS, cx - outerLen, cy, cx - innerGap, cy),
+                    DistPointToSegment(px, pyS, cx + innerGap, cy, cx + outerLen, cy)
+                });
+
+                float whiteA = 1.0f - Smoothstep(coreHalfW - 0.25f, coreHalfW + aaWidth, d);
+                float haloA  = (1.0f - Smoothstep(coreHalfW, haloHalfW + aaWidth, ds)) * 0.72f;
+
+                float outA = whiteA + haloA * (1.0f - whiteA);
+                uint32_t argb = 0;
+                if (outA > 0.004f) {
+                    // Premultiplied BGRA (white core over soft dark halo)
+                    float premulRgb = 255.0f * whiteA + 16.0f * haloA * (1.0f - whiteA);
+                    uint8_t a = static_cast<uint8_t>(std::clamp(static_cast<int>(outA * 255.0f + 0.5f), 0, 255));
+                    uint8_t c = static_cast<uint8_t>(std::clamp(static_cast<int>(premulRgb + 0.5f), 0, static_cast<int>(a)));
+                    argb = (static_cast<uint32_t>(a) << 24) |
+                           (static_cast<uint32_t>(c) << 16) |
+                           (static_cast<uint32_t>(c) << 8)  |
+                           static_cast<uint32_t>(c);
+                    maskBits[static_cast<size_t>(y * maskStride + (x / 8))] &= static_cast<uint8_t>(~(0x80 >> (x % 8)));
                 }
+                bits[y * kSize + x] = argb;
             }
         }
+
         HBITMAP hMask = CreateBitmap(kSize, kSize, 1, 1, maskBits.data());
         if (hMask) {
             ICONINFO ii{};
             ii.fIcon = FALSE;
-            ii.xHotspot = kCenter;
-            ii.yHotspot = kCenter;
+            ii.xHotspot = static_cast<DWORD>(kHot);
+            ii.yHotspot = static_cast<DWORD>(kHot);
             ii.hbmMask = hMask;
             ii.hbmColor = hColor;
             m_captureCursor = static_cast<HCURSOR>(CreateIconIndirect(&ii));
@@ -303,6 +668,7 @@ void TextCapture::Shutdown() {
     }
     m_captureCursor = nullptr;
     m_ownsCaptureCursor = false;
+    m_captureCursorSize = 0;
 }
 
 const std::vector<OcrLanguageInfo>& TextCapture::GetAvailableLanguages() {
@@ -365,6 +731,22 @@ void TextCapture::CycleLanguage() {
         }
     }
     cfg.textCaptureLanguage.clear();
+}
+
+std::wstring TextCapture::GetCurrentTranslateTargetDisplayName() const {
+    return GetTranslateLangDisplay(AppConfig::Instance().textTranslateTargetLang);
+}
+
+void TextCapture::CycleTranslateTargetLanguage() {
+    auto& cfg = AppConfig::Instance();
+    constexpr size_t count = sizeof(kTranslateLangs) / sizeof(kTranslateLangs[0]);
+    for (size_t i = 0; i < count; ++i) {
+        if (_wcsicmp(kTranslateLangs[i].code, cfg.textTranslateTargetLang.c_str()) == 0) {
+            cfg.textTranslateTargetLang = kTranslateLangs[(i + 1) % count].code;
+            return;
+        }
+    }
+    cfg.textTranslateTargetLang = kTranslateLangs[0].code;
 }
 
 void TextCapture::ReleaseBitmaps() {
@@ -506,7 +888,7 @@ void TextCapture::CreateOverlayWindow() {
     }
 }
 
-void TextCapture::StartCapture() {
+void TextCapture::StartCapture(bool translateMode) {
     if (m_active) return;
 
     if (!CaptureVirtualScreen()) {
@@ -517,6 +899,7 @@ void TextCapture::StartCapture() {
 
     m_active = true;
     m_dragging = false;
+    m_translateMode = translateMode;
     m_dragStart = {};
     m_dragCurrent = {};
 
@@ -527,6 +910,7 @@ void TextCapture::CancelCapture() {
     if (!m_active) return;
     m_active = false;
     m_dragging = false;
+    m_translateMode = false;
 
     if (GetCapture() == m_overlayHwnd) {
         ReleaseCapture();
@@ -606,8 +990,16 @@ void TextCapture::PaintOverlay(HDC hdc) {
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfoW(mon, &mi);
 
-        std::wstring hint = Loc(L"Select an area to capture text  •  ESC or Right-Click: Cancel",
-                                L"Metin yakalamak için alan seçin  •  ESC veya Sağ Tık: İptal");
+        std::wstring hint;
+        if (m_translateMode) {
+            std::wstring targetDisp = GetCurrentTranslateTargetDisplayName();
+            hint = std::wstring(Loc(L"Select an area to translate → ", L"Çevirmek için alan seçin → ")) +
+                   targetDisp +
+                   Loc(L"  •  ESC or Right-Click: Cancel", L"  •  ESC veya Sağ Tık: İptal");
+        } else {
+            hint = Loc(L"Select an area to capture text  •  ESC or Right-Click: Cancel",
+                       L"Metin yakalamak için alan seçin  •  ESC veya Sağ Tık: İptal");
+        }
         HGDIOBJ oldFont = SelectObject(m_backDc, m_hintFont);
         SIZE ts{};
         GetTextExtentPoint32W(m_backDc, hint.c_str(), static_cast<int>(hint.size()), &ts);
@@ -666,8 +1058,10 @@ void TextCapture::CommitSelection(RECT selRect) {
     }
 
     // Hide overlay and free full-screen bitmaps immediately
+    bool doTranslate = m_translateMode;
     m_active = false;
     m_dragging = false;
+    m_translateMode = false;
     if (GetCapture() == m_overlayHwnd) {
         ReleaseCapture();
     }
@@ -676,14 +1070,20 @@ void TextCapture::CommitSelection(RECT selRect) {
     }
     ReleaseBitmaps();
 
-    std::wstring langTag = AppConfig::Instance().textCaptureLanguage;
-    RunOcrAsync(std::move(crop), cw, ch, std::move(langTag));
+    const auto& cfg = AppConfig::Instance();
+    RunOcrAsync(std::move(crop), cw, ch, cfg.textCaptureLanguage, doTranslate, cfg.textTranslateTargetLang);
 }
 
-void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int height, std::wstring langTag) {
+void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int height,
+                              std::wstring langTag, bool translateMode, std::wstring targetLang) {
     HWND host = m_hostHwnd;
-    std::thread([host, pixels = std::move(bgraPixels), width, height, langTag = std::move(langTag)]() mutable {
+    std::thread([host, pixels = std::move(bgraPixels), width, height,
+                 langTag = std::move(langTag), translateMode, targetLang = std::move(targetLang)]() mutable {
         auto* payload = new OcrResultPayload();
+        payload->translated = translateMode;
+        if (translateMode) {
+            payload->targetLangDisplay = GetTranslateLangDisplay(targetLang);
+        }
         try {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
@@ -759,8 +1159,23 @@ void TextCapture::RunOcrAsync(std::vector<uint8_t> bgraPixels, int width, int he
                         extracted += lines.GetAt(i).Text().c_str();
                     }
 
-                    payload->text = TrimWhitespace(extracted);
-                    payload->success = true;
+                    std::wstring trimmed = TrimWhitespace(extracted);
+                    if (translateMode && !trimmed.empty()) {
+                        std::wstring translatedText;
+                        std::wstring trErr;
+                        if (TranslateTextViaHttp(trimmed, targetLang, translatedText, trErr)) {
+                            payload->text = std::move(translatedText);
+                            payload->success = true;
+                        } else {
+                            payload->success = false;
+                            payload->errorMsg = trErr.empty()
+                                ? Loc(L"Translation failed.", L"Çeviri başarısız oldu.")
+                                : std::move(trErr);
+                        }
+                    } else {
+                        payload->text = std::move(trimmed);
+                        payload->success = true;
+                    }
                 }
             }
         } catch (...) {
@@ -781,14 +1196,24 @@ void TextCapture::HandleOcrDone(OcrResultPayload* payload) {
 
     if (!payload->success) {
         MediaFlyout::Instance().ShowToast(
-            Loc(L"Text Capture Error", L"Metin Yakalama Hatası"),
+            payload->translated ? Loc(L"Translation Error", L"Çeviri Hatası")
+                                : Loc(L"Text Capture Error", L"Metin Yakalama Hatası"),
             payload->errorMsg.empty() ? Loc(L"Could not start the OCR engine.", L"OCR motoru çalıştırılamadı.") : payload->errorMsg,
-            L"\uE7BA");
+            L"\uE7BA",
+            payload->translated ? 2000 : 2600);
     } else if (payload->text.empty()) {
         MediaFlyout::Instance().ShowToast(
             Loc(L"No Text Found", L"Metin Bulunamadı"),
             Loc(L"No readable text was detected in the selected area.", L"Seçilen alanda okunabilir yazı tespit edilemedi."),
-            L"\uE7BA");
+            L"\uE7BA",
+            payload->translated ? 2000 : 2600);
+    } else if (payload->translated) {
+        WinUtils::CopyTextToClipboard(payload->text, m_hostHwnd);
+        std::wstring title = std::wstring(Loc(L"Translation Copied", L"Çeviri Kopyalandı"));
+        if (!payload->targetLangDisplay.empty()) {
+            title += L" • " + payload->targetLangDisplay;
+        }
+        MediaFlyout::Instance().ShowToast(title, payload->text, L"\uE8C1", 2000);
     } else {
         WinUtils::CopyTextToClipboard(payload->text, m_hostHwnd);
         MediaFlyout::Instance().ShowToast(

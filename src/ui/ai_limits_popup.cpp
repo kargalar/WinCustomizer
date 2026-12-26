@@ -2,7 +2,9 @@
 #include "modules/ai_limits_service.h"
 #include "ui/context_menu.h"
 #include "ui/control_center.h"
+#include "ui/custom_taskbar.h"
 #include "ui/input_dialog.h"
+#include "core/config.h"
 #include "core/i18n.h"
 #include "core/theme.h"
 #include "core/win_utils.h"
@@ -197,12 +199,13 @@ void AiLimitsPopup::Paint() {
                           DWRITE_TEXT_ALIGNMENT_CENTER);
 
         // Right summary %
-        if (q.available && q.summaryRemainingPct >= 0) {
+        int summaryPct = AiLimitsService::GetDisplayRemainingPct(q, AppConfig::Instance().taskbarAiLimitsWindowMode);
+        if (q.available && summaryPct >= 0) {
             wchar_t pctBuf[16];
-            swprintf_s(pctBuf, L"%d%%", q.summaryRemainingPct);
+            swprintf_s(pctBuf, L"%d%%", summaryPct);
             m_d2d.DrawTextStr(pctBuf,
                               D2D1::RectF(card.right - 52.0f, card.top + 5.0f, card.right - 10.0f, card.top + 27.0f),
-                              m_d2d.FontHeading(), AiLimitsService::ColorForRemainingPct(q.summaryRemainingPct),
+                              m_d2d.FontHeading(), AiLimitsService::ColorForRemainingPct(summaryPct),
                               DWRITE_TEXT_ALIGNMENT_TRAILING);
         } else {
             m_d2d.DrawTextStr(q.loading ? L"..." : L"--",
@@ -284,6 +287,22 @@ void AiLimitsPopup::ShowContextMenu(POINT screenPt) {
     std::vector<DarkMenuItem> items;
     items.push_back({Loc(L"Refresh Limits", L"Limitleri Yenile"), L"", L"\uE72C", false, true, false, true,
                      []() { AiLimitsService::Instance().RefreshAsync(true); }});
+    items.push_back(DarkMenuItem::Separator());
+    bool isWeekly = (AppConfig::Instance().taskbarAiLimitsWindowMode == 1);
+    items.push_back({std::wstring(!isWeekly ? L"✓ " : L"   ") + Loc(L"5-Hour Limit", L"5 Saatlik Limit"), L"", L"\uE823", false, false, false, true,
+                     []() {
+                         auto& c = AppConfig::Instance();
+                         c.taskbarAiLimitsWindowMode = 0;
+                         c.Save();
+                         CustomTaskbar::Instance().RefreshTheme();
+                     }});
+    items.push_back({std::wstring(isWeekly ? L"✓ " : L"   ") + Loc(L"Weekly Limit", L"Haftalık Limit"), L"", L"\uE787", false, false, false, true,
+                     []() {
+                         auto& c = AppConfig::Instance();
+                         c.taskbarAiLimitsWindowMode = 1;
+                         c.Save();
+                         CustomTaskbar::Instance().RefreshTheme();
+                     }});
     items.push_back(DarkMenuItem::Separator());
     items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                      []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});

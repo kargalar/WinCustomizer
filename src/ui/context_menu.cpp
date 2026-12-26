@@ -5,6 +5,7 @@
 #include "modules/file_locksmith.h"
 #include "ui/folder_icon_picker.h"
 #include "ui/input_dialog.h"
+#include "ui/open_with_dialog.h"
 #include "ui/start_menu.h"
 #include "core/config.h"
 #include "core/context_menu_config.h"
@@ -20,10 +21,11 @@
 #include <shlobj.h>
 
 namespace {
-constexpr float kMenuWidthDip  = 264.0f;
-constexpr float kItemHeightDip = 32.0f;
-constexpr float kSepHeightDip  = 11.0f;
-constexpr float kPadDip        = 6.0f;
+constexpr float kMenuWidthDip    = 264.0f;
+constexpr float kItemHeightDip   = 32.0f;
+constexpr float kSliderHeightDip = 48.0f;
+constexpr float kSepHeightDip    = 11.0f;
+constexpr float kPadDip          = 6.0f;
 }
 
 DarkContextMenu& DarkContextMenu::Instance() {
@@ -90,6 +92,7 @@ void DarkContextMenu::ShowInternal(POINT screenPt, std::vector<DarkMenuItem> ite
     m_itemBitmaps.clear();
     m_hoverIndex = -1;
     m_openSubIndex = -1;
+    m_dragSliderIndex = -1;
     m_itemRects.clear();
 
     float y = kPadDip;
@@ -97,6 +100,9 @@ void DarkContextMenu::ShowInternal(POINT screenPt, std::vector<DarkMenuItem> ite
         if (it.isSeparator) {
             m_itemRects.push_back(D2D1::RectF(kPadDip, y, kMenuWidthDip - kPadDip, y + kSepHeightDip));
             y += kSepHeightDip;
+        } else if (it.isSlider) {
+            m_itemRects.push_back(D2D1::RectF(kPadDip, y, kMenuWidthDip - kPadDip, y + kSliderHeightDip));
+            y += kSliderHeightDip;
         } else {
             m_itemRects.push_back(D2D1::RectF(kPadDip, y, kMenuWidthDip - kPadDip, y + kItemHeightDip));
             y += kItemHeightDip;
@@ -220,6 +226,10 @@ void DarkContextMenu::CloseSubMenu() {
 
 void DarkContextMenu::Hide() {
     CloseSubMenu();
+    if (m_hwnd && GetCapture() == m_hwnd) {
+        ReleaseCapture();
+    }
+    m_dragSliderIndex = -1;
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         ShowWindow(m_hwnd, SW_HIDE);
         m_items.clear();
@@ -355,6 +365,17 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             out = {Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
                    [selectedPaths]() {
                        for (const auto& p : selectedPaths) WinUtils::OpenWithDefaultApp(p, true);
+                   }};
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"open_with") {
+            if (!singleSelection || singleIsDir) return false;
+            std::wstring target = selectedPaths[0];
+            out = {Loc(L"Open with...", L"Birlikte Aç..."), L"", L"\uE7AC", false, false, false, true,
+                   [target, screenPt]() {
+                       POINT pt = screenPt;
+                       OpenWithDialog::Instance().Show(target, &pt);
                    }};
             applyOverrides(out);
             return true;
@@ -872,6 +893,56 @@ void DarkContextMenu::Paint() {
             continue;
         }
 
+        if (it.isSlider) {
+            bool dragging = (static_cast<int>(i) == m_dragSliderIndex);
+            bool hovered = (dragging || (static_cast<int>(i) == m_hoverIndex)) && it.enabled;
+            if (hovered) {
+                m_d2d.FillRoundRect(r, 6.0f, Theme::BgHover);
+            }
+
+            int minV = it.sliderMin;
+            int maxV = std::max(it.sliderMin + 1, it.sliderMax);
+            int val = std::clamp(it.sliderValue, minV, maxV);
+            float frac = static_cast<float>(val - minV) / static_cast<float>(maxV - minV);
+
+            // Top line: Monitor / slider label + percentage
+            D2D1_RECT_F lblR = D2D1::RectF(r.left + 10.0f, r.top + 4.0f, r.right - 46.0f, r.top + 22.0f);
+            m_d2d.DrawTextStr(it.label, lblR, m_d2d.FontSmall(),
+                              it.enabled ? Theme::TextPrimary : Theme::TextMuted,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            std::wstring valStr = std::to_wstring(val) + L"%";
+            D2D1_RECT_F valR = D2D1::RectF(r.right - 44.0f, r.top + 4.0f, r.right - 10.0f, r.top + 22.0f);
+            D2D1_COLOR_F valClr = !it.enabled ? Theme::TextMuted : (hovered ? Theme::AccentHover : Theme::TextSecondary);
+            m_d2d.DrawTextStr(valStr, valR, m_d2d.FontSmall(), valClr,
+                              DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            // Bottom line: Icon + slider track + knob
+            if (!it.iconGlyph.empty()) {
+                D2D1_RECT_F iconR = D2D1::RectF(r.left + 6.0f, r.top + 22.0f, r.left + 28.0f, r.bottom - 2.0f);
+                m_d2d.DrawTextStr(it.iconGlyph, iconR, m_d2d.FontSmall(),
+                                  it.enabled ? (hovered ? Theme::AccentHover : Theme::TextSecondary) : Theme::TextMuted,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+
+            D2D1_RECT_F track = SliderTrackRect(r);
+            float trackCY = (track.top + track.bottom) * 0.5f;
+            m_d2d.FillRoundRect(track, 2.5f, Theme::BgElevated);
+
+            float knobX = track.left + (track.right - track.left) * frac;
+            if (frac > 0.0f) {
+                m_d2d.FillRoundRect(D2D1::RectF(track.left, track.top, knobX, track.bottom), 2.5f,
+                                    it.enabled ? Theme::Accent : Theme::TextMuted);
+            }
+
+            float knobRadius = dragging ? 6.5f : (hovered ? 6.0f : 5.0f);
+            D2D1_RECT_F knobR = D2D1::RectF(knobX - knobRadius, trackCY - knobRadius,
+                                            knobX + knobRadius, trackCY + knobRadius);
+            m_d2d.FillRoundRect(knobR, knobRadius, it.enabled ? Theme::AccentHover : Theme::TextMuted);
+            m_d2d.StrokeRoundRect(knobR, knobRadius, Theme::BgBase, 1.0f);
+            continue;
+        }
+
         bool hovered = ((static_cast<int>(i) == m_hoverIndex) || (static_cast<int>(i) == m_openSubIndex)) && it.enabled;
         if (hovered) {
             D2D1_COLOR_F hoverBg = Theme::BgHover;
@@ -994,7 +1065,7 @@ int DarkContextMenu::HitTest(float dipX, float dipY) const {
 
 void DarkContextMenu::ExecuteItem(int index) {
     if (index < 0 || index >= static_cast<int>(m_items.size())) return;
-    if (m_items[index].isSeparator || !m_items[index].enabled) return;
+    if (m_items[index].isSeparator || m_items[index].isSlider || !m_items[index].enabled) return;
     if (m_items[index].HasSubMenu()) {
         OpenSubMenu(index, true);
         return;
@@ -1002,6 +1073,37 @@ void DarkContextMenu::ExecuteItem(int index) {
     auto fn = m_items[index].action;
     GetRoot()->Hide();
     if (fn) fn();
+}
+
+D2D1_RECT_F DarkContextMenu::SliderTrackRect(const D2D1_RECT_F& itemRect) {
+    float trackCY = itemRect.top + 34.0f;
+    return D2D1::RectF(itemRect.left + 32.0f, trackCY - 2.5f, itemRect.right - 12.0f, trackCY + 2.5f);
+}
+
+void DarkContextMenu::AdjustSliderValue(int index, int newValue) {
+    if (index < 0 || index >= static_cast<int>(m_items.size())) return;
+    auto& it = m_items[index];
+    if (!it.isSlider || !it.enabled) return;
+    int clamped = std::clamp(newValue, it.sliderMin, std::max(it.sliderMin, it.sliderMax));
+    if (clamped != it.sliderValue) {
+        it.sliderValue = clamped;
+        if (it.onSliderChanged) it.onSliderChanged(clamped);
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
+void DarkContextMenu::UpdateSliderFromX(int index, float dipX) {
+    if (index < 0 || index >= static_cast<int>(m_items.size()) ||
+        index >= static_cast<int>(m_itemRects.size())) return;
+    const auto& it = m_items[index];
+    if (!it.isSlider || !it.enabled) return;
+    D2D1_RECT_F track = SliderTrackRect(m_itemRects[index]);
+    float w = std::max(1.0f, track.right - track.left);
+    float frac = std::clamp((dipX - track.left) / w, 0.0f, 1.0f);
+    int minV = it.sliderMin;
+    int maxV = std::max(it.sliderMin, it.sliderMax);
+    int val = minV + static_cast<int>(frac * static_cast<float>(maxV - minV) + 0.5f);
+    AdjustSliderValue(index, val);
 }
 
 LRESULT CALLBACK DarkContextMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1021,15 +1123,35 @@ LRESULT CALLBACK DarkContextMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_LBUTTONDOWN: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        int idx = self->HitTest(x, y);
+        if (idx >= 0 && idx < static_cast<int>(self->m_items.size()) &&
+            self->m_items[idx].isSlider && self->m_items[idx].enabled) {
+            self->m_hoverIndex = idx;
+            self->m_dragSliderIndex = idx;
+            SetCapture(hwnd);
+            self->UpdateSliderFromX(idx, x);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        return 0;
+    }
     case WM_MOUSEMOVE: {
+        float scale = WinUtils::GetDpiScale(hwnd);
+        float x = static_cast<short>(LOWORD(lParam)) / scale;
+        float y = static_cast<short>(HIWORD(lParam)) / scale;
+        if (self->m_dragSliderIndex >= 0) {
+            self->UpdateSliderFromX(self->m_dragSliderIndex, x);
+            return 0;
+        }
         if (!self->m_trackingMouse) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
             TrackMouseEvent(&tme);
             self->m_trackingMouse = true;
         }
-        float scale = WinUtils::GetDpiScale(hwnd);
-        float x = static_cast<short>(LOWORD(lParam)) / scale;
-        float y = static_cast<short>(HIWORD(lParam)) / scale;
         int idx = self->HitTest(x, y);
         if (idx != self->m_hoverIndex) {
             self->m_hoverIndex = idx;
@@ -1045,18 +1167,47 @@ LRESULT CALLBACK DarkContextMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
     }
     case WM_MOUSELEAVE:
         self->m_trackingMouse = false;
-        if (self->m_hoverIndex != -1) {
+        if (self->m_dragSliderIndex < 0 && self->m_hoverIndex != -1) {
             self->m_hoverIndex = -1;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
+    case WM_CAPTURECHANGED:
+        if (self->m_dragSliderIndex != -1) {
+            self->m_dragSliderIndex = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+        ScreenToClient(hwnd, &pt);
+        float scale = WinUtils::GetDpiScale(hwnd);
+        int idx = self->HitTest(pt.x / scale, pt.y / scale);
+        if (idx >= 0 && idx < static_cast<int>(self->m_items.size()) &&
+            self->m_items[idx].isSlider && self->m_items[idx].enabled) {
+            int step = (delta > 0) ? 5 : -5;
+            self->AdjustSliderValue(idx, self->m_items[idx].sliderValue + step);
+            return 0;
+        }
+        return 0;
+    }
     case WM_LBUTTONUP: {
+        if (self->m_dragSliderIndex >= 0) {
+            if (GetCapture() == hwnd) ReleaseCapture();
+            self->m_dragSliderIndex = -1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
         int idx = self->HitTest(x, y);
-        if (idx >= 0) self->ExecuteItem(idx);
-        else self->GetRoot()->Hide();
+        if (idx >= 0) {
+            if (!self->m_items[idx].isSlider) self->ExecuteItem(idx);
+        } else {
+            self->GetRoot()->Hide();
+        }
         return 0;
     }
     case WM_RBUTTONUP: {
@@ -1084,6 +1235,16 @@ LRESULT CALLBACK DarkContextMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             } else {
                 self->Hide();
             }
+            return 0;
+        }
+        if ((wParam == VK_LEFT || wParam == VK_RIGHT) &&
+            self->m_hoverIndex >= 0 &&
+            self->m_hoverIndex < static_cast<int>(self->m_items.size()) &&
+            self->m_items[self->m_hoverIndex].isSlider &&
+            self->m_items[self->m_hoverIndex].enabled) {
+            int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 5;
+            if (wParam == VK_LEFT) step = -step;
+            self->AdjustSliderValue(self->m_hoverIndex, self->m_items[self->m_hoverIndex].sliderValue + step);
             return 0;
         }
         if (wParam == VK_LEFT && self->m_parentMenu) {

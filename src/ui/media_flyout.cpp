@@ -89,10 +89,10 @@ void MediaFlyout::PresentOsd(FlyoutMode mode) {
     GetMonitorInfoW(mon, &mi);
 
     float scale = WinUtils::GetDpiScale(m_hwnd);
-    float dipW = (mode == FlyoutMode::Toast) ? kToastW : kOsdW;
+    float dipW = (mode == FlyoutMode::Toast) ? m_toastDipW : kOsdW;
     float dipH = kOsdVolH;
     if (mode == FlyoutMode::Toast) {
-        dipH = kToastH;
+        dipH = m_toastDipH;
     } else if (mode == FlyoutMode::Brightness) {
         size_t count = std::max<size_t>(1, m_monitors.size());
         dipH = kMonPadY * 2.0f + static_cast<float>(count) * kMonRowH;
@@ -119,11 +119,12 @@ void MediaFlyout::PresentOsd(FlyoutMode mode) {
 }
 
 void MediaFlyout::ResetOsdAutoHideTimer() {
-    if (m_hwnd) SetTimer(m_hwnd, kTimerOsdAutoHide, 2600, nullptr);
+    if (m_hwnd) SetTimer(m_hwnd, kTimerOsdAutoHide, m_osdAutoHideMs, nullptr);
 }
 
 void MediaFlyout::ShowVolume() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
+    m_osdAutoHideMs = 2600;
     m_volume = SystemMedia::GetVolumePercent();
     m_muted = SystemMedia::IsMuted();
     PresentOsd(FlyoutMode::Volume);
@@ -132,6 +133,7 @@ void MediaFlyout::ShowVolume() {
 
 void MediaFlyout::ShowBrightness() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
+    m_osdAutoHideMs = 2600;
     bool alreadyShowingBrightness = (m_hwnd && IsWindowVisible(m_hwnd) && m_mode == FlyoutMode::Brightness);
     m_monitors = SystemMedia::GetMonitorBrightnessList();
     PresentOsd(FlyoutMode::Brightness);
@@ -153,10 +155,42 @@ void MediaFlyout::OnBrightnessListUpdated() {
     }
 }
 
-void MediaFlyout::ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph) {
+void MediaFlyout::ShowToast(const std::wstring& title, const std::wstring& subtitle,
+                            const std::wstring& iconGlyph, DWORD durationMs) {
     m_toastTitle = title;
     m_toastSub = subtitle;
     m_toastIcon = iconGlyph;
+    m_osdAutoHideMs = std::max<DWORD>(500, durationMs);
+    m_toastDipW = kToastW;
+    m_toastDipH = kToastH;
+    m_toastMultiline = false;
+
+    EnsureOsdWindow();
+    if (auto* wf = D2DRenderer::WriteFactory(); wf && m_d2d.FontSmall() && !subtitle.empty()) {
+        // Measure single-line fit first; if it overflows or has newlines, expand to a clean multi-line toast
+        bool hasNewline = (subtitle.find(L'\n') != std::wstring::npos);
+        ComPtr<IDWriteTextLayout> probeLayout;
+        if (SUCCEEDED(wf->CreateTextLayout(subtitle.c_str(), static_cast<UINT32>(subtitle.size()),
+                                           m_d2d.FontSmall(), kToastW - 84.0f, 1000.0f, &probeLayout))) {
+            probeLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(probeLayout->GetMetrics(&tm)) && (hasNewline || tm.lineCount > 1)) {
+                m_toastMultiline = true;
+                m_toastDipW = 460.0f;
+                ComPtr<IDWriteTextLayout> wrapLayout;
+                if (SUCCEEDED(wf->CreateTextLayout(subtitle.c_str(), static_cast<UINT32>(subtitle.size()),
+                                                   m_d2d.FontSmall(), m_toastDipW - 84.0f, 124.0f, &wrapLayout))) {
+                    wrapLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    DWRITE_TEXT_METRICS wtm{};
+                    if (SUCCEEDED(wrapLayout->GetMetrics(&wtm))) {
+                        float subH = std::clamp(wtm.height + 4.0f, 22.0f, 124.0f);
+                        m_toastDipH = std::max(kToastH, 40.0f + subH + 14.0f);
+                    }
+                }
+            }
+        }
+    }
+
     PresentOsd(FlyoutMode::Toast);
 }
 
@@ -169,9 +203,26 @@ void MediaFlyout::PaintOsd() {
     if (m_mode == FlyoutMode::Toast) {
         D2D1_RECT_F badge = D2D1::RectF(16.0f, 17.0f, 56.0f, 57.0f);
         m_d2d.FillRoundRect(badge, 10.0f, Theme::AccentSoft);
-        m_d2d.DrawTextStr(m_toastIcon, badge, m_d2d.FontTitle(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(m_toastIcon, badge, m_d2d.FontIconLarge(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
         m_d2d.DrawTextStr(m_toastTitle, D2D1::RectF(68.0f, 15.0f, sz.width - 16.0f, 38.0f), m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(m_toastSub, D2D1::RectF(68.0f, 38.0f, sz.width - 16.0f, 58.0f), m_d2d.FontSmall(), Theme::TextSecondary);
+        if (m_toastMultiline && D2DRenderer::WriteFactory() && m_d2d.FontSmall()) {
+            float maxW = std::max(40.0f, sz.width - 84.0f);
+            float maxH = std::max(20.0f, sz.height - 52.0f);
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                    m_toastSub.c_str(), static_cast<UINT32>(m_toastSub.size()),
+                    m_d2d.FontSmall(), maxW, maxH, &layout))) {
+                layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateEllipsisTrimmingSign(m_d2d.FontSmall(), &ellipsis))) {
+                    layout->SetTrimming(&trim, ellipsis.Get());
+                }
+                rt->DrawTextLayout(D2D1::Point2F(68.0f, 39.0f), layout.Get(), m_d2d.Brush(Theme::TextSecondary), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        } else {
+            m_d2d.DrawTextStr(m_toastSub, D2D1::RectF(68.0f, 38.0f, sz.width - 16.0f, 58.0f), m_d2d.FontSmall(), Theme::TextSecondary);
+        }
         m_d2d.EndDraw();
         return;
     }

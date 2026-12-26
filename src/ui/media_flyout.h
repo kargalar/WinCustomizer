@@ -16,7 +16,8 @@ public:
     void ShowBrightness();
     void OnBrightnessListUpdated();
     void ShowMedia();
-    void ShowToast(const std::wstring& title, const std::wstring& subtitle, const std::wstring& iconGlyph = L"\uE7F4");
+    void ShowToast(const std::wstring& title, const std::wstring& subtitle,
+                   const std::wstring& iconGlyph = L"\uE7F4", DWORD durationMs = 2600);
     void Hide();
 
 private:
@@ -61,6 +62,10 @@ private:
     std::wstring m_toastTitle;
     std::wstring m_toastSub;
     std::wstring m_toastIcon;
+    DWORD m_osdAutoHideMs = 2600;
+    float m_toastDipW = 340.0f;
+    float m_toastDipH = 74.0f;
+    bool  m_toastMultiline = false;
 
     bool m_osdHovered = false;
     bool m_osdTrackingMouse = false;

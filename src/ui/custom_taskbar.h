@@ -1,11 +1,16 @@
 #pragma once
 #include "core/config.h"
 #include "core/d2d_renderer.h"
+#include "core/system_media.h"
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <windows.h>
+#include <shellapi.h>
+
+struct IVirtualDesktopManager;
 
 class CustomTaskbar {
 public:
@@ -15,6 +20,7 @@ public:
     void ApplyConfig();
     void Shutdown();
     void RefreshTheme();
+    void NotifyAudioStateChanged();
     void NotifyBrightnessChanged(int percent);
     bool IsActive() const { return m_active; }
 
@@ -40,17 +46,50 @@ public:
     static const wchar_t* ClickActionName(int idx);
     static const wchar_t* ZoneName(TaskbarZone z);
     static const wchar_t* GestureName(TaskbarGesture g);
-    static const wchar_t* ActionName(TaskbarActionType a);
+    static std::wstring ActionName(TaskbarActionType a);
     static std::wstring FormatBindingLabel(const TaskbarActionBinding& b);
+    static const wchar_t* RecycleBinPositionName(int pos);
+
+    struct RecycleBinIconPreset {
+        const wchar_t* glyph;
+        const wchar_t* labelEn;
+        const wchar_t* labelTr;
+    };
+    static const std::vector<RecycleBinIconPreset>& GetRecycleBinIconPresets();
 
 private:
     CustomTaskbar() = default;
 
+    enum class AppWindowState : uint8_t {
+        Open = 0,
+        Maximized,
+        Minimized,
+        OffScreen
+    };
+
+    enum class AppProgressState : uint8_t {
+        None = 0,
+        Normal,
+        Paused,
+        Error,
+        Indeterminate
+    };
+
     struct RunningApp {
         HWND hwnd = nullptr;
+        DWORD pid = 0;
+        std::wstring exeName;
         std::wstring title;
         HICON hIcon = nullptr;
         bool isActive = false;
+        bool isPinnedTop = false;
+        bool isFlashing = false;
+        bool isBusy = false;
+        AppWindowState windowState = AppWindowState::Open;
+        AppProgressState progressState = AppProgressState::None;
+        float progressValue = 0.0f;
+        int sameAppCount = 1;
+        int notifCount = 0;
         D2D1_RECT_F rect{};
     };
 
@@ -83,6 +122,16 @@ private:
         bool isHidden = false;
     };
 
+    struct DriveChip {
+        wchar_t letter = L'C';
+        std::wstring root;
+        std::wstring label;
+        uint64_t totalBytes = 0;
+        uint64_t freeBytes = 0;
+        int usedPct = 0;
+        D2D1_RECT_F rect{};
+    };
+
     void Enable();
     void Disable();
     void StartTrayProxy();
@@ -103,6 +152,12 @@ private:
     void RefreshSystemTrayIcons();
     void RefreshAudioBrightnessState();
     void RefreshResourceStats();
+    void RefreshRecycleBinState();
+    void RefreshDriveStats();
+    void EmptyRecycleBinFromTaskbar();
+    void HandleFileDrop(HDROP hDrop);
+    std::wstring BuildRecycleBinTooltip() const;
+    std::wstring BuildDriveTooltip(const DriveChip& d) const;
     void ShutdownGpuMonitor();
     void LoadTrayPinOverrides();
     void SaveTrayPinOverrides() const;
@@ -139,8 +194,23 @@ private:
     void ClearIconCache();
 
     void Paint();
+    void EnsureIndicatorResources();
+    void UpdateIndicatorAnimTimer();
+    void DrawAppStateIndicator(ID2D1RenderTarget* rt, const RunningApp& app, float hoverT);
+    void DrawBatteryWidget(float& edgeX, bool alignRight, float h);
+    void DrawSpeedTestWidget(float& edgeX, bool alignRight, float h);
+    void DrawRecycleBinWidget(float& edgeX, bool alignRight, float h);
+    void EnsureRecycleCustomBitmap();
+    void EnsureMediaCoverBitmap();
+    void RefreshMediaWidgetState();
+    void HandleDeviceBatteryUpdated();
+    void StartHoverAnimation();
+    void TickHoverAnimation();
     RECT GetWeatherAnchorScreenRect() const;
     RECT GetAiLimitsAnchorScreenRect() const;
+    RECT GetMediaAnchorScreenRect() const;
+    RECT GetBatteryAnchorScreenRect() const;
+    RECT GetSpeedTestAnchorScreenRect() const;
     TaskbarZone GetZoneForX(float x) const;
     bool IsPointOnTaskbarItem(float x, float y) const;
     bool ExecuteTaskbarAction(const TaskbarActionBinding& binding, POINT screenPt);
@@ -160,6 +230,7 @@ private:
     HWND m_overflowHwnd = nullptr;
     HWND m_dragGhostHwnd = nullptr;
     HWND m_trayProxyHwnd = nullptr;
+    HDEVNOTIFY m_devNotify = nullptr;
     bool m_trayProxyClassRegistered = false;
     D2DRenderer m_d2d;
     D2DRenderer m_overflowD2d;
@@ -208,21 +279,72 @@ private:
     };
     ResourceStats m_stats;
 
+    // Recycle Bin & Drives widget state
+    int64_t m_recycleItemCount = 0;
+    int64_t m_recycleSizeBytes = 0;
+    uint64_t m_recycleMaxCapacityBytes = 0;
+    int m_recycleRefreshCounter = 0;
+    ComPtr<ID2D1Bitmap> m_recycleCustomBmp;
+    ID2D1HwndRenderTarget* m_recycleCustomBmpTarget = nullptr;
+    std::wstring m_recycleCustomBmpPath;
+    std::vector<DriveChip> m_drives;
+    int m_drivesRefreshCounter = 0;
+
     // Hover states
     int m_hoverLeftBtn = -1; // 0=Start, 1=Explorer, 2=ControlCenter
     bool m_hoverWeather = false;
     bool m_hoverAiLimits = false;
+    bool m_hoverMedia = false;
+    bool m_hoverBattery = false;
+    bool m_hoverSpeedTest = false;
     int m_hoverAppIdx = -1;
     int m_hoverBgAppIdx = -1;
     bool m_hoverChevron = false;
     int m_hoverTrayIdx = -1; // 0=Volume, 1=Display (Brightness+Monitor), 2=Settings
+    bool m_hoverRecycleBin = false;
+    int m_hoverDriveIdx = -1;
     bool m_hoverClock = false;
     bool m_hoverNotifBadge = false;
     bool m_hoverStats = false;
     bool m_trackingMouse = false;
 
+    // Hover scale/lift animation state (0.0 = rest, 1.0 = hovered)
+    bool m_hoverAnimRunning = false;
+    ULONGLONG m_hoverAnimLastTick = 0;
+    float m_animLeftBtn[3]{};
+    float m_animWeather = 0.0f;
+    float m_animAiLimits = 0.0f;
+    float m_animMedia = 0.0f;
+    float m_animBattery = 0.0f;
+    float m_animSpeedTest = 0.0f;
+    float m_animStats = 0.0f;
+    float m_animDrives = 0.0f;
+    float m_animRecycleBin = 0.0f;
+    float m_animChevron = 0.0f;
+    float m_animTrayBtn[3]{};
+    float m_animClock = 0.0f;
+    float m_animNotifBadge = 0.0f;
+    std::unordered_map<HWND, float> m_animAppHover;
+    std::unordered_map<std::wstring, float> m_animTrayAppHover;
+
+    // App State Indicators (ShellHook flash tracking, VirtualDesktopManager, D2D resources)
+    UINT m_shellHookMsg = 0;
+    bool m_shellHookRegistered = false;
+    bool m_indicatorAnimRunning = false;
+    std::unordered_map<HWND, ULONGLONG> m_flashingWindows;
+    ComPtr<ID2D1StrokeStyle> m_roundStrokeStyle;
+    ComPtr<IDWriteTextFormat> m_fmtBadgeMicro;
+    ComPtr<IVirtualDesktopManager> m_vdm;
+
+    // Active Media widget cache
+    SystemMedia::ActiveMediaInfo m_mediaInfo;
+    ComPtr<ID2D1Bitmap> m_mediaCoverBmp;
+    ID2D1HwndRenderTarget* m_mediaCoverTarget = nullptr;
+    uint64_t m_mediaCoverVersion = 0;
+
     int m_cachedVolPct = 100;
     bool m_cachedMuted = false;
+    SystemMedia::AudioDeviceType m_cachedAudioDeviceType = SystemMedia::AudioDeviceType::Speaker;
     int m_cachedBriPct = 75;
 
     // Overflow popup & drag-and-drop state
@@ -242,11 +364,16 @@ private:
     D2D1_RECT_F m_leftBtns[3]{};
     D2D1_RECT_F m_weatherRect{};
     D2D1_RECT_F m_aiLimitsRect{};
+    D2D1_RECT_F m_mediaRect{};
+    D2D1_RECT_F m_batteryRect{};
+    D2D1_RECT_F m_speedTestRect{};
     D2D1_RECT_F m_chevronRect{};
     D2D1_RECT_F m_trayBtns[3]{};
     D2D1_RECT_F m_notifBadgeRect{};
     D2D1_RECT_F m_clockRect{};
     D2D1_RECT_F m_statsRect{};
+    D2D1_RECT_F m_recycleBinRect{};
+    D2D1_RECT_F m_drivesRect{};
     float m_leftZoneEndX = 0.0f;
     float m_rightZoneStartX = 0.0f;
     float m_barWidthDip = 0.0f;

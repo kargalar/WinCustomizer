@@ -221,16 +221,19 @@ ShortcutManager& ShortcutManager::Instance() {
     return inst;
 }
 
-const wchar_t* ShortcutManager::ActionName(ShortcutActionType t) {
+std::wstring ShortcutManager::ActionName(ShortcutActionType t) {
+    const auto& cfg = AppConfig::Instance();
+    int volStep = std::clamp(cfg.volumeStep, 1, 50);
+    int briStep = std::clamp(cfg.brightnessStep, 1, 50);
     switch (t) {
     case ShortcutActionType::TypeText:             return Loc(L"Type Text", L"Metin Yaz");
     case ShortcutActionType::LaunchPath:           return Loc(L"Open File / App / URL", L"Dosya / Uygulama / URL Aç");
     case ShortcutActionType::RemapKeys:            return Loc(L"Send Key Combination", L"Tuş Kombinasyonu Gönder");
-    case ShortcutActionType::VolumeUp:             return Loc(L"Volume Up (+10%)", L"Ses Aç (+10%)");
-    case ShortcutActionType::VolumeDown:           return Loc(L"Volume Down (-10%)", L"Ses Kıs (-10%)");
+    case ShortcutActionType::VolumeUp:             return std::wstring(Loc(L"Volume Up (+", L"Ses Aç (+")) + std::to_wstring(volStep) + L"%)";
+    case ShortcutActionType::VolumeDown:           return std::wstring(Loc(L"Volume Down (-", L"Ses Kıs (-")) + std::to_wstring(volStep) + L"%)";
     case ShortcutActionType::VolumeMute:           return Loc(L"Mute / Unmute", L"Sesi Kapat / Aç");
-    case ShortcutActionType::BrightnessUp:         return Loc(L"Brightness Up (+10%)", L"Parlaklık Artır (+10%)");
-    case ShortcutActionType::BrightnessDown:       return Loc(L"Brightness Down (-10%)", L"Parlaklık Azalt (-10%)");
+    case ShortcutActionType::BrightnessUp:         return std::wstring(Loc(L"Brightness Up (+", L"Parlaklık Artır (+")) + std::to_wstring(briStep) + L"%)";
+    case ShortcutActionType::BrightnessDown:       return std::wstring(Loc(L"Brightness Down (-", L"Parlaklık Azalt (-")) + std::to_wstring(briStep) + L"%)";
     case ShortcutActionType::MediaPlayPause:       return Loc(L"Media Play / Pause", L"Medya Oynat / Duraklat");
     case ShortcutActionType::MediaNext:            return Loc(L"Next Track", L"Sonraki Parça");
     case ShortcutActionType::MediaPrev:            return Loc(L"Previous Track", L"Önceki Parça");
@@ -474,7 +477,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
     checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '3', L"Ctrl+Alt+3", Loc(L"Monitor Switcher: Extend", L"Monitör Değiştirici: Genişlet"));
     checkBuiltIn(cfg.monitorSwitcherEnabled, true, true, false, false, '4', L"Ctrl+Alt+4", Loc(L"Monitor Switcher: Second Screen Only", L"Monitör Değiştirici: Yalnızca 2. Ekran"));
 
-    // Screen Text Capture (OCR) configurable shortcut
+    // Screen Text Capture (OCR) configurable shortcuts
     if (cfg.textCaptureEnabled && !cfg.textCaptureShortcut.empty() &&
         !isExcluded(ShortcutSourceKind::TextCapture, 0, -1)) {
         ShortcutTrigger ocrTrig;
@@ -484,6 +487,17 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
         if (ocrTrig.vk != 0 && TriggersConflict(needle, ocrTrig)) {
             out.push_back({ShortcutSourceKind::TextCapture, 0, -1,
                            cfg.textCaptureShortcut, Loc(L"Screen Text Capture (OCR)", L"Ekran Metin Yakalama (OCR)")});
+        }
+    }
+    if (cfg.textCaptureEnabled && !cfg.textTranslateShortcut.empty() &&
+        !isExcluded(ShortcutSourceKind::TextCapture, 1, -1)) {
+        ShortcutTrigger trTrig;
+        trTrig.isTextTrigger = false;
+        trTrig.trigger = cfg.textTranslateShortcut;
+        ParseTrigger(trTrig);
+        if (trTrig.vk != 0 && TriggersConflict(needle, trTrig)) {
+            out.push_back({ShortcutSourceKind::TextCapture, 1, -1,
+                           cfg.textTranslateShortcut, Loc(L"Screen Text Translate (OCR)", L"Ekran Metin Çeviri (OCR)")});
         }
     }
 
@@ -1483,10 +1497,11 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         return;
     }
     if (index == 0xF100) {
+        int volStep = std::clamp(AppConfig::Instance().volumeStep, 1, 50);
         if (backspacesToSend == VK_VOLUME_UP) {
-            SystemMedia::AdjustVolume(+2);
+            SystemMedia::AdjustVolume(+volStep);
         } else if (backspacesToSend == VK_VOLUME_DOWN) {
-            SystemMedia::AdjustVolume(-2);
+            SystemMedia::AdjustVolume(-volStep);
         } else if (backspacesToSend == VK_VOLUME_MUTE) {
             SystemMedia::ToggleMute();
         }
@@ -1514,11 +1529,11 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         SendKeyCombo(r.payload);
         break;
     case ShortcutActionType::VolumeUp:
-        SystemMedia::AdjustVolume(+10);
+        SystemMedia::AdjustVolume(+std::clamp(AppConfig::Instance().volumeStep, 1, 50));
         MediaFlyout::Instance().ShowVolume();
         break;
     case ShortcutActionType::VolumeDown:
-        SystemMedia::AdjustVolume(-10);
+        SystemMedia::AdjustVolume(-std::clamp(AppConfig::Instance().volumeStep, 1, 50));
         MediaFlyout::Instance().ShowVolume();
         break;
     case ShortcutActionType::VolumeMute:
@@ -1526,11 +1541,11 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         MediaFlyout::Instance().ShowVolume();
         break;
     case ShortcutActionType::BrightnessUp:
-        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(+10));
+        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(+std::clamp(AppConfig::Instance().brightnessStep, 1, 50)));
         MediaFlyout::Instance().ShowBrightness();
         break;
     case ShortcutActionType::BrightnessDown:
-        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-10));
+        CustomTaskbar::Instance().NotifyBrightnessChanged(SystemMedia::AdjustBrightness(-std::clamp(AppConfig::Instance().brightnessStep, 1, 50)));
         MediaFlyout::Instance().ShowBrightness();
         break;
     case ShortcutActionType::MediaPlayPause:

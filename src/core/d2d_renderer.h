@@ -34,6 +34,7 @@ public:
     IDWriteTextFormat* FontSmall()      const { return m_fmtSmall.Get(); }
     IDWriteTextFormat* FontMono()       const { return m_fmtMono.Get(); }
     IDWriteTextFormat* FontIcon()       const { return m_fmtIcon.Get(); }
+    IDWriteTextFormat* FontIconMini()   const { return m_fmtIconMini.Get(); }
     IDWriteTextFormat* FontIconLarge()  const { return m_fmtIconLarge.Get(); }
     IDWriteTextFormat* FontEmoji()      const { return m_fmtEmoji.Get(); }
     IDWriteTextFormat* FontEmojiLarge() const { return m_fmtEmojiLarge.Get(); }
@@ -42,6 +43,8 @@ public:
     void FillRoundRect(const D2D1_RECT_F& r, float radius, const D2D1_COLOR_F& color);
     void StrokeRoundRect(const D2D1_RECT_F& r, float radius, const D2D1_COLOR_F& color, float strokeWidth = 1.0f);
     void DrawLine(float x1, float y1, float x2, float y2, const D2D1_COLOR_F& color, float width = 1.0f);
+    void DrawCircularRing(float cx, float cy, float radius, float strokeWidth, float fraction,
+                          const D2D1_COLOR_F& trackColor, const D2D1_COLOR_F& fillColor);
     void DrawTextStr(const std::wstring& text, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
                      const D2D1_COLOR_F& color, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                      DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER, bool clip = true);
@@ -79,6 +82,7 @@ private:
     ComPtr<IDWriteTextFormat> m_fmtSmall;
     ComPtr<IDWriteTextFormat> m_fmtMono;
     ComPtr<IDWriteTextFormat> m_fmtIcon;
+    ComPtr<IDWriteTextFormat> m_fmtIconMini;
     ComPtr<IDWriteTextFormat> m_fmtIconLarge;
     ComPtr<IDWriteTextFormat> m_fmtEmoji;
     ComPtr<IDWriteTextFormat> m_fmtEmojiLarge;

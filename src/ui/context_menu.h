@@ -27,8 +27,30 @@ struct DarkMenuItem {
     std::vector<uint8_t> iconBgra;  // Optional premultiplied 32bpp BGRA pixels (e.g. COM HMENU bitmap)
     int iconW = 0;
     int iconH = 0;
+    bool isSlider = false;
+    int sliderValue = 0;
+    int sliderMin = 0;
+    int sliderMax = 100;
+    std::function<void(int)> onSliderChanged;
 
     bool HasSubMenu() const { return !subItems.empty(); }
+
+    static DarkMenuItem Slider(std::wstring label,
+                               std::wstring iconGlyph,
+                               int value,
+                               int minVal,
+                               int maxVal,
+                               std::function<void(int)> onChanged) {
+        DarkMenuItem item;
+        item.label = std::move(label);
+        item.iconGlyph = std::move(iconGlyph);
+        item.isSlider = true;
+        item.sliderValue = value;
+        item.sliderMin = minVal;
+        item.sliderMax = maxVal;
+        item.onSliderChanged = std::move(onChanged);
+        return item;
+    }
 
     static DarkMenuItem Separator() {
         DarkMenuItem item;
@@ -88,6 +110,9 @@ private:
     void Paint();
     int HitTest(float dipX, float dipY) const;
     void ExecuteItem(int index);
+    static D2D1_RECT_F SliderTrackRect(const D2D1_RECT_F& itemRect);
+    void UpdateSliderFromX(int index, float dipX);
+    void AdjustSliderValue(int index, int newValue);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -98,6 +123,7 @@ private:
     std::vector<D2D1_RECT_F> m_itemRects;
     int m_hoverIndex = -1;
     int m_openSubIndex = -1;
+    int m_dragSliderIndex = -1;
     bool m_trackingMouse = false;
     DarkContextMenu* m_parentMenu = nullptr;
     std::unique_ptr<DarkContextMenu> m_subMenu;

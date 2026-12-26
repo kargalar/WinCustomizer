@@ -67,10 +67,23 @@ struct ExplorerTab {
     int lastClickedIdx = -1;
 };
 
+struct ExplorerPickerOptions {
+    bool enabled = false;
+    std::wstring title;
+    std::wstring confirmText;
+    HWND nativeDialogHwnd = nullptr;
+    RECT initialBounds{};
+    bool allowFallbackToNative = false;
+    std::function<void(const std::wstring& selectedPath)> onConfirm;
+    std::function<void()> onCancel;
+    std::function<void()> onFallbackNative;
+};
+
 class ExplorerWindow {
 public:
     explicit ExplorerWindow(std::function<void()> onOpenControlCenter,
-                            std::function<void(ExplorerWindow*)> onDestroyed);
+                            std::function<void(ExplorerWindow*)> onDestroyed,
+                            ExplorerPickerOptions pickerOptions = {});
     ~ExplorerWindow();
 
     bool CreateAndOpen(const std::wstring& path, int cascadeIndex);
@@ -98,7 +111,7 @@ private:
     void ApplyPendingThumbnails();
     ID2D1Bitmap* GetThumbnailBitmap(const FileEntry& fe);
     void ApplyFilterAndSort();
-    void EnsureItemVisible(int visibleIdx);
+    void EnsureItemVisible(int visibleIdx, bool centerIfOffscreen = false);
 
     bool IsInQuickAccess(const std::wstring& path) const;
     int AddToQuickAccess(const std::wstring& path, int insertIndex = -1);
@@ -127,6 +140,10 @@ private:
     void OpenSelectedItems();
     void GoUp();
     std::vector<std::wstring> GetSelectedPaths() const;
+    std::wstring GetPickerTargetPath() const;
+    void ConfirmPicker();
+    void CancelPicker();
+    void FallbackToNativePicker();
 
     // Marquee selection helpers
     void UpdateMarqueeSelection(bool ctrlHeld);
@@ -263,6 +280,7 @@ private:
     float m_totalColsWidth = 0.0f;
     D2D1_RECT_F m_listRect{};
     int m_gridCols = 5;
+    int m_pendingEnsureVisibleIdx = -1;
     ScrollUI::Controller m_scroll;
     bool m_mbtnAutoScrolled = false;
 
@@ -284,6 +302,13 @@ private:
 
     std::function<void()> m_onOpenControlCenter;
     std::function<void(ExplorerWindow*)> m_onDestroyed;
+
+    ExplorerPickerOptions m_picker;
+    bool m_pickerResolved = false;
+    D2D1_RECT_F m_pickerConfirmBtn{};
+    D2D1_RECT_F m_pickerCancelBtn{};
+    D2D1_RECT_F m_pickerNativeBtn{};
+    int m_hoverPickerBtn = -1; // 0=Confirm, 1=Cancel, 2=Native
 };
 
 // Multi-window coordinator (replaces single-window singleton cleanly)
@@ -294,6 +319,8 @@ public:
     void SetOnOpenControlCenter(std::function<void()> cb) { m_onOpenControlCenter = std::move(cb); }
     // Opens a brand new File Explorer window (just like Windows Explorer!)
     void OpenPath(const std::wstring& path = L"", bool /*newTab*/ = false);
+    // Opens File Explorer in "Open Folder" picker mode and returns its HWND
+    HWND OpenFolderPicker(const std::wstring& initialPath, const ExplorerPickerOptions& options);
     void RefreshActiveTab();
     void ReloadQuickAccess();
     void RefreshTheme();

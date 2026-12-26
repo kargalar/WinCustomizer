@@ -20,6 +20,7 @@
 namespace {
 constexpr float kFooterH      = 54.0f;
 constexpr float kListRowH     = 38.0f;
+constexpr float kMathRowH     = 56.0f;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -450,13 +451,15 @@ void CustomStartMenu::EnsureWindow() {
 
     const auto& cfg = AppConfig::Instance();
     m_hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
         L"WinCustomizer_StartMenu", Loc(L"Start", L"Başlat"),
         WS_POPUP,
         0, 0, cfg.startMenuWidth, cfg.startMenuHeight,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
 
     if (m_hwnd) {
+        BYTE alpha = static_cast<BYTE>(std::clamp(cfg.startMenuOpacity, 50, 100) * 255 / 100);
+        SetLayeredWindowAttributes(m_hwnd, 0, alpha, LWA_ALPHA);
         Theme::ApplyDarkWindowChrome(m_hwnd, true);
         m_d2d.Attach(m_hwnd);
         m_searchBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
@@ -472,7 +475,7 @@ void CustomStartMenu::EnsureWindow() {
                                        m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(m_searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_searchFont), TRUE);
         SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(Loc(L"Search apps or settings...", L"Uygulama veya ayar ara...")));
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps, settings, or calculate...", L"Uygulama, ayar ara veya hesapla...")));
         SetWindowSubclass(m_searchEdit, SearchEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
 }
@@ -579,6 +582,7 @@ void CustomStartMenu::IndexInstalledApps() {
 void CustomStartMenu::UpdateFilteredList() {
     m_filteredIndices.clear();
     std::wstring q = ToLowerStr(TrimWhitespace(m_searchQuery));
+    m_mathResult = q.empty() ? std::nullopt : MathEval::Evaluate(m_searchQuery);
 
     if (q.empty()) {
         for (size_t i = 0; i < m_allApps.size(); ++i) {
@@ -643,16 +647,51 @@ void CustomStartMenu::SyncSearchQueryFromEdit() {
 }
 
 int CustomStartMenu::GetListRowCount() const {
-    int count = static_cast<int>(m_filteredIndices.size());
+    int count = MathRowOffset() + static_cast<int>(m_filteredIndices.size());
     if (!TrimWhitespace(m_searchQuery).empty()) ++count;
     return count;
+}
+
+float CustomStartMenu::GetListRowHeight(int row) const {
+    return (HasMathResult() && row == 0) ? kMathRowH : kListRowH;
+}
+
+float CustomStartMenu::GetListRowTop(int row) const {
+    if (row <= 0) return 0.0f;
+    if (!HasMathResult()) return static_cast<float>(row) * kListRowH;
+    return kMathRowH + static_cast<float>(row - 1) * kListRowH;
+}
+
+float CustomStartMenu::GetListTotalHeight(int totalRows) const {
+    if (totalRows <= 0) return 0.0f;
+    if (!HasMathResult()) return static_cast<float>(totalRows) * kListRowH;
+    return kMathRowH + static_cast<float>(totalRows - 1) * kListRowH;
+}
+
+int CustomStartMenu::HitTestListRow(float y) const {
+    float contentY = y - m_contentRect.top + m_scrollY;
+    if (contentY < 0.0f) return -1;
+    if (HasMathResult()) {
+        if (contentY < kMathRowH) return 0;
+        return 1 + static_cast<int>((contentY - kMathRowH) / kListRowH);
+    }
+    return static_cast<int>(contentY / kListRowH);
+}
+
+void CustomStartMenu::CopyMathResult(bool withExpression) {
+    if (!m_mathResult) return;
+    std::wstring text = withExpression
+        ? (m_mathResult->expression + L" = " + m_mathResult->formatted)
+        : m_mathResult->formatted;
+    WinUtils::CopyTextToClipboard(text, m_hwnd);
+    Hide();
 }
 
 void CustomStartMenu::EnsureSelectedRowVisible() {
     float viewH = m_contentRect.bottom - m_contentRect.top;
     if (viewH <= 0.0f) return;
-    float rowTop = static_cast<float>(m_selectedListIdx) * kListRowH;
-    float rowBot = rowTop + kListRowH;
+    float rowTop = GetListRowTop(m_selectedListIdx);
+    float rowBot = rowTop + GetListRowHeight(m_selectedListIdx);
     if (rowTop < m_scrollY) {
         m_scrollY = rowTop;
     } else if (rowBot > m_scrollY + viewH) {
@@ -923,9 +962,13 @@ void CustomStartMenu::Show() {
 }
 
 void CustomStartMenu::ApplyConfig() {
-    if (m_hwnd && IsWindowVisible(m_hwnd)) {
-        UpdateWindowBounds(false);
-        InvalidateRect(m_hwnd, nullptr, FALSE);
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        BYTE alpha = static_cast<BYTE>(std::clamp(AppConfig::Instance().startMenuOpacity, 50, 100) * 255 / 100);
+        SetLayeredWindowAttributes(m_hwnd, 0, alpha, LWA_ALPHA);
+        if (IsWindowVisible(m_hwnd)) {
+            UpdateWindowBounds(false);
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
     }
 }
 
@@ -1082,7 +1125,7 @@ void CustomStartMenu::RefreshTheme() {
     }
     if (m_searchEdit) {
         SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(Loc(L"Search apps or settings...", L"Uygulama veya ayar ara...")));
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps, settings, or calculate...", L"Uygulama, ayar ara veya hesapla...")));
     }
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         IndexInstalledApps();
@@ -1126,8 +1169,8 @@ void CustomStartMenu::Paint() {
     float pad = 18.0f;
 
     // 1. SEARCH BAR CONTAINER
-    // Hidden until the user starts typing; the edit stays focused off-screen to capture input.
-    const bool searchVisible = !m_searchQuery.empty();
+    // Shown always if configured, or when the user starts typing.
+    const bool searchVisible = AppConfig::Instance().startMenuAlwaysShowSearch || !m_searchQuery.empty();
     if (m_searchEdit) {
         float sc = WinUtils::GetDpiScale(m_hwnd);
         int tx = WinUtils::Scale(48, sc);
@@ -1175,7 +1218,7 @@ void CustomStartMenu::Paint() {
     if (cfg.startShowAddBtn) m_d2d.DrawButton(m_headerBtns[2], Loc(L"+ Add", L"+ Ekle"), false, m_hoverHeaderBtn == 2);
 
     // 3. MAIN CONTENT AREA
-    float footerTop = sz.height - kFooterH;
+    float footerTop = cfg.startShowFooter ? (sz.height - kFooterH) : sz.height;
     const bool hasHeader = cfg.startShowAllAppsBtn || cfg.startShowAddBtn;
     m_contentRect = D2D1::RectF(pad, hasHeader ? hy + 38.0f : (searchVisible ? hy : pad), sz.width - pad, footerTop - pad);
     rt->PushAxisAlignedClip(m_contentRect, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1324,11 +1367,11 @@ void CustomStartMenu::Paint() {
     } else {
         // SEARCH RESULTS / ALL APPS LIST
         std::wstring trimmedQuery = TrimWhitespace(m_searchQuery);
-        bool hasGoogleRow = !trimmedQuery.empty();
-        int totalRows = static_cast<int>(m_filteredIndices.size()) + (hasGoogleRow ? 1 : 0);
+        const int mathOffset = MathRowOffset();
+        const int totalRows = GetListRowCount();
 
         float viewH = m_contentRect.bottom - m_contentRect.top;
-        float totalH = static_cast<float>(totalRows) * kListRowH;
+        float totalH = GetListTotalHeight(totalRows);
         float maxScroll = std::max(0.0f, totalH - viewH);
         m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
 
@@ -1337,16 +1380,52 @@ void CustomStartMenu::Paint() {
             m_d2d.DrawTextStr(Loc(L"No matching apps found.", L"Eşleşen uygulama bulunamadı."), m_contentRect, m_d2d.FontBody(), Theme::TextMuted,
                               DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
-            int first = std::max(0, static_cast<int>(m_scrollY / kListRowH));
-            int last  = std::min(totalRows - 1,
-                                 static_cast<int>((m_scrollY + viewH) / kListRowH) + 1);
+            int first = std::max(0, HitTestListRow(m_contentRect.top));
+            int last  = std::min(totalRows - 1, std::max(0, HitTestListRow(m_contentRect.bottom)) + 1);
 
             for (int r = first; r <= last; ++r) {
-                float ry = m_contentRect.top + r * kListRowH - m_scrollY;
-                D2D1_RECT_F rowR = D2D1::RectF(m_contentRect.left, ry + 2.0f, m_contentRect.right - 10.0f, ry + kListRowH - 2.0f);
+                float ry = m_contentRect.top + GetListRowTop(r) - m_scrollY;
+                float rowH = GetListRowHeight(r);
+                D2D1_RECT_F rowR = D2D1::RectF(m_contentRect.left, ry + 2.0f, m_contentRect.right - 10.0f, ry + rowH - 2.0f);
 
                 bool sel = (r == m_selectedListIdx);
                 bool hov = (r == m_hoverListRow);
+
+                if (HasMathResult() && r == 0) {
+                    // Instant Math Calculator result card
+                    if (sel) {
+                        m_d2d.FillRoundRect(rowR, 8.0f, Theme::BgSelected);
+                        m_d2d.StrokeRoundRect(rowR, 8.0f, Theme::BorderAccent, 1.0f);
+                    } else if (hov) {
+                        D2D1_COLOR_F hoverBg = Theme::BgElevated;
+                        hoverBg.a = 0.55f;
+                        m_d2d.FillRoundRect(rowR, 8.0f, hoverBg);
+                        m_d2d.StrokeRoundRect(rowR, 8.0f, Theme::BorderSubtle, 1.0f);
+                    } else {
+                        m_d2d.FillRoundRect(rowR, 8.0f, Theme::BgSurface);
+                        m_d2d.StrokeRoundRect(rowR, 8.0f, Theme::BorderSubtle, 1.0f);
+                    }
+
+                    D2D1_RECT_F icR = D2D1::RectF(rowR.left + 10.0f, ry + 11.0f, rowR.left + 44.0f, ry + 45.0f);
+                    m_d2d.FillRoundRect(icR, 8.0f, Theme::AccentSoft);
+                    m_d2d.DrawTextStr(L"\uE8EF", icR, m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                    std::wstring resultText = L"= " + m_mathResult->formatted;
+                    m_d2d.DrawTextStr(resultText,
+                                      D2D1::RectF(rowR.left + 54.0f, ry + 6.0f, rowR.right - 122.0f, ry + 33.0f),
+                                      m_d2d.FontHeading(), Theme::TextPrimary);
+
+                    std::wstring subText = m_mathResult->expression + L"  ·  " + Loc(L"Calculator", L"Hesaplama");
+                    m_d2d.DrawTextStr(subText,
+                                      D2D1::RectF(rowR.left + 54.0f, ry + 32.0f, rowR.right - 122.0f, ry + 50.0f),
+                                      m_d2d.FontSmall(), Theme::TextMuted);
+
+                    D2D1_RECT_F hintR = D2D1::RectF(rowR.right - 118.0f, rowR.top, rowR.right - 10.0f, rowR.bottom);
+                    m_d2d.DrawTextStr(Loc(L"Copy · Enter ↵", L"Kopyala · Enter ↵"), hintR, m_d2d.FontSmall(),
+                                      (sel || hov) ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    continue;
+                }
+
                 if (sel) m_d2d.FillRoundRect(rowR, 7.0f, Theme::BgSelected);
                 else if (hov) {
                     D2D1_COLOR_F hoverBg = Theme::BgElevated;
@@ -1354,8 +1433,9 @@ void CustomStartMenu::Paint() {
                     m_d2d.FillRoundRect(rowR, 7.0f, hoverBg);
                 }
 
-                if (r < static_cast<int>(m_filteredIndices.size())) {
-                    const auto& app = m_allApps[m_filteredIndices[r]];
+                int appRow = r - mathOffset;
+                if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
+                    const auto& app = m_allApps[m_filteredIndices[appRow]];
 
                     // Small app/file icon (real Shell icon if available, otherwise glyph pill)
                     if (ID2D1Bitmap* bmp = GetAppIconBitmap(app)) {
@@ -1413,49 +1493,51 @@ void CustomStartMenu::Paint() {
     m_scroll.DrawAutoScrollIndicator(m_d2d);
 
     // 4. BOTTOM USER & POWER BAR (Dynamically laid out based on user visibility preferences)
-    D2D1_COLOR_F footerBg = Theme::BgSurface;
-    if (cfg.startMenuUseCustomBg) {
-        float lum = 0.2126f * bgCol.r + 0.7152f * bgCol.g + 0.0722f * bgCol.b;
-        float delta = (lum > 0.5f) ? -0.05f : 0.04f;
-        footerBg = D2D1::ColorF(
-            std::clamp(bgCol.r + delta, 0.0f, 1.0f),
-            std::clamp(bgCol.g + delta, 0.0f, 1.0f),
-            std::clamp(bgCol.b + delta, 0.0f, 1.0f),
-            1.0f);
-    }
-    m_d2d.FillRoundRect(D2D1::RectF(1.0f, footerTop, sz.width - 1.0f, sz.height - 1.0f), 0.0f, footerBg);
-    m_d2d.DrawLine(0.0f, footerTop, sz.width, footerTop, Theme::BorderSubtle, 1.0f);
-
     for (int i = 0; i < 4; ++i) m_footerBtns[i] = D2D1::RectF(0, 0, 0, 0);
-    float fx = sz.width - pad;
+    if (cfg.startShowFooter) {
+        D2D1_COLOR_F footerBg = Theme::BgSurface;
+        if (cfg.startMenuUseCustomBg) {
+            float lum = 0.2126f * bgCol.r + 0.7152f * bgCol.g + 0.0722f * bgCol.b;
+            float delta = (lum > 0.5f) ? -0.05f : 0.04f;
+            footerBg = D2D1::ColorF(
+                std::clamp(bgCol.r + delta, 0.0f, 1.0f),
+                std::clamp(bgCol.g + delta, 0.0f, 1.0f),
+                std::clamp(bgCol.b + delta, 0.0f, 1.0f),
+                1.0f);
+        }
+        m_d2d.FillRoundRect(D2D1::RectF(1.0f, footerTop, sz.width - 1.0f, sz.height - 1.0f), 0.0f, footerBg);
+        m_d2d.DrawLine(0.0f, footerTop, sz.width, footerTop, Theme::BorderSubtle, 1.0f);
 
-    auto drawFootBtn = [&](int idx, float width, const std::wstring& icon, bool danger = false) {
-        m_footerBtns[idx] = D2D1::RectF(fx - width, footerTop + 11.0f, fx, footerTop + 43.0f);
-        fx -= (width + 8.0f);
-        bool hov = (m_hoverFooterBtn == idx);
-        D2D1_COLOR_F bg = danger ? (hov ? Theme::Danger : Theme::DangerSoft)
-                                 : (hov ? Theme::BgHover : Theme::BgElevated);
-        m_d2d.FillRoundRect(m_footerBtns[idx], 7.0f, bg);
-        m_d2d.StrokeRoundRect(m_footerBtns[idx], 7.0f, danger ? Theme::Danger : Theme::BorderSubtle, 1.0f);
-        m_d2d.DrawTextStr(icon, m_footerBtns[idx], m_d2d.FontIcon(),
-                          (danger && !hov) ? Theme::Danger : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-    };
+        float fx = sz.width - pad;
 
-    if (cfg.startShowPowerBtn)    drawFootBtn(3, 36.0f, L"\uE7E8", true);
-    if (cfg.startShowSleepBtn)    drawFootBtn(2, 36.0f, L"\uE708", false);
-    if (cfg.startShowLockBtn)     drawFootBtn(1, 36.0f, L"\uE72E", false);
-    if (cfg.startShowExplorerBtn) drawFootBtn(0, 36.0f, L"\uE8B7", false);
+        auto drawFootBtn = [&](int idx, float width, const std::wstring& icon, bool danger = false) {
+            m_footerBtns[idx] = D2D1::RectF(fx - width, footerTop + 11.0f, fx, footerTop + 43.0f);
+            fx -= (width + 8.0f);
+            bool hov = (m_hoverFooterBtn == idx);
+            D2D1_COLOR_F bg = danger ? (hov ? Theme::Danger : Theme::DangerSoft)
+                                     : (hov ? Theme::BgHover : Theme::BgElevated);
+            m_d2d.FillRoundRect(m_footerBtns[idx], 7.0f, bg);
+            m_d2d.StrokeRoundRect(m_footerBtns[idx], 7.0f, danger ? Theme::Danger : Theme::BorderSubtle, 1.0f);
+            m_d2d.DrawTextStr(icon, m_footerBtns[idx], m_d2d.FontIcon(),
+                              (danger && !hov) ? Theme::Danger : Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        };
 
-    if (cfg.startShowUser) {
-        std::wstring user = WinUtils::GetCurrentUserName();
-        std::wstring initial = user.empty() ? L"U" : user.substr(0, 1);
-        D2D1_RECT_F av = D2D1::RectF(pad, footerTop + 11.0f, pad + 32.0f, footerTop + 43.0f);
-        m_d2d.FillRoundRect(av, 16.0f, Theme::Accent);
-        m_d2d.DrawTextStr(initial, av, m_d2d.FontHeading(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
-        float nameRight = std::max(av.right + 10.0f, fx - 4.0f);
-        if (nameRight > av.right + 20.0f) {
-            m_d2d.DrawTextStr(user, D2D1::RectF(av.right + 10.0f, footerTop, nameRight, sz.height),
-                              m_d2d.FontBody(), Theme::TextPrimary);
+        if (cfg.startShowPowerBtn)    drawFootBtn(3, 36.0f, L"\uE7E8", true);
+        if (cfg.startShowSleepBtn)    drawFootBtn(2, 36.0f, L"\uE708", false);
+        if (cfg.startShowLockBtn)     drawFootBtn(1, 36.0f, L"\uE72E", false);
+        if (cfg.startShowExplorerBtn) drawFootBtn(0, 36.0f, L"\uE8B7", false);
+
+        if (cfg.startShowUser) {
+            std::wstring user = WinUtils::GetCurrentUserName();
+            std::wstring initial = user.empty() ? L"U" : user.substr(0, 1);
+            D2D1_RECT_F av = D2D1::RectF(pad, footerTop + 11.0f, pad + 32.0f, footerTop + 43.0f);
+            m_d2d.FillRoundRect(av, 16.0f, Theme::Accent);
+            m_d2d.DrawTextStr(initial, av, m_d2d.FontHeading(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
+            float nameRight = std::max(av.right + 10.0f, fx - 4.0f);
+            if (nameRight > av.right + 20.0f) {
+                m_d2d.DrawTextStr(user, D2D1::RectF(av.right + 10.0f, footerTop, nameRight, sz.height),
+                                  m_d2d.FontBody(), Theme::TextPrimary);
+            }
         }
     }
 
@@ -1474,6 +1556,7 @@ void CustomStartMenu::HandleClick(float x, float y) {
         CancelPinDrag();
         m_showAllApps = false;
         m_searchQuery.clear();
+        m_mathResult.reset();
         if (m_searchEdit) {
             SetWindowTextW(m_searchEdit, L"");
             SetFocus(m_searchEdit);
@@ -1543,10 +1626,15 @@ void CustomStartMenu::HandleClick(float x, float y) {
             }
         }
     } else {
-        int row = static_cast<int>((y - m_contentRect.top + m_scrollY) / kListRowH);
-        if (row >= 0 && row < static_cast<int>(m_filteredIndices.size())) {
-            const auto& app = m_allApps[m_filteredIndices[row]];
-            float ry = m_contentRect.top + row * kListRowH - m_scrollY;
+        int row = HitTestListRow(y);
+        if (HasMathResult() && row == 0) {
+            CopyMathResult(false);
+            return;
+        }
+        int appRow = row - MathRowOffset();
+        if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
+            const auto& app = m_allApps[m_filteredIndices[appRow]];
+            float ry = m_contentRect.top + GetListRowTop(row) - m_scrollY;
             D2D1_RECT_F pinBtn = D2D1::RectF(m_contentRect.right - 96.0f, ry + 7.0f, m_contentRect.right - 16.0f, ry + 31.0f);
             if (PtIn(pinBtn, x, y)) {
                 if (IsPinned(app.target)) UnpinApp(app.target);
@@ -1554,7 +1642,7 @@ void CustomStartMenu::HandleClick(float x, float y) {
                 return;
             }
             LaunchApp(app);
-        } else if (row == static_cast<int>(m_filteredIndices.size()) && !TrimWhitespace(m_searchQuery).empty()) {
+        } else if (appRow == static_cast<int>(m_filteredIndices.size()) && !TrimWhitespace(m_searchQuery).empty()) {
             SearchOnGoogle(m_searchQuery);
         }
     }
@@ -1582,9 +1670,24 @@ void CustomStartMenu::HandleRightClick(float x, float y, POINT screenPt) {
                 }
             }
         } else {
-            int row = static_cast<int>((y - m_contentRect.top + m_scrollY) / kListRowH);
-            if (row >= 0 && row < static_cast<int>(m_filteredIndices.size())) {
-                StartAppEntry app = m_allApps[m_filteredIndices[row]];
+            int row = HitTestListRow(y);
+            if (HasMathResult() && row == 0) {
+                m_suppressDeactivate = true;
+                std::vector<DarkMenuItem> items;
+                items.push_back({Loc(L"Copy Result", L"Sonucu Kopyala"), L"Enter", L"\uE8C8", false, true, false, true,
+                                 [this]() { CopyMathResult(false); }});
+                items.push_back({Loc(L"Copy Expression & Result", L"İfadeyi ve Sonucu Kopyala"), L"", L"\uE8C8", false, false, false, true,
+                                 [this]() { CopyMathResult(true); }});
+                items.push_back(DarkMenuItem::Separator());
+                items.push_back({Loc(L"Open Calculator", L"Hesap Makinesini Aç"), L"", L"\uE8EF", false, false, false, true,
+                                 [this]() { Hide(); WinUtils::OpenWithDefaultApp(L"calc.exe"); }});
+                DarkContextMenu::Instance().Show(screenPt, std::move(items));
+                m_suppressDeactivate = false;
+                return;
+            }
+            int appRow = row - MathRowOffset();
+            if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
+                StartAppEntry app = m_allApps[m_filteredIndices[appRow]];
                 bool pinned = IsPinned(app.target);
                 m_suppressDeactivate = true;
                 std::vector<DarkMenuItem> items;
@@ -1640,11 +1743,15 @@ LRESULT CALLBACK CustomStartMenu::SearchEditSubclassProc(HWND hwnd, UINT msg, WP
             std::wstring trimmed = TrimWhitespace(self->m_searchQuery);
             bool listMode = !self->m_searchQuery.empty() || self->m_showAllApps;
             if (listMode) {
-                if (self->m_selectedListIdx >= 0 &&
-                    self->m_selectedListIdx < static_cast<int>(self->m_filteredIndices.size())) {
-                    self->LaunchApp(self->m_allApps[self->m_filteredIndices[self->m_selectedListIdx]]);
-                } else if (!trimmed.empty()) {
-                    self->SearchOnGoogle(trimmed);
+                if (self->HasMathResult() && self->m_selectedListIdx == 0) {
+                    self->CopyMathResult(false);
+                } else {
+                    int appRow = self->m_selectedListIdx - self->MathRowOffset();
+                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredIndices.size())) {
+                        self->LaunchApp(self->m_allApps[self->m_filteredIndices[appRow]]);
+                    } else if (!trimmed.empty()) {
+                        self->SearchOnGoogle(trimmed);
+                    }
                 }
             } else if (!self->m_pins.empty()) {
                 self->LaunchApp(self->m_pins[0]);
@@ -1846,12 +1953,13 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                     }
                 }
             } else {
-                int row = static_cast<int>((y - self->m_contentRect.top + self->m_scrollY) / kListRowH);
+                int row = self->HitTestListRow(y);
                 int totalRows = self->GetListRowCount();
                 if (row >= 0 && row < totalRows) {
                     hRow = row;
-                    if (row < static_cast<int>(self->m_filteredIndices.size())) {
-                        float ry = self->m_contentRect.top + row * kListRowH - self->m_scrollY;
+                    int appRow = row - self->MathRowOffset();
+                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredIndices.size())) {
+                        float ry = self->m_contentRect.top + self->GetListRowTop(row) - self->m_scrollY;
                         D2D1_RECT_F pinBtn = D2D1::RectF(self->m_contentRect.right - 96.0f, ry + 7.0f, self->m_contentRect.right - 16.0f, ry + 31.0f);
                         if (PtIn(pinBtn, x, y)) hRowPin = row;
                     }
