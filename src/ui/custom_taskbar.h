@@ -373,6 +373,25 @@ private:
     POINT m_dragStartScreenPt{};
     TrayAppIcon m_dragApp{};
 
+    struct LayoutItemRect {
+        std::wstring id;
+        int zone = 0; // 0=Left, 1=Center, 2=Right
+        D2D1_RECT_F rect{};
+    };
+    std::vector<LayoutItemRect> m_layoutItemRects;
+    bool m_layoutDragPending = false;
+    bool m_layoutDragActive = false;
+    std::wstring m_layoutDragItemId;
+    float m_layoutDragStartX = 0.0f;
+    float m_layoutDragCurX = 0.0f;
+    int m_layoutDropZone = 0;
+    int m_layoutDropIndex = 0;
+    float m_layoutDropIndicatorX = 0.0f;
+
+    void UpdateLayoutDragTarget(float x);
+    void CommitLayoutDrag();
+    void CancelLayoutDrag();
+
     // Layout rects
     D2D1_RECT_F m_leftBtns[3]{};
     D2D1_RECT_F m_weatherRect{};

@@ -313,7 +313,7 @@ struct AppConfig {
     bool taskbarStateIndicators         = true;
     int  taskbarIndicatorMaxStyle       = 0;    // 0=Cap & Cup, 1=Full Frame
     bool taskbarIndicatorDimmedCorners  = false; // Faint missing corners when Open
-    int  taskbarIndicatorWindowCount    = 2;    // 0=Off, 1=Dot, 2=Count (up to 99)
+    int  taskbarIndicatorWindowCount    = 0;    // 0=Off, 1=Dot, 2=Count (up to 99)
     int  taskbarIndicatorNotifBadge     = 2;    // 0=Off, 1=Dot, 2=Count (up to 99)
     bool taskbarIndicatorPinnedDot      = true; // Top-center dot for Always-on-Top windows
     bool taskbarIndicatorProgress       = true; // Progress, Paused, Error, Busy & Attention marks

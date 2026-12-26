@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(WINCUSTOMIZER_VERSION "1.0.3" CACHE STRING "Application semantic version (major.minor.patch)")
+set(WINCUSTOMIZER_VERSION "1.0.4" CACHE STRING "Application semantic version (major.minor.patch)")
 project(WinCustomizer VERSION ${WINCUSTOMIZER_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)

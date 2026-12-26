@@ -64,6 +64,7 @@ constexpr UINT_PTR kTimerBatteryRefresh = 6211;
 constexpr UINT_PTR kTimerBatteryDebounce = 6212;
 constexpr UINT_PTR kTimerIndicatorAnim   = 6213;
 constexpr UINT_PTR kTimerSpeedTestHover  = 6214;
+constexpr UINT_PTR kTimerLayoutDrag      = 6215;
 constexpr UINT WM_APP_APPBAR_CALLBACK   = WM_APP + 260;
 constexpr UINT WM_APP_TRAY_REFRESH      = WM_APP + 261;
 constexpr UINT WM_APP_WEATHER_UPDATED   = WM_APP + 262;
@@ -866,6 +867,7 @@ void CustomTaskbar::AutoHideTick() {
     bool keep = pt.y >= screenH - 1;
     if (m_autoHideShown && PtInRect(&wr, pt)) keep = true;
     if (m_autoHideShown && (IsOverflowVisible() || m_dragActive || m_dragPending ||
+                            m_layoutDragActive || m_layoutDragPending ||
                             WeatherPopup::Instance().IsVisible() ||
                             AiLimitsPopup::Instance().IsVisible() ||
                             MediaPopup::Instance().IsVisible() ||
@@ -4793,18 +4795,31 @@ void CustomTaskbar::Paint() {
     m_clockRect = D2D1::RectF(0, 0, 0, 0);
     m_notifBadgeRect = D2D1::RectF(0, 0, 0, 0);
     m_chevronRect = D2D1::RectF(0, 0, 0, 0);
+    m_layoutItemRects.clear();
 
     // 1. LEFT ZONE (drawn Left -> Right in user-defined order)
     float lx = 10.0f;
     float sideAppsBudget = std::max(160.0f, sz.width * 0.45f);
     for (const auto& id : cfg.taskbarLeftItems) {
+        float beforeX = lx;
         DrawTaskbarElement(id, lx, false, h, btnSz, iconSz, sideAppsBudget);
+        if (lx - beforeX > 1.0f) {
+            m_layoutItemRects.push_back({ id, 0, D2D1::RectF(beforeX, 0.0f, lx, h) });
+        }
     }
 
     // 2. RIGHT ZONE (drawn Right -> Left in reverse order so item[0] is leftmost and item[last] is rightmost!)
     float rx = sz.width - 10.0f;
+    std::vector<LayoutItemRect> rightRectsRev;
     for (auto it = cfg.taskbarRightItems.rbegin(); it != cfg.taskbarRightItems.rend(); ++it) {
+        float beforeX = rx;
         DrawTaskbarElement(*it, rx, true, h, btnSz, iconSz, sideAppsBudget);
+        if (beforeX - rx > 1.0f) {
+            rightRectsRev.push_back({ *it, 2, D2D1::RectF(rx, 0.0f, beforeX, h) });
+        }
+    }
+    for (auto it = rightRectsRev.rbegin(); it != rightRectsRev.rend(); ++it) {
+        m_layoutItemRects.push_back(*it);
     }
 
     m_barWidthDip = sz.width;
@@ -4826,7 +4841,11 @@ void CustomTaskbar::Paint() {
     if (cx + totalCenterW > centerRightBound) cx = std::max(centerLeftBound, centerRightBound - totalCenterW);
     float centerStartX = cx;
     for (const auto& id : cfg.taskbarCenterItems) {
+        float beforeX = cx;
         DrawTaskbarElement(id, cx, false, h, btnSz, iconSz, centerAppsBudget);
+        if (cx - beforeX > 1.0f) {
+            m_layoutItemRects.push_back({ id, 1, D2D1::RectF(beforeX, 0.0f, cx, h) });
+        }
     }
     float centerEndX = cx;
 
@@ -4843,7 +4862,168 @@ void CustomTaskbar::Paint() {
         }
     }
 
+    // Drag-to-reorder visual indicator overlay (for moving taskbar items between Left / Center / Right)
+    if (m_layoutDragActive && !m_layoutDragItemId.empty()) {
+        auto friendlyItemName = [](const std::wstring& id) -> const wchar_t* {
+            if (id == L"start")       return Loc(L"Start", L"Başlat");
+            if (id == L"explorer")    return Loc(L"Explorer", L"Explorer");
+            if (id == L"apps")        return Loc(L"Apps", L"Uygulamalar");
+            if (id == L"weather")     return Loc(L"Weather", L"Hava");
+            if (id == L"ai_limits")   return Loc(L"AI Limits", L"AI Limitleri");
+            if (id == L"media")       return Loc(L"Media", L"Medya");
+            if (id == L"battery")     return Loc(L"Battery", L"Pil");
+            if (id == L"speed_test")  return Loc(L"Speed Test", L"Hız Testi");
+            if (id == L"stats")       return Loc(L"Stats", L"Kaynaklar");
+            if (id == L"drives")      return Loc(L"Drives", L"Diskler");
+            if (id == L"recycle_bin") return Loc(L"Recycle Bin", L"Çöp");
+            if (id == L"tray")        return Loc(L"Tray", L"Tepsi");
+            if (id == L"sys_icons")   return Loc(L"System", L"Sistem");
+            if (id == L"clock")       return Loc(L"Clock", L"Saat");
+            return L"Item";
+        };
+
+        // Soft tinted zone background + bright top accent bar
+        float zLeft = 2.0f, zRight = sz.width * 0.30f;
+        const wchar_t* zLabel = Loc(L"◀ Left", L"◀ Sol");
+        if (m_layoutDropZone == 1) {
+            zLeft = sz.width * 0.30f;
+            zRight = sz.width * 0.70f;
+            zLabel = Loc(L"● Center", L"● Orta");
+        } else if (m_layoutDropZone == 2) {
+            zLeft = sz.width * 0.70f;
+            zRight = sz.width - 2.0f;
+            zLabel = Loc(L"Right ▶", L"Sağ ▶");
+        }
+        m_d2d.FillRoundRect(D2D1::RectF(zLeft, 0.0f, zRight, h), 0.0f, WithAlpha(Theme::Accent, 0.08f));
+        m_d2d.FillRoundRect(D2D1::RectF(zLeft, 0.0f, zRight, 3.0f), 1.5f, Theme::Accent);
+
+        // Soft highlight around dragged source item
+        for (const auto& item : m_layoutItemRects) {
+            if (item.id == m_layoutDragItemId) {
+                m_d2d.FillRoundRect(D2D1::RectF(item.rect.left, 2.0f, item.rect.right, h - 2.0f), 7.0f, WithAlpha(Theme::Accent, 0.25f));
+                m_d2d.StrokeRoundRect(D2D1::RectF(item.rect.left, 2.0f, item.rect.right, h - 2.0f), 7.0f, Theme::AccentHover, 1.5f);
+                break;
+            }
+        }
+
+        // Bold vertical insertion bar at drop point
+        float ix = std::clamp(m_layoutDropIndicatorX, 6.0f, sz.width - 6.0f);
+        D2D1_RECT_F barR = D2D1::RectF(ix - 2.0f, 3.0f, ix + 2.0f, h - 3.0f);
+        m_d2d.FillRoundRect(barR, 2.0f, Theme::AccentHover);
+        D2D1_RECT_F topCap = D2D1::RectF(ix - 4.5f, 1.5f, ix + 4.5f, 6.0f);
+        D2D1_RECT_F botCap = D2D1::RectF(ix - 4.5f, h - 6.0f, ix + 4.5f, h - 1.5f);
+        m_d2d.FillRoundRect(topCap, 2.0f, Theme::AccentHover);
+        m_d2d.FillRoundRect(botCap, 2.0f, Theme::AccentHover);
+
+        // Floating ghost pill following cursor with item name + target zone
+        std::wstring ghostText = std::wstring(friendlyItemName(m_layoutDragItemId)) + L"  ·  " + zLabel;
+        float gw = std::max(108.0f, static_cast<float>(ghostText.size()) * 7.2f + 22.0f);
+        float gx = std::clamp(m_layoutDragCurX - gw * 0.5f, 6.0f, std::max(6.0f, sz.width - gw - 6.0f));
+        float gh = std::min(h - 8.0f, 26.0f);
+        float gy = (h - gh) * 0.5f;
+        D2D1_RECT_F ghostR = D2D1::RectF(gx, gy, gx + gw, gy + gh);
+        m_d2d.FillRoundRect(ghostR, 7.0f, WithAlpha(Theme::BgElevated, 0.94f));
+        m_d2d.StrokeRoundRect(ghostR, 7.0f, Theme::AccentHover, 1.5f);
+        m_d2d.DrawTextStr(ghostText, ghostR, m_d2d.FontSmall(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
     m_d2d.EndDraw();
+}
+
+void CustomTaskbar::UpdateLayoutDragTarget(float x) {
+    const auto& cfg = AppConfig::Instance();
+    auto getZoneVec = [&](int z) -> const std::vector<std::wstring>& {
+        if (z == 0) return cfg.taskbarLeftItems;
+        if (z == 1) return cfg.taskbarCenterItems;
+        return cfg.taskbarRightItems;
+    };
+
+    // Check if cursor is directly over any visible layout item (excluding self)
+    for (const auto& item : m_layoutItemRects) {
+        if (item.id == m_layoutDragItemId) continue;
+        if (x >= item.rect.left - 3.0f && x <= item.rect.right + 3.0f) {
+            float mid = (item.rect.left + item.rect.right) * 0.5f;
+            bool after = (x >= mid);
+            const auto& vec = getZoneVec(item.zone);
+            int idx = 0;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i] == item.id) {
+                    idx = static_cast<int>(i) + (after ? 1 : 0);
+                    break;
+                }
+            }
+            m_layoutDropZone = item.zone;
+            m_layoutDropIndex = idx;
+            m_layoutDropIndicatorX = after ? (item.rect.right + 1.5f) : (item.rect.left - 1.5f);
+            return;
+        }
+    }
+
+    // Empty space between zones: classify by taskbar thirds
+    float w = std::max(100.0f, m_barWidthDip);
+    int zone = (x < w * 0.30f) ? 0 : (x > w * 0.70f ? 2 : 1);
+    m_layoutDropZone = zone;
+
+    // Find visual min/max of items in that zone to decide start or end insertion
+    float minX = 1e9f, maxX = -1e9f;
+    bool hasAny = false;
+    for (const auto& item : m_layoutItemRects) {
+        if (item.zone == zone && item.id != m_layoutDragItemId) {
+            minX = std::min(minX, item.rect.left);
+            maxX = std::max(maxX, item.rect.right);
+            hasAny = true;
+        }
+    }
+    const auto& vec = getZoneVec(zone);
+    if (!hasAny) {
+        m_layoutDropIndex = 0;
+        m_layoutDropIndicatorX = (zone == 0) ? 10.0f : (zone == 2 ? w - 10.0f : w * 0.5f);
+    } else if (x < minX) {
+        m_layoutDropIndex = 0;
+        m_layoutDropIndicatorX = minX - 2.0f;
+    } else {
+        m_layoutDropIndex = static_cast<int>(vec.size());
+        m_layoutDropIndicatorX = maxX + 2.0f;
+    }
+}
+
+void CustomTaskbar::CommitLayoutDrag() {
+    if (m_layoutDragItemId.empty()) return;
+    auto& cfg = AppConfig::Instance();
+    int srcZone = cfg.GetTaskbarItemZone(m_layoutDragItemId);
+    auto getMutVec = [&](int z) -> std::vector<std::wstring>& {
+        if (z == 0) return cfg.taskbarLeftItems;
+        if (z == 1) return cfg.taskbarCenterItems;
+        return cfg.taskbarRightItems;
+    };
+
+    auto& srcVec = getMutVec(srcZone);
+    auto itSrc = std::find(srcVec.begin(), srcVec.end(), m_layoutDragItemId);
+    if (itSrc == srcVec.end()) return;
+    int srcIdx = static_cast<int>(itSrc - srcVec.begin());
+    srcVec.erase(itSrc);
+
+    int dstIdx = m_layoutDropIndex;
+    if (srcZone == m_layoutDropZone && srcIdx < dstIdx) {
+        dstIdx -= 1;
+    }
+    auto& dstVec = getMutVec(m_layoutDropZone);
+    dstIdx = std::clamp(dstIdx, 0, static_cast<int>(dstVec.size()));
+    dstVec.insert(dstVec.begin() + dstIdx, m_layoutDragItemId);
+
+    cfg.NormalizeTaskbarLayout();
+    cfg.Save();
+}
+
+void CustomTaskbar::CancelLayoutDrag() {
+    m_layoutDragPending = false;
+    m_layoutDragActive = false;
+    m_layoutDragItemId.clear();
+    if (m_hwnd) {
+        KillTimer(m_hwnd, kTimerLayoutDrag);
+        if (GetCapture() == m_hwnd) ReleaseCapture();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 RECT CustomTaskbar::GetWeatherAnchorScreenRect() const {
@@ -6367,6 +6547,51 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     }
     case WM_TIMER:
+        if (wParam == kTimerLayoutDrag) {
+            if (!self->m_layoutDragPending) {
+                KillTimer(hwnd, kTimerLayoutDrag);
+                return 0;
+            }
+            POINT pt{};
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            float scale = WinUtils::GetDpiScale(hwnd);
+            float x = pt.x / scale;
+            bool lmbDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+            if (!lmbDown) {
+                KillTimer(hwnd, kTimerLayoutDrag);
+                bool wasDrag = self->m_layoutDragActive;
+                if (wasDrag) {
+                    self->UpdateLayoutDragTarget(x);
+                    self->CommitLayoutDrag();
+                }
+                self->m_layoutDragPending = false;
+                self->m_layoutDragActive = false;
+                self->m_layoutDragItemId.clear();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            self->m_layoutDragCurX = x;
+            if (!self->m_layoutDragActive && std::abs(x - self->m_layoutDragStartX) >= 4.0f) {
+                self->m_layoutDragActive = true;
+                KillTimer(hwnd, kTimerWeatherHover);
+                KillTimer(hwnd, kTimerAiLimitsHover);
+                KillTimer(hwnd, kTimerMediaHover);
+                KillTimer(hwnd, kTimerBatteryHover);
+                KillTimer(hwnd, kTimerSpeedTestHover);
+                UiTooltip::Instance().Hide(hwnd);
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
+            }
+            if (self->m_layoutDragActive) {
+                self->UpdateLayoutDragTarget(x);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (wParam == kTimerHoverAnim) {
             self->TickHoverAnimation();
         } else if (wParam == kTimerIndicatorAnim) {
@@ -6529,6 +6754,11 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         return 0;
     case WM_LBUTTONDOWN: {
         UiTooltip::Instance().Hide(hwnd);
+        KillTimer(hwnd, kTimerWeatherHover);
+        KillTimer(hwnd, kTimerAiLimitsHover);
+        KillTimer(hwnd, kTimerMediaHover);
+        KillTimer(hwnd, kTimerBatteryHover);
+        KillTimer(hwnd, kTimerSpeedTestHover);
         float scale = WinUtils::GetDpiScale(hwnd);
         float x = static_cast<short>(LOWORD(lParam)) / scale;
         float y = static_cast<short>(HIWORD(lParam)) / scale;
@@ -6547,10 +6777,57 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 return 0;
             }
         }
+        // Check if pressing on any of the 14 modular layout items (drag to move across Left / Center / Right)
+        for (const auto& item : self->m_layoutItemRects) {
+            if (x >= item.rect.left - 2.0f && x <= item.rect.right + 2.0f) {
+                self->m_layoutDragPending = true;
+                self->m_layoutDragActive = false;
+                self->m_layoutDragItemId = item.id;
+                self->m_layoutDragStartX = x;
+                self->m_layoutDragCurX = x;
+                self->m_layoutDropZone = item.zone;
+                self->m_layoutDropIndex = 0;
+                self->m_layoutDropIndicatorX = item.rect.left;
+                SetTimer(hwnd, kTimerLayoutDrag, 16, nullptr);
+                return 0;
+            }
+        }
         return 0;
     }
+    case WM_SETCURSOR:
+        if (self->m_layoutDragActive) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+        break;
     case WM_MOUSEMOVE: {
         if (self->m_active) self->SuppressNativeTaskbar();
+
+        if (self->m_layoutDragPending) {
+            float scale = WinUtils::GetDpiScale(hwnd);
+            float x = static_cast<short>(LOWORD(lParam)) / scale;
+            self->m_layoutDragCurX = x;
+            if (!self->m_layoutDragActive && std::abs(x - self->m_layoutDragStartX) >= 5.0f) {
+                self->m_layoutDragActive = true;
+                KillTimer(hwnd, kTimerWeatherHover);
+                KillTimer(hwnd, kTimerAiLimitsHover);
+                KillTimer(hwnd, kTimerMediaHover);
+                KillTimer(hwnd, kTimerBatteryHover);
+                KillTimer(hwnd, kTimerSpeedTestHover);
+                UiTooltip::Instance().Hide(hwnd);
+                WeatherPopup::Instance().Hide();
+                AiLimitsPopup::Instance().Hide();
+                MediaPopup::Instance().Hide();
+                DeviceBatteryPopup::Instance().Hide();
+                SpeedTestPopup::Instance().Hide();
+            }
+            if (self->m_layoutDragActive) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+                self->UpdateLayoutDragTarget(x);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
 
         if (self->m_dragPending && !self->m_dragFromOverflow) {
             UiTooltip::Instance().Hide(hwnd);
@@ -6726,6 +7003,24 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             self->m_ignoreNextLButtonUp = false;
             return 0;
         }
+        if (self->m_layoutDragPending) {
+            KillTimer(hwnd, kTimerLayoutDrag);
+            bool wasDrag = self->m_layoutDragActive;
+            if (wasDrag) {
+                float scale = WinUtils::GetDpiScale(hwnd);
+                float x = static_cast<short>(LOWORD(lParam)) / scale;
+                self->UpdateLayoutDragTarget(x);
+                self->CommitLayoutDrag();
+            }
+            self->m_layoutDragPending = false;
+            self->m_layoutDragActive = false;
+            self->m_layoutDragItemId.clear();
+            if (wasDrag) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            // Otherwise fall through to normal left-click handling!
+        }
         if (self->m_dragPending && !self->m_dragFromOverflow) {
             UiTooltip::Instance().Hide(hwnd);
             POINT sp{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
@@ -6778,6 +7073,9 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     case WM_CANCELMODE:
         if (!self->m_dragFromOverflow && (self->m_dragPending || self->m_dragActive)) {
             self->CancelDrag();
+        }
+        if (self->m_layoutDragPending || self->m_layoutDragActive) {
+            self->CancelLayoutDrag();
         }
         return 0;
     case WM_MBUTTONUP: {

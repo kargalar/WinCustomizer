@@ -264,7 +264,7 @@ void AppConfig::Load() {
     taskbarStateIndicators        = ReadBool(L"Taskbar", L"StateIndicators", true, path);
     taskbarIndicatorMaxStyle      = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorMaxStyle", 0, path.c_str())), 0, 1);
     taskbarIndicatorDimmedCorners = ReadBool(L"Taskbar", L"IndicatorDimmedCorners", false, path);
-    taskbarIndicatorWindowCount   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorWindowCount", 2, path.c_str())), 0, 2);
+    taskbarIndicatorWindowCount   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorWindowCount", 0, path.c_str())), 0, 2);
     taskbarIndicatorNotifBadge    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"IndicatorNotifBadge", 2, path.c_str())), 0, 2);
     taskbarIndicatorPinnedDot     = ReadBool(L"Taskbar", L"IndicatorPinnedDot", true, path);
     taskbarIndicatorProgress      = ReadBool(L"Taskbar", L"IndicatorProgress", true, path);
