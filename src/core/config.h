@@ -249,12 +249,15 @@ struct AppConfig {
     bool taskbarShowStart       = false;
     bool taskbarShowExplorer    = false;
     bool taskbarShowWeather     = true;
+    int  taskbarWeatherPosition = 0;    // 0=Left, 1=Right
     bool taskbarShowAiLimits    = true;
+    int  taskbarAiLimitsPosition = 0;   // 0=Left, 1=Right
     bool taskbarShowSpeedTest   = true;
     int  taskbarSpeedTestPosition = 1;  // 0=Left, 1=Right
     int  taskbarAiLimitsDisplayMode = 0; // 0=Percentage (%), 1=Circular Ring
     int  taskbarAiLimitsWindowMode  = 0; // 0=5-Hour Limit, 1=Weekly Limit
     bool taskbarShowMedia       = true;
+    int  taskbarMediaPosition   = 0;    // 0=Left, 1=Right
     bool taskbarMediaHideWhenIdle = false;
     bool taskbarMediaShowArt    = true;
     bool taskbarMediaShowArtist = true;
@@ -284,11 +287,26 @@ struct AppConfig {
     std::wstring taskbarRecycleBinGlyph = L"\uE74D";
     std::wstring taskbarRecycleBinIconPath;
     bool taskbarShowDrives      = true;
+    int  taskbarDrivesPosition  = 1;    // 0=Left, 1=Right
     bool taskbarShowCpu         = false;
     bool taskbarShowRam         = false;
     bool taskbarShowGpu         = false;
     bool taskbarShowNet         = true;
+    int  taskbarStatsPosition   = 1;    // 0=Left, 1=Right
     int  taskbarStatsIntervalSec = 1;     // 1..30 seconds
+    int  taskbarAppsAlignment   = 0;    // 0=Center, 1=Left, 2=Right
+    std::vector<std::wstring> taskbarWidgetOrder = {
+        L"weather", L"ai_limits", L"media", L"stats", L"drives", L"battery", L"speed_test", L"recycle_bin"
+    };
+    std::vector<std::wstring> taskbarLeftItems = {
+        L"start", L"explorer", L"weather", L"ai_limits", L"media"
+    };
+    std::vector<std::wstring> taskbarCenterItems = {
+        L"apps"
+    };
+    std::vector<std::wstring> taskbarRightItems = {
+        L"speed_test", L"battery", L"drives", L"stats", L"tray", L"recycle_bin", L"sys_icons", L"clock"
+    };
     bool taskbarAutoHide        = false;
 
     // Taskbar App State Indicators (frame marks, edge badges, progress & attention)
@@ -308,6 +326,12 @@ struct AppConfig {
     TaskbarActionBinding taskbarActions[static_cast<int>(TaskbarZone::COUNT)][static_cast<int>(TaskbarGesture::COUNT)]{};
 
     void ResetTaskbarActionsToDefault();
+    void NormalizeTaskbarWidgetOrder();
+    void NormalizeTaskbarLayout();
+    void ResetTaskbarLayoutToDefault();
+    int  GetTaskbarItemZone(const std::wstring& id) const; // 0=Left, 1=Center, 2=Right
+    void SetTaskbarItemZone(const std::wstring& id, int newZone);
+    void MoveTaskbarItemInZone(const std::wstring& id, int delta);
 
     bool startWithWindows     = true;
     bool startMinimizedToTray = true;

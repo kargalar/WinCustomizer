@@ -282,12 +282,15 @@ void AppConfig::Load() {
     taskbarShowStart        = ReadBool(L"Taskbar", L"ShowStart", false, path);
     taskbarShowExplorer     = ReadBool(L"Taskbar", L"ShowExplorer", false, path);
     taskbarShowWeather      = ReadBool(L"Taskbar", L"ShowWeather", true, path);
+    taskbarWeatherPosition  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"WeatherPosition", 0, path.c_str())), 0, 1);
     taskbarShowAiLimits     = ReadBool(L"Taskbar", L"ShowAiLimits", true, path);
+    taskbarAiLimitsPosition = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AiLimitsPosition", 0, path.c_str())), 0, 1);
     taskbarShowSpeedTest    = ReadBool(L"Taskbar", L"ShowSpeedTest", true, path);
     taskbarSpeedTestPosition = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"SpeedTestPosition", 1, path.c_str())), 0, 1);
     taskbarAiLimitsDisplayMode = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AiLimitsDisplayMode", 0, path.c_str())), 0, 1);
     taskbarAiLimitsWindowMode  = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AiLimitsWindowMode", 0, path.c_str())), 0, 1);
     taskbarShowMedia        = ReadBool(L"Taskbar", L"ShowMedia", true, path);
+    taskbarMediaPosition    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"MediaPosition", 0, path.c_str())), 0, 1);
     taskbarMediaHideWhenIdle = ReadBool(L"Taskbar", L"MediaHideWhenIdle", false, path);
     taskbarMediaShowArt     = ReadBool(L"Taskbar", L"MediaShowArt", true, path);
     taskbarMediaShowArtist  = ReadBool(L"Taskbar", L"MediaShowArtist", true, path);
@@ -367,11 +370,88 @@ void AppConfig::Load() {
         taskbarRecycleBinIconPath = rbIconBuf;
     }
     taskbarShowDrives       = ReadBool(L"Taskbar", L"ShowDrives", true, path);
+    taskbarDrivesPosition   = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"DrivesPosition", 1, path.c_str())), 0, 1);
     taskbarShowCpu          = ReadBool(L"Taskbar", L"ShowCpu", false, path);
     taskbarShowRam          = ReadBool(L"Taskbar", L"ShowRam", false, path);
     taskbarShowGpu          = ReadBool(L"Taskbar", L"ShowGpu", false, path);
     taskbarShowNet          = ReadBool(L"Taskbar", L"ShowNet", true, path);
+    taskbarStatsPosition    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"StatsPosition", 1, path.c_str())), 0, 1);
     taskbarStatsIntervalSec = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"StatsIntervalSec", 1, path.c_str())), 1, 30);
+    taskbarAppsAlignment    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Taskbar", L"AppsAlignment", 0, path.c_str())), 0, 2);
+    {
+        wchar_t ordBuf[512] = {};
+        GetPrivateProfileStringW(L"Taskbar", L"WidgetOrder", L"", ordBuf, 512, path.c_str());
+        taskbarWidgetOrder.clear();
+        std::wstring s = ordBuf;
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t comma = s.find(L',', pos);
+            std::wstring tok = (comma == std::wstring::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
+            if (!tok.empty()) taskbarWidgetOrder.push_back(tok);
+            if (comma == std::wstring::npos) break;
+            pos = comma + 1;
+        }
+        NormalizeTaskbarWidgetOrder();
+    }
+    if (ReadBool(L"Taskbar", L"Layout3ZoneInit", false, path)) {
+        auto readList = [&](const wchar_t* key) {
+            wchar_t buf[1024] = {};
+            GetPrivateProfileStringW(L"Taskbar", key, L"", buf, 1024, path.c_str());
+            std::vector<std::wstring> out;
+            std::wstring s = buf;
+            size_t p = 0;
+            while (p < s.size()) {
+                size_t comma = s.find(L',', p);
+                std::wstring tok = (comma == std::wstring::npos) ? s.substr(p) : s.substr(p, comma - p);
+                if (!tok.empty()) out.push_back(tok);
+                if (comma == std::wstring::npos) break;
+                p = comma + 1;
+            }
+            return out;
+        };
+        taskbarLeftItems   = readList(L"LeftItems");
+        taskbarCenterItems = readList(L"CenterItems");
+        taskbarRightItems  = readList(L"RightItems");
+        NormalizeTaskbarLayout();
+    } else {
+        // Migrate from legacy Left/Right positions into 3-zone layout
+        taskbarLeftItems.clear();
+        taskbarCenterItems.clear();
+        taskbarRightItems.clear();
+        if (taskbarRecycleBinPosition == 2) taskbarLeftItems.push_back(L"recycle_bin");
+        taskbarLeftItems.push_back(L"start");
+        taskbarLeftItems.push_back(L"explorer");
+        for (const auto& wid : taskbarWidgetOrder) {
+            if (wid == L"weather" && taskbarWeatherPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"ai_limits" && taskbarAiLimitsPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"media" && taskbarMediaPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"stats" && taskbarStatsPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"drives" && taskbarDrivesPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"battery" && taskbarBatteryPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"speed_test" && taskbarSpeedTestPosition == 0) taskbarLeftItems.push_back(wid);
+            else if (wid == L"recycle_bin" && taskbarRecycleBinPosition == 3) taskbarLeftItems.push_back(wid);
+        }
+        if (taskbarAppsAlignment == 1) taskbarLeftItems.push_back(L"apps");
+        else if (taskbarAppsAlignment == 2) taskbarRightItems.push_back(L"apps");
+        else taskbarCenterItems.push_back(L"apps");
+
+        for (auto it = taskbarWidgetOrder.rbegin(); it != taskbarWidgetOrder.rend(); ++it) {
+            const auto& wid = *it;
+            if (wid == L"weather" && taskbarWeatherPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"ai_limits" && taskbarAiLimitsPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"media" && taskbarMediaPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"stats" && taskbarStatsPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"drives" && taskbarDrivesPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"battery" && taskbarBatteryPosition != 0) taskbarRightItems.push_back(wid);
+            else if (wid == L"speed_test" && taskbarSpeedTestPosition != 0) taskbarRightItems.push_back(wid);
+        }
+        taskbarRightItems.push_back(L"tray");
+        if (taskbarRecycleBinPosition == 0) taskbarRightItems.push_back(L"recycle_bin");
+        taskbarRightItems.push_back(L"sys_icons");
+        taskbarRightItems.push_back(L"clock");
+        if (taskbarRecycleBinPosition == 1) taskbarRightItems.push_back(L"recycle_bin");
+        NormalizeTaskbarLayout();
+    }
     taskbarAutoHide         = ReadBool(L"Taskbar", L"AutoHide", false, path);
     {
         wchar_t cityBuf[128] = {};
@@ -666,12 +746,15 @@ void AppConfig::Save() const {
     WriteBool(L"Taskbar", L"ShowStart", taskbarShowStart, path);
     WriteBool(L"Taskbar", L"ShowExplorer", taskbarShowExplorer, path);
     WriteBool(L"Taskbar", L"ShowWeather", taskbarShowWeather, path);
+    WritePrivateProfileStringW(L"Taskbar", L"WeatherPosition", std::to_wstring(taskbarWeatherPosition).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowAiLimits", taskbarShowAiLimits, path);
+    WritePrivateProfileStringW(L"Taskbar", L"AiLimitsPosition", std::to_wstring(taskbarAiLimitsPosition).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowSpeedTest", taskbarShowSpeedTest, path);
     WritePrivateProfileStringW(L"Taskbar", L"SpeedTestPosition", std::to_wstring(taskbarSpeedTestPosition).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"AiLimitsDisplayMode", std::to_wstring(taskbarAiLimitsDisplayMode).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"AiLimitsWindowMode", std::to_wstring(taskbarAiLimitsWindowMode).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowMedia", taskbarShowMedia, path);
+    WritePrivateProfileStringW(L"Taskbar", L"MediaPosition", std::to_wstring(taskbarMediaPosition).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"MediaHideWhenIdle", taskbarMediaHideWhenIdle, path);
     WriteBool(L"Taskbar", L"MediaShowArt", taskbarMediaShowArt, path);
     WriteBool(L"Taskbar", L"MediaShowArtist", taskbarMediaShowArtist, path);
@@ -718,11 +801,36 @@ void AppConfig::Save() const {
         WritePrivateProfileStringW(L"Taskbar", L"RecycleBinIconPath", taskbarRecycleBinIconPath.c_str(), path.c_str());
     }
     WriteBool(L"Taskbar", L"ShowDrives", taskbarShowDrives, path);
+    WritePrivateProfileStringW(L"Taskbar", L"DrivesPosition", std::to_wstring(taskbarDrivesPosition).c_str(), path.c_str());
     WriteBool(L"Taskbar", L"ShowCpu", taskbarShowCpu, path);
     WriteBool(L"Taskbar", L"ShowRam", taskbarShowRam, path);
     WriteBool(L"Taskbar", L"ShowGpu", taskbarShowGpu, path);
     WriteBool(L"Taskbar", L"ShowNet", taskbarShowNet, path);
+    WritePrivateProfileStringW(L"Taskbar", L"StatsPosition", std::to_wstring(taskbarStatsPosition).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Taskbar", L"StatsIntervalSec", std::to_wstring(taskbarStatsIntervalSec).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Taskbar", L"AppsAlignment", std::to_wstring(taskbarAppsAlignment).c_str(), path.c_str());
+    {
+        std::wstring ordJoined;
+        for (size_t i = 0; i < taskbarWidgetOrder.size(); ++i) {
+            if (i > 0) ordJoined += L",";
+            ordJoined += taskbarWidgetOrder[i];
+        }
+        WritePrivateProfileStringW(L"Taskbar", L"WidgetOrder", ordJoined.c_str(), path.c_str());
+    }
+    WriteBool(L"Taskbar", L"Layout3ZoneInit", true, path);
+    {
+        auto writeList = [&](const wchar_t* key, const std::vector<std::wstring>& vec) {
+            std::wstring joined;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (i > 0) joined += L",";
+                joined += vec[i];
+            }
+            WritePrivateProfileStringW(L"Taskbar", key, joined.c_str(), path.c_str());
+        };
+        writeList(L"LeftItems", taskbarLeftItems);
+        writeList(L"CenterItems", taskbarCenterItems);
+        writeList(L"RightItems", taskbarRightItems);
+    }
     WriteBool(L"Taskbar", L"AutoHide", taskbarAutoHide, path);
     WritePrivateProfileStringW(L"Weather", L"City", weatherCity.c_str(), path.c_str());
     WritePrivateProfileStringW(L"Weather", L"Lat", std::to_wstring(weatherLat).c_str(), path.c_str());
@@ -794,6 +902,103 @@ std::vector<std::wstring> AppConfig::GetCtxGroupNames() const {
         }
     }
     return groups;
+}
+
+void AppConfig::NormalizeTaskbarWidgetOrder() {
+    static const std::vector<std::wstring> kDefaults = {
+        L"weather", L"ai_limits", L"media", L"stats", L"drives", L"battery", L"speed_test", L"recycle_bin"
+    };
+    std::vector<std::wstring> cleaned;
+    cleaned.reserve(kDefaults.size());
+    for (const auto& id : taskbarWidgetOrder) {
+        bool valid = std::find(kDefaults.begin(), kDefaults.end(), id) != kDefaults.end();
+        bool dup = std::find(cleaned.begin(), cleaned.end(), id) != cleaned.end();
+        if (valid && !dup) cleaned.push_back(id);
+    }
+    for (const auto& defId : kDefaults) {
+        if (std::find(cleaned.begin(), cleaned.end(), defId) == cleaned.end()) {
+            cleaned.push_back(defId);
+        }
+    }
+    taskbarWidgetOrder = std::move(cleaned);
+}
+
+void AppConfig::NormalizeTaskbarLayout() {
+    static const std::vector<std::pair<std::wstring, int>> kAllItems = {
+        {L"start", 0}, {L"explorer", 0}, {L"weather", 0}, {L"ai_limits", 0}, {L"media", 0},
+        {L"apps", 1},
+        {L"speed_test", 2}, {L"battery", 2}, {L"drives", 2}, {L"stats", 2},
+        {L"tray", 2}, {L"recycle_bin", 2}, {L"sys_icons", 2}, {L"clock", 2}
+    };
+    auto isValid = [&](const std::wstring& id) {
+        for (const auto& p : kAllItems) if (p.first == id) return true;
+        return false;
+    };
+    std::vector<std::wstring> seen;
+    auto cleanVec = [&](std::vector<std::wstring>& vec) {
+        std::vector<std::wstring> out;
+        for (const auto& id : vec) {
+            if (isValid(id) && std::find(seen.begin(), seen.end(), id) == seen.end()) {
+                seen.push_back(id);
+                out.push_back(id);
+            }
+        }
+        vec = std::move(out);
+    };
+    cleanVec(taskbarLeftItems);
+    cleanVec(taskbarCenterItems);
+    cleanVec(taskbarRightItems);
+    for (const auto& [id, defZone] : kAllItems) {
+        if (std::find(seen.begin(), seen.end(), id) == seen.end()) {
+            if (defZone == 0) taskbarLeftItems.push_back(id);
+            else if (defZone == 1) taskbarCenterItems.push_back(id);
+            else taskbarRightItems.push_back(id);
+        }
+    }
+}
+
+void AppConfig::ResetTaskbarLayoutToDefault() {
+    taskbarLeftItems   = {L"start", L"explorer", L"weather", L"ai_limits", L"media"};
+    taskbarCenterItems = {L"apps"};
+    taskbarRightItems  = {L"speed_test", L"battery", L"drives", L"stats", L"tray", L"recycle_bin", L"sys_icons", L"clock"};
+}
+
+int AppConfig::GetTaskbarItemZone(const std::wstring& id) const {
+    if (std::find(taskbarLeftItems.begin(), taskbarLeftItems.end(), id) != taskbarLeftItems.end()) return 0;
+    if (std::find(taskbarCenterItems.begin(), taskbarCenterItems.end(), id) != taskbarCenterItems.end()) return 1;
+    return 2;
+}
+
+void AppConfig::SetTaskbarItemZone(const std::wstring& id, int newZone) {
+    newZone = std::clamp(newZone, 0, 2);
+    auto eraseId = [&](std::vector<std::wstring>& v) {
+        v.erase(std::remove(v.begin(), v.end(), id), v.end());
+    };
+    eraseId(taskbarLeftItems);
+    eraseId(taskbarCenterItems);
+    eraseId(taskbarRightItems);
+    if (newZone == 0) taskbarLeftItems.push_back(id);
+    else if (newZone == 1) taskbarCenterItems.push_back(id);
+    else taskbarRightItems.push_back(id);
+    NormalizeTaskbarLayout();
+}
+
+void AppConfig::MoveTaskbarItemInZone(const std::wstring& id, int delta) {
+    auto tryMove = [&](std::vector<std::wstring>& v) -> bool {
+        auto it = std::find(v.begin(), v.end(), id);
+        if (it == v.end()) return false;
+        int idx = static_cast<int>(it - v.begin());
+        int target = idx + delta;
+        if (target >= 0 && target < static_cast<int>(v.size())) {
+            std::swap(v[idx], v[target]);
+        }
+        return true;
+    };
+    if (!tryMove(taskbarLeftItems)) {
+        if (!tryMove(taskbarCenterItems)) {
+            tryMove(taskbarRightItems);
+        }
+    }
 }
 
 void AppConfig::ResetTaskbarActionsToDefault() {

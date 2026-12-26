@@ -3951,6 +3951,804 @@ void CustomTaskbar::TickHoverAnimation() {
     InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void CustomTaskbar::DrawWeatherWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    WeatherData wd = WeatherService::Instance().GetData();
+    wchar_t tempBuf[16] = L"--°";
+    if (wd.valid) {
+        swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(wd.temperatureC)));
+    }
+    float tempTextW = 28.0f;
+    if (D2DRenderer::WriteFactory() && m_d2d.FontHeading()) {
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                tempBuf, static_cast<UINT32>(wcslen(tempBuf)), m_d2d.FontHeading(), 80.0f, 36.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                tempTextW = std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+    float wIconSz = std::min(20.0f, h - 14.0f);
+    float wH = std::min(h - 6.0f, 30.0f);
+    float wY = (h - wH) * 0.5f;
+    float wW = 8.0f + wIconSz + 5.0f + tempTextW + 8.0f;
+    m_weatherRect = alignRight
+        ? D2D1::RectF(edgeX - wW, wY, edgeX, wY + wH)
+        : D2D1::RectF(edgeX, wY, edgeX + wW, wY + wH);
+
+    float t = m_animWeather;
+    bool weatherPopOpen = WeatherPopup::Instance().IsVisible();
+    ScopedHoverTransform tx(rt, m_weatherRect, t, 1.03f, 1.5f);
+    if (weatherPopOpen) {
+        m_d2d.FillRoundRect(m_weatherRect, 7.0f, Theme::BgHover);
+    } else if (t > 0.001f) {
+        m_d2d.FillRoundRect(m_weatherRect, 7.0f, WithAlpha(Theme::BgHover, t));
+    }
+
+    D2D1_RECT_F icR = D2D1::RectF(
+        m_weatherRect.left + 8.0f,
+        (m_weatherRect.top + m_weatherRect.bottom - wIconSz) * 0.5f,
+        m_weatherRect.left + 8.0f + wIconSz,
+        (m_weatherRect.top + m_weatherRect.bottom + wIconSz) * 0.5f);
+    WeatherIconKind kind = wd.valid
+        ? WeatherService::IconKindFromWmo(wd.weatherCode, wd.isDay)
+        : WeatherIconKind::PartlyCloudy;
+    WeatherService::DrawWeatherIcon(m_d2d, icR, kind);
+
+    D2D1_RECT_F txtR = D2D1::RectF(icR.right + 5.0f, m_weatherRect.top, m_weatherRect.right - 6.0f, m_weatherRect.bottom);
+    m_d2d.DrawTextStr(tempBuf, txtR, m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (alignRight) edgeX -= (wW + 6.0f);
+    else edgeX += (wW + 6.0f);
+}
+
+void CustomTaskbar::DrawAiLimitsWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    const auto& cfg = AppConfig::Instance();
+    AiLimitsData ai = AiLimitsService::Instance().GetData();
+    int gemPct = AiLimitsService::GetDisplayRemainingPct(ai.gemini, cfg.taskbarAiLimitsWindowMode);
+    int gptPct = AiLimitsService::GetDisplayRemainingPct(ai.gpt, cfg.taskbarAiLimitsWindowMode);
+    float pillH = std::min(h - 6.0f, 30.0f);
+    float pillY = (h - pillH) * 0.5f;
+
+    if (cfg.taskbarAiLimitsDisplayMode == 1) {
+        float ringR = std::min(10.5f, (pillH - 4.0f) * 0.5f);
+        float ringDiam = ringR * 2.0f;
+        float ringGap = 8.0f;
+        float pillW = 8.0f + ringDiam + ringGap + ringDiam + 8.0f;
+        m_aiLimitsRect = alignRight
+            ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+            : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+
+        float t = m_animAiLimits;
+        bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
+        ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
+        if (aiPopOpen) {
+            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
+        } else if (t > 0.001f) {
+            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
+        }
+
+        float cy = (m_aiLimitsRect.top + m_aiLimitsRect.bottom) * 0.5f;
+        float innerIc = std::max(9.0f, ringR * 1.05f);
+        D2D1_COLOR_F trackCol = WithAlpha(Theme::BorderSubtle, 0.9f);
+
+        float cx1 = m_aiLimitsRect.left + 8.0f + ringR;
+        float gemFrac = (ai.gemini.available && gemPct >= 0) ? (std::clamp(gemPct, 0, 100) / 100.0f) : 0.0f;
+        D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
+        m_d2d.DrawCircularRing(cx1, cy, ringR, 2.2f, gemFrac, trackCol, gemCol);
+        AiLimitsService::DrawGeminiIcon(m_d2d, D2D1::RectF(cx1 - innerIc * 0.5f, cy - innerIc * 0.5f, cx1 + innerIc * 0.5f, cy + innerIc * 0.5f));
+
+        float cx2 = cx1 + ringDiam + ringGap;
+        float gptFrac = (ai.gpt.available && gptPct >= 0) ? (std::clamp(gptPct, 0, 100) / 100.0f) : 0.0f;
+        D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
+        m_d2d.DrawCircularRing(cx2, cy, ringR, 2.2f, gptFrac, trackCol, gptCol);
+        AiLimitsService::DrawGptIcon(m_d2d, D2D1::RectF(cx2 - innerIc * 0.5f, cy - innerIc * 0.5f, cx2 + innerIc * 0.5f, cy + innerIc * 0.5f));
+
+        if (alignRight) edgeX -= (pillW + 6.0f);
+        else edgeX += (pillW + 6.0f);
+        return;
+    }
+
+    wchar_t gemBuf[16] = L"--";
+    wchar_t gptBuf[16] = L"--";
+    if (ai.gemini.available && gemPct >= 0) swprintf_s(gemBuf, L"%d%%", gemPct);
+    if (ai.gpt.available && gptPct >= 0) swprintf_s(gptBuf, L"%d%%", gptPct);
+
+    auto measureChipTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
+        if (!txt || !fmt || !D2DRenderer::WriteFactory()) return 22.0f;
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                txt, static_cast<UINT32>(wcslen(txt)), fmt, 80.0f, 36.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                return std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+        return 22.0f;
+    };
+
+    float gemTextW = measureChipTextW(gemBuf, m_d2d.FontSmall());
+    float gptTextW = measureChipTextW(gptBuf, m_d2d.FontSmall());
+    float icSz = std::max(11.0f, std::min(14.0f, h - 18.0f));
+    float pillW = 8.0f + icSz + 4.0f + gemTextW + 10.0f + icSz + 4.0f + gptTextW + 8.0f;
+    m_aiLimitsRect = alignRight
+        ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+
+    float t = m_animAiLimits;
+    bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
+    ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
+    if (aiPopOpen) {
+        m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
+    } else if (t > 0.001f) {
+        m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
+    }
+
+    float curX = m_aiLimitsRect.left + 8.0f;
+    float icTop = (m_aiLimitsRect.top + m_aiLimitsRect.bottom - icSz) * 0.5f;
+    D2D1_RECT_F gemIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
+    AiLimitsService::DrawGeminiIcon(m_d2d, gemIcR);
+    curX = gemIcR.right + 4.0f;
+
+    D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
+    m_d2d.DrawTextStr(gemBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gemTextW + 2.0f, m_aiLimitsRect.bottom),
+                      m_d2d.FontSmall(), gemCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+    curX += gemTextW + 5.0f;
+
+    m_d2d.DrawLine(curX, m_aiLimitsRect.top + 8.0f, curX, m_aiLimitsRect.bottom - 8.0f, Theme::BorderSubtle, 1.0f);
+    curX += 5.0f;
+
+    D2D1_RECT_F gptIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
+    AiLimitsService::DrawGptIcon(m_d2d, gptIcR);
+    curX = gptIcR.right + 4.0f;
+
+    D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
+    m_d2d.DrawTextStr(gptBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gptTextW + 2.0f, m_aiLimitsRect.bottom),
+                      m_d2d.FontSmall(), gptCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (alignRight) edgeX -= (pillW + 6.0f);
+    else edgeX += (pillW + 6.0f);
+}
+
+void CustomTaskbar::DrawMediaWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    const auto& cfg = AppConfig::Instance();
+    std::wstring mediaText;
+    if (m_mediaInfo.hasMedia && !m_mediaInfo.title.empty()) {
+        mediaText = m_mediaInfo.title;
+        if (cfg.taskbarMediaShowArtist && !m_mediaInfo.artist.empty()) {
+            std::wstring lowT = m_mediaInfo.title;
+            std::wstring lowA = m_mediaInfo.artist;
+            for (auto& c : lowT) c = static_cast<wchar_t>(towlower(c));
+            for (auto& c : lowA) c = static_cast<wchar_t>(towlower(c));
+            if (lowT.find(lowA) == std::wstring::npos) {
+                mediaText += L" - " + m_mediaInfo.artist;
+            }
+        }
+    } else {
+        mediaText = Loc(L"No Active Media", L"Aktif Parça Yok");
+    }
+
+    float textW = 64.0f;
+    if (D2DRenderer::WriteFactory() && m_d2d.FontSmall()) {
+        ComPtr<IDWriteTextLayout> tl;
+        if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
+                mediaText.c_str(), static_cast<UINT32>(mediaText.size()), m_d2d.FontSmall(), 400.0f, 36.0f, &tl)) && tl) {
+            DWRITE_TEXT_METRICS tm{};
+            if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                textW = std::ceil(tm.widthIncludingTrailingWhitespace);
+            }
+        }
+    }
+
+    float pillH = std::min(h - 6.0f, 30.0f);
+    float pillY = (h - pillH) * 0.5f;
+    float artSz = std::min(20.0f, pillH - 6.0f);
+    float maxPillW = static_cast<float>(std::clamp(cfg.taskbarMediaMaxWidth, 110, 340));
+    float desiredW = 8.0f + artSz + 6.0f + textW + 10.0f;
+    float pillW = std::clamp(desiredW, 96.0f, maxPillW);
+    m_mediaRect = alignRight
+        ? D2D1::RectF(edgeX - pillW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + pillW, pillY + pillH);
+
+    float t = m_animMedia;
+    bool mediaPopOpen = MediaPopup::Instance().IsVisible();
+    ScopedHoverTransform tx(rt, m_mediaRect, t, 1.03f, 1.5f);
+    if (mediaPopOpen) {
+        m_d2d.FillRoundRect(m_mediaRect, 7.0f, Theme::BgHover);
+    } else if (t > 0.001f) {
+        m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgHover, t));
+    } else if (m_mediaInfo.hasMedia) {
+        m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
+    }
+
+    D2D1_RECT_F artR = D2D1::RectF(
+        m_mediaRect.left + 6.0f,
+        (m_mediaRect.top + m_mediaRect.bottom - artSz) * 0.5f,
+        m_mediaRect.left + 6.0f + artSz,
+        (m_mediaRect.top + m_mediaRect.bottom + artSz) * 0.5f);
+
+    bool drewCover = false;
+    if (cfg.taskbarMediaShowArt && m_mediaInfo.hasMedia) {
+        EnsureMediaCoverBitmap();
+        if (m_mediaCoverBmp) {
+            D2D1_SIZE_F bmpSz = m_mediaCoverBmp->GetSize();
+            if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
+                float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
+                float dw = bmpSz.width * sc;
+                float dh = bmpSz.height * sc;
+                float ox = artR.left + (artSz - dw) * 0.5f;
+                float oy = artR.top + (artSz - dh) * 0.5f;
+                ComPtr<ID2D1BitmapBrush> bmpBrush;
+                D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
+                    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (SUCCEEDED(rt->CreateBitmapBrush(m_mediaCoverBmp.Get(), bp, &bmpBrush)) && bmpBrush) {
+                    bmpBrush->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(ox, oy));
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(artR, 4.0f, 4.0f), bmpBrush.Get());
+                    drewCover = true;
+                }
+            }
+        }
+    }
+    if (!drewCover) {
+        D2D1_COLOR_F iconCol = (m_mediaInfo.hasMedia && m_mediaInfo.isPlaying)
+            ? Theme::AccentHover
+            : (m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted);
+        m_d2d.DrawTextStr(L"\uE8D6", artR, m_d2d.FontIcon(), iconCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    D2D1_RECT_F txtR = D2D1::RectF(artR.right + 6.0f, m_mediaRect.top, m_mediaRect.right - 8.0f, m_mediaRect.bottom);
+    D2D1_COLOR_F txtCol = m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted;
+    m_d2d.DrawTextStr(mediaText, txtR, m_d2d.FontSmall(), txtCol, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    if (alignRight) edgeX -= (pillW + 6.0f);
+    else edgeX += (pillW + 6.0f);
+}
+
+void CustomTaskbar::DrawStatsWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+
+    const auto& cfg = AppConfig::Instance();
+    auto usageColor = [](int pct) -> D2D1_COLOR_F {
+        if (pct >= 85) return Theme::Danger;
+        if (pct >= 60) return Theme::Warning;
+        return Theme::TextPrimary;
+    };
+    auto fmtRate = [](double bps) -> std::wstring {
+        wchar_t buf[32];
+        double kbps = (bps > 0.0) ? (bps / 1024.0) : 0.0;
+        swprintf_s(buf, L"%.0f KB", kbps);
+        return buf;
+    };
+
+    struct StatChip {
+        std::wstring text;
+        D2D1_COLOR_F color;
+        float width;
+    };
+    std::vector<StatChip> chips;
+    if (cfg.taskbarShowCpu) chips.push_back({L"CPU " + std::to_wstring(m_stats.cpuPct) + L"%", usageColor(m_stats.cpuPct), 60.0f});
+    if (cfg.taskbarShowRam) chips.push_back({L"RAM " + std::to_wstring(m_stats.ramPct) + L"%", usageColor(m_stats.ramPct), 64.0f});
+    if (cfg.taskbarShowGpu) chips.push_back({L"GPU " + std::to_wstring(m_stats.gpuPct) + L"%", usageColor(m_stats.gpuPct), 60.0f});
+    if (cfg.taskbarShowNet) {
+        std::wstring netStr = L"↓" + fmtRate(m_stats.netDownBps) + L" ↑" + fmtRate(m_stats.netUpBps);
+        float netW = std::max(108.0f, static_cast<float>(netStr.size()) * 7.2f + 12.0f);
+        chips.push_back({netStr, Theme::CodeColor, netW});
+    }
+    if (chips.empty()) return;
+
+    float totalChipsW = 8.0f;
+    for (size_t i = 0; i < chips.size(); ++i) {
+        totalChipsW += chips[i].width + (i + 1 < chips.size() ? 4.0f : 0.0f);
+    }
+    float pillH = std::min(h - 10.0f, 26.0f);
+    float pillY = (h - pillH) * 0.5f;
+    m_statsRect = alignRight
+        ? D2D1::RectF(edgeX - totalChipsW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + totalChipsW, pillY + pillH);
+    {
+        float t = m_animStats;
+        ScopedHoverTransform tx(rt, m_statsRect, t, 1.03f, 1.5f);
+        m_d2d.FillRoundRect(m_statsRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t));
+        m_d2d.StrokeRoundRect(m_statsRect, 6.0f, Theme::BorderSubtle, 1.0f);
+
+        float sx = m_statsRect.left + 4.0f;
+        for (const auto& c : chips) {
+            D2D1_RECT_F cr = D2D1::RectF(sx, m_statsRect.top, sx + c.width, m_statsRect.bottom);
+            m_d2d.DrawTextStr(c.text, cr, m_d2d.FontSmall(), c.color, DWRITE_TEXT_ALIGNMENT_CENTER);
+            sx += c.width + 4.0f;
+        }
+    }
+    if (alignRight) edgeX -= (totalChipsW + 8.0f);
+    else edgeX += (totalChipsW + 8.0f);
+}
+
+void CustomTaskbar::DrawDrivesWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt || m_drives.empty()) return;
+
+    auto fmtFreeCompact = [](uint64_t bytes) -> std::wstring {
+        constexpr double kGB = 1024.0 * 1024.0 * 1024.0;
+        constexpr double kTB = kGB * 1024.0;
+        constexpr double kMB = 1024.0 * 1024.0;
+        wchar_t buf[32];
+        if (bytes >= static_cast<uint64_t>(kTB))      swprintf_s(buf, L"%.1f TB", static_cast<double>(bytes) / kTB);
+        else if (bytes >= static_cast<uint64_t>(kGB * 100.0)) swprintf_s(buf, L"%.0f GB", static_cast<double>(bytes) / kGB);
+        else if (bytes >= static_cast<uint64_t>(kGB)) swprintf_s(buf, L"%.1f GB", static_cast<double>(bytes) / kGB);
+        else                                          swprintf_s(buf, L"%.0f MB", static_cast<double>(bytes) / kMB);
+        return buf;
+    };
+
+    struct DriveRenderItem {
+        size_t idx;
+        std::wstring text;
+        float width;
+    };
+    std::vector<DriveRenderItem> items;
+    items.reserve(m_drives.size());
+    float totalDrivesW = 8.0f;
+    for (size_t i = 0; i < m_drives.size() && i < 6; ++i) {
+        std::wstring txt = std::wstring(1, m_drives[i].letter) + L": " + fmtFreeCompact(m_drives[i].freeBytes);
+        float cw = std::max(58.0f, static_cast<float>(txt.size()) * 6.8f + 12.0f);
+        items.push_back({i, std::move(txt), cw});
+        totalDrivesW += cw + (i > 0 ? 4.0f : 0.0f);
+    }
+    if (items.empty()) return;
+
+    float pillH = std::min(h - 10.0f, 26.0f);
+    float pillY = (h - pillH) * 0.5f;
+    m_drivesRect = alignRight
+        ? D2D1::RectF(edgeX - totalDrivesW, pillY, edgeX, pillY + pillH)
+        : D2D1::RectF(edgeX, pillY, edgeX + totalDrivesW, pillY + pillH);
+    {
+        float t = m_animDrives;
+        ScopedHoverTransform tx(rt, m_drivesRect, t, 1.02f, 1.2f);
+        m_d2d.FillRoundRect(m_drivesRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t * 0.55f));
+        m_d2d.StrokeRoundRect(m_drivesRect, 6.0f, Theme::BorderSubtle, 1.0f);
+
+        float dx = m_drivesRect.left + 4.0f;
+        for (const auto& item : items) {
+            auto& drv = m_drives[item.idx];
+            D2D1_RECT_F cr = D2D1::RectF(dx, m_drivesRect.top, dx + item.width, m_drivesRect.bottom);
+            drv.rect = cr;
+
+            bool isHov = (m_hoverDriveIdx == static_cast<int>(item.idx));
+            if (isHov) {
+                D2D1_RECT_F hr = D2D1::RectF(cr.left + 1.0f, cr.top + 2.0f, cr.right - 1.0f, cr.bottom - 2.0f);
+                m_d2d.FillRoundRect(hr, 4.0f, Theme::BgHover);
+            }
+
+            D2D1_COLOR_F col = Theme::TextPrimary;
+            D2D1_COLOR_F barCol = Theme::Accent;
+            if (drv.usedPct >= 90) { col = Theme::Danger; barCol = Theme::Danger; }
+            else if (drv.usedPct >= 80) { col = Theme::Warning; barCol = Theme::Warning; }
+
+            D2D1_RECT_F textR = D2D1::RectF(cr.left, cr.top - 1.5f, cr.right, cr.bottom - 3.0f);
+            m_d2d.DrawTextStr(item.text, textR, m_d2d.FontSmall(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+            float barL = cr.left + 6.0f;
+            float barR = cr.right - 6.0f;
+            float barW = std::max(4.0f, barR - barL);
+            float barT = cr.bottom - 4.0f;
+            float barB = barT + 2.0f;
+            m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barR, barB), 1.0f, Theme::BgSelected);
+            float fw = std::max(2.0f, barW * (static_cast<float>(drv.usedPct) / 100.0f));
+            m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fw, barB), 1.0f, barCol);
+
+            dx += item.width + 4.0f;
+        }
+    }
+    if (alignRight) edgeX -= (totalDrivesW + 8.0f);
+    else edgeX += (totalDrivesW + 8.0f);
+}
+
+void CustomTaskbar::DrawStartButtonWidget(float& edgeX, bool alignRight, float h, float btnSz) {
+    auto* rt = m_d2d.Target();
+    if (!rt || !AppConfig::Instance().taskbarShowStart) return;
+    float btnY = (h - btnSz) * 0.5f;
+    m_leftBtns[0] = alignRight
+        ? D2D1::RectF(edgeX - btnSz, btnY, edgeX, btnY + btnSz)
+        : D2D1::RectF(edgeX, btnY, edgeX + btnSz, btnY + btnSz);
+    float t = m_animLeftBtn[0];
+    ScopedHoverTransform tx(rt, m_leftBtns[0], t, 1.06f, 1.6f);
+    m_d2d.FillRoundRect(m_leftBtns[0], 8.0f, LerpColor(Theme::Accent, Theme::AccentHover, t));
+    {
+        ScopedHoverTransform icTx(rt, m_leftBtns[0], t, 1.05f, 0.8f);
+        m_d2d.DrawTextStr(L"\uE80F", m_leftBtns[0], m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    if (alignRight) edgeX -= (btnSz + 6.0f);
+    else edgeX += (btnSz + 6.0f);
+}
+
+void CustomTaskbar::DrawExplorerButtonWidget(float& edgeX, bool alignRight, float h, float btnSz) {
+    auto* rt = m_d2d.Target();
+    if (!rt || !AppConfig::Instance().taskbarShowExplorer) return;
+    float btnY = (h - btnSz) * 0.5f;
+    m_leftBtns[1] = alignRight
+        ? D2D1::RectF(edgeX - btnSz, btnY, edgeX, btnY + btnSz)
+        : D2D1::RectF(edgeX, btnY, edgeX + btnSz, btnY + btnSz);
+    float t = m_animLeftBtn[1];
+    ScopedHoverTransform tx(rt, m_leftBtns[1], t, 1.06f, 1.6f);
+    if (t > 0.001f) m_d2d.FillRoundRect(m_leftBtns[1], 8.0f, WithAlpha(Theme::BgHover, t));
+    {
+        ScopedHoverTransform icTx(rt, m_leftBtns[1], t, 1.06f, 1.0f);
+        m_d2d.DrawFolderGlyph(m_leftBtns[1].left + (btnSz - 18.0f) * 0.5f, m_leftBtns[1].top + (btnSz - 18.0f) * 0.5f, 18.0f, Theme::FolderColor);
+    }
+    if (alignRight) edgeX -= (btnSz + 6.0f);
+    else edgeX += (btnSz + 6.0f);
+}
+
+void CustomTaskbar::DrawClockWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+    const auto& cfg = AppConfig::Instance();
+    int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
+    bool showBadge = cfg.taskbarShowNotifBadge && unread > 0;
+
+    if (cfg.taskbarShowClock) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        wchar_t timeBuf[16], dateBuf[16];
+        swprintf_s(timeBuf, L"%02u:%02u", st.wHour, st.wMinute);
+        swprintf_s(dateBuf, L"%02u.%02u.%04u", st.wDay, st.wMonth, st.wYear);
+
+        auto measureTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
+            if (!txt || !fmt || !D2DRenderer::WriteFactory()) return 0.0f;
+            ComPtr<IDWriteTextLayout> layout;
+            UINT32 len = static_cast<UINT32>(wcslen(txt));
+            if (FAILED(D2DRenderer::WriteFactory()->CreateTextLayout(txt, len, fmt, 200.0f, 40.0f, &layout)) || !layout) return 0.0f;
+            DWRITE_TEXT_METRICS tm{};
+            if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
+            return tm.widthIncludingTrailingWhitespace;
+        };
+
+        float textW = std::max(measureTextW(timeBuf, m_d2d.FontHeading()),
+                               measureTextW(dateBuf, m_d2d.FontSmall()));
+        float badgeExtra = showBadge ? 22.0f : 0.0f;
+        float clockW = (textW > 1.0f ? std::ceil(textW) : 56.0f) + 12.0f + badgeExtra;
+        m_clockRect = alignRight
+            ? D2D1::RectF(edgeX - clockW, 4.0f, edgeX, h - 4.0f)
+            : D2D1::RectF(edgeX, 4.0f, edgeX + clockW, h - 4.0f);
+        {
+            float t = m_animClock;
+            ScopedHoverTransform tx(rt, m_clockRect, t, 1.03f, 1.5f);
+            if (t > 0.001f) m_d2d.FillRoundRect(m_clockRect, 7.0f, WithAlpha(Theme::BgHover, t));
+
+            m_d2d.DrawTextStr(timeBuf, D2D1::RectF(m_clockRect.left, m_clockRect.top + 1.0f, m_clockRect.right - 6.0f, h * 0.52f),
+                              m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            m_d2d.DrawTextStr(dateBuf, D2D1::RectF(m_clockRect.left, h * 0.48f, m_clockRect.right - 6.0f, m_clockRect.bottom - 1.0f),
+                              m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+            if (showBadge) {
+                std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
+                D2D1_RECT_F badgeR = D2D1::RectF(m_clockRect.left + 4.0f, m_clockRect.top + 4.0f,
+                                                 m_clockRect.left + 22.0f, m_clockRect.top + 20.0f);
+                m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
+                m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+        }
+        if (alignRight) edgeX -= (clockW + 4.0f);
+        else edgeX += (clockW + 4.0f);
+    } else if (showBadge) {
+        std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
+        float bw = 26.0f;
+        m_notifBadgeRect = alignRight
+            ? D2D1::RectF(edgeX - bw, (h - 26.0f) * 0.5f, edgeX, (h + 26.0f) * 0.5f)
+            : D2D1::RectF(edgeX, (h - 26.0f) * 0.5f, edgeX + bw, (h + 26.0f) * 0.5f);
+        {
+            float t = m_animNotifBadge;
+            ScopedHoverTransform tx(rt, m_notifBadgeRect, t, 1.08f, 2.0f);
+            if (t > 0.001f) m_d2d.FillRoundRect(m_notifBadgeRect, 6.0f, WithAlpha(Theme::BgHover, t));
+            D2D1_RECT_F badgeR = D2D1::RectF(m_notifBadgeRect.left + 4.0f, m_notifBadgeRect.top + 5.0f,
+                                             m_notifBadgeRect.right - 4.0f, m_notifBadgeRect.bottom - 5.0f);
+            m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
+            m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (alignRight) edgeX -= (bw + 4.0f);
+        else edgeX += (bw + 4.0f);
+    }
+}
+
+void CustomTaskbar::DrawSysIconsWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt) return;
+    const auto& cfg = AppConfig::Instance();
+    bool trayVisible[3] = { cfg.taskbarShowVolume, cfg.taskbarShowDisplay, cfg.taskbarShowSettings };
+    const bool isHeadphone =
+        m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headphones ||
+        m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset;
+    const wchar_t* volGlyph = L"\uE767";
+    if (isHeadphone) {
+        volGlyph = (m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset) ? L"\uE95B" : L"\uE7F6";
+    } else if (m_cachedMuted || m_cachedVolPct <= 0) {
+        volGlyph = L"\uE74F";
+    } else if (m_cachedVolPct < 33) {
+        volGlyph = L"\uE993";
+    } else if (m_cachedVolPct < 66) {
+        volGlyph = L"\uE994";
+    }
+
+    auto drawOne = [&](int i) {
+        if (!trayVisible[i]) return;
+        float tw = 30.0f;
+        m_trayBtns[i] = alignRight
+            ? D2D1::RectF(edgeX - tw, (h - 30.0f) * 0.5f, edgeX, (h + 30.0f) * 0.5f)
+            : D2D1::RectF(edgeX, (h - 30.0f) * 0.5f, edgeX + tw, (h + 30.0f) * 0.5f);
+        float t = m_animTrayBtn[i];
+        ScopedHoverTransform tx(rt, m_trayBtns[i], t, 1.08f, 2.0f);
+        if (t > 0.001f) m_d2d.FillRoundRect(m_trayBtns[i], 6.0f, WithAlpha(Theme::BgHover, t));
+
+        if (i == 0) {
+            D2D1_COLOR_F col = m_cachedMuted ? Theme::Danger : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
+            m_d2d.DrawTextStr(volGlyph, m_trayBtns[i], m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
+            if (isHeadphone && (m_cachedMuted || m_cachedVolPct <= 0)) {
+                float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
+                float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
+                D2D1_COLOR_F slashCol = m_cachedMuted ? Theme::Danger : Theme::TextMuted;
+                rt->DrawLine(D2D1::Point2F(cx - 6.5f, cy + 6.5f), D2D1::Point2F(cx + 6.5f, cy - 6.5f), m_d2d.Brush(slashCol), 1.6f);
+            }
+        } else if (i == 1) {
+            float bf = static_cast<float>(std::clamp(m_cachedBriPct, 0, 100)) / 100.0f;
+            D2D1_COLOR_F baseCol = (bf >= 0.7f) ? Theme::TextPrimary : (bf <= 0.1f ? Theme::TextMuted : Theme::TextSecondary);
+            m_d2d.DrawTextStr(L"\uE7F4", m_trayBtns[i], m_d2d.FontIcon(), LerpColor(baseCol, Theme::TextPrimary, t), DWRITE_TEXT_ALIGNMENT_CENTER);
+            float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
+            float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
+            float barW = 10.0f, barL = cx - barW * 0.5f, barT = cy - 2.5f, barB = cy + 0.5f;
+            m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + barW, barB), 1.0f, Theme::BgSelected);
+            if (bf > 0.01f) {
+                float fillW = std::max(2.0f, barW * bf);
+                m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fillW, barB), 1.0f, (bf >= 0.7f) ? Theme::AccentHover : Theme::TextSecondary);
+            }
+        } else {
+            m_d2d.DrawTextStr(L"\uE713", m_trayBtns[i], m_d2d.FontIcon(), LerpColor(Theme::TextSecondary, Theme::TextPrimary, t), DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+        if (alignRight) edgeX -= (tw + 3.0f);
+        else edgeX += (tw + 3.0f);
+    };
+
+    if (alignRight) {
+        for (int i = 2; i >= 0; --i) drawOne(i);
+    } else {
+        for (int i = 0; i < 3; ++i) drawOne(i);
+    }
+}
+
+void CustomTaskbar::DrawTrayIconsWidget(float& edgeX, bool alignRight, float h) {
+    auto* rt = m_d2d.Target();
+    if (!rt || !AppConfig::Instance().taskbarShowTrayIcons) return;
+
+    std::vector<int> promotedIndices;
+    for (int i = 0; i < static_cast<int>(m_trayApps.size()); ++i) {
+        m_trayApps[i].rect = D2D1::RectF(0, 0, 0, 0);
+        if (m_trayApps[i].isPromoted && static_cast<int>(promotedIndices.size()) < 12) {
+            promotedIndices.push_back(i);
+        }
+    }
+
+    std::wstring draggedTbKey = (m_dragActive && !m_dragFromOverflow) ? MakeTrayAppKey(m_dragApp) : L"";
+    auto drawChevron = [&]() {
+        float chevW = 26.0f;
+        m_chevronRect = alignRight
+            ? D2D1::RectF(edgeX - chevW, (h - 28.0f) * 0.5f, edgeX, (h + 28.0f) * 0.5f)
+            : D2D1::RectF(edgeX, (h - 28.0f) * 0.5f, edgeX + chevW, (h + 28.0f) * 0.5f);
+        bool chevDropHighlight = m_dragActive && !m_dragFromOverflow && m_dragOverOverflow;
+        float t = m_animChevron;
+        bool ovVis = IsOverflowVisible();
+        ScopedHoverTransform tx(rt, m_chevronRect, t, 1.08f, 2.0f);
+        if (chevDropHighlight) {
+            m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::AccentSoft);
+            m_d2d.StrokeRoundRect(m_chevronRect, 6.0f, Theme::BorderAccent, 1.4f);
+        } else if (ovVis) {
+            m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::BgHover);
+        } else if (t > 0.001f) {
+            m_d2d.FillRoundRect(m_chevronRect, 6.0f, WithAlpha(Theme::BgHover, t));
+        }
+        D2D1_COLOR_F chevCol = (chevDropHighlight || ovVis) ? Theme::TextPrimary : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
+        m_d2d.DrawTextStr(L"\uE70E", m_chevronRect, m_d2d.FontIcon(), chevCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (alignRight) edgeX -= (chevW + 6.0f);
+        else edgeX += (chevW + 6.0f);
+    };
+
+    auto drawPromoted = [&](int i) {
+        float bw = 28.0f;
+        m_trayApps[i].rect = alignRight
+            ? D2D1::RectF(edgeX - bw, (h - 28.0f) * 0.5f, edgeX, (h + 28.0f) * 0.5f)
+            : D2D1::RectF(edgeX, (h - 28.0f) * 0.5f, edgeX + bw, (h + 28.0f) * 0.5f);
+        std::wstring trayKey = MakeTrayAppKey(m_trayApps[i]);
+        bool isDraggedSrc = !draggedTbKey.empty() && trayKey == draggedTbKey;
+        float t = 0.0f;
+        if (!m_dragActive) {
+            auto it = m_animTrayAppHover.find(trayKey);
+            if (it != m_animTrayAppHover.end()) t = it->second;
+        }
+        ScopedHoverTransform tx(rt, m_trayApps[i].rect, t, 1.08f, 2.0f);
+        if (t > 0.001f) m_d2d.FillRoundRect(m_trayApps[i].rect, 6.0f, WithAlpha(Theme::BgHover, t));
+        if (ID2D1Bitmap* bmp = GetOrCreateIconBitmap(m_trayApps[i].hIcon)) {
+            D2D1_RECT_F icR = D2D1::RectF(m_trayApps[i].rect.left + 5.0f, m_trayApps[i].rect.top + 5.0f,
+                                          m_trayApps[i].rect.right - 5.0f, m_trayApps[i].rect.bottom - 5.0f);
+            ScopedHoverTransform icTx(rt, icR, t, 1.06f, 0.8f);
+            rt->DrawBitmap(bmp, icR, isDraggedSrc ? 0.35f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+        if (alignRight) edgeX -= (bw + 3.0f);
+        else edgeX += (bw + 3.0f);
+    };
+
+    if (alignRight) {
+        for (int idxPos = static_cast<int>(promotedIndices.size()) - 1; idxPos >= 0; --idxPos) {
+            drawPromoted(promotedIndices[idxPos]);
+        }
+        if (m_dragActive && m_dragFromOverflow && m_dragOverTaskbar) {
+            float bw = 28.0f;
+            D2D1_RECT_F slotR = D2D1::RectF(edgeX - bw, (h - 28.0f) * 0.5f, edgeX, (h + 28.0f) * 0.5f);
+            m_d2d.FillRoundRect(slotR, 6.0f, Theme::AccentSoft);
+            m_d2d.StrokeRoundRect(slotR, 6.0f, Theme::BorderAccent, 1.5f);
+            edgeX -= (bw + 3.0f);
+        }
+        drawChevron();
+    } else {
+        drawChevron();
+        if (m_dragActive && m_dragFromOverflow && m_dragOverTaskbar) {
+            float bw = 28.0f;
+            D2D1_RECT_F slotR = D2D1::RectF(edgeX, (h - 28.0f) * 0.5f, edgeX + bw, (h + 28.0f) * 0.5f);
+            m_d2d.FillRoundRect(slotR, 6.0f, Theme::AccentSoft);
+            m_d2d.StrokeRoundRect(slotR, 6.0f, Theme::BorderAccent, 1.5f);
+            edgeX += (bw + 3.0f);
+        }
+        for (int i : promotedIndices) drawPromoted(i);
+    }
+}
+
+void CustomTaskbar::DrawAppsWidget(float& edgeX, bool alignRight, float h, float btnSz, float iconSz, float maxAvailW) {
+    auto* rt = m_d2d.Target();
+    if (!rt || m_apps.empty()) return;
+
+    const auto& cfg = AppConfig::Instance();
+    const bool useStateIndicators = cfg.taskbarStateIndicators;
+    float itemW = useStateIndicators ? (btnSz + 8.0f) : (btnSz + 4.0f);
+    float gap = useStateIndicators ? 4.0f : 6.0f;
+    float totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
+    float budget = std::max(60.0f, maxAvailW);
+    if (totalW > budget) {
+        itemW = std::max(28.0f, (budget - (m_apps.size() - 1) * gap) / m_apps.size());
+        totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
+    }
+    float btnY = (h - btnSz) * 0.5f;
+    float cx = alignRight ? (edgeX - totalW) : edgeX;
+
+    for (int i = 0; i < static_cast<int>(m_apps.size()); ++i) {
+        auto& app = m_apps[i];
+        app.rect = D2D1::RectF(cx, btnY, cx + itemW, btnY + btnSz);
+
+        float t = 0.0f;
+        auto itAnim = m_animAppHover.find(app.hwnd);
+        if (itAnim != m_animAppHover.end()) t = itAnim->second;
+
+        {
+            ScopedHoverTransform bgTx(rt, app.rect, t, 1.05f, 1.2f);
+            if (useStateIndicators) {
+                if (app.isActive) m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgElevated, 0.55f + 0.35f * t));
+                else if (t > 0.001f) m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t * 0.75f));
+            } else {
+                if (app.isActive) {
+                    m_d2d.FillRoundRect(app.rect, 8.0f, LerpColor(Theme::BgElevated, Theme::BgHover, t * 0.45f));
+                    m_d2d.StrokeRoundRect(app.rect, 8.0f, Theme::BorderSubtle, 1.0f);
+                } else if (t > 0.001f) {
+                    m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t));
+                }
+            }
+
+            ID2D1Bitmap* bmp = GetOrCreateIconBitmap(app.hIcon);
+            float drawIc = useStateIndicators
+                ? std::min(iconSz, std::max(14.0f, btnSz - 10.0f))
+                : std::min(iconSz, btnSz - 8.0f);
+            float iconOffsetY = useStateIndicators ? 0.0f : -1.0f;
+            D2D1_RECT_F icR = D2D1::RectF(
+                (app.rect.left + app.rect.right - drawIc) * 0.5f,
+                (app.rect.top + app.rect.bottom - drawIc) * 0.5f + iconOffsetY,
+                (app.rect.left + app.rect.right + drawIc) * 0.5f,
+                (app.rect.top + app.rect.bottom + drawIc) * 0.5f + iconOffsetY);
+
+            ScopedHoverTransform icTx(rt, icR, t, 1.08f, 1.3f);
+            float iconOpacity = (useStateIndicators && app.windowState == AppWindowState::OffScreen) ? 0.55f : 1.0f;
+            if (bmp) {
+                rt->DrawBitmap(bmp, icR, iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            } else {
+                m_d2d.DrawTextStr(L"\uE737", app.rect, m_d2d.FontIcon(),
+                                  WithAlpha(Theme::TextPrimary, iconOpacity), DWRITE_TEXT_ALIGNMENT_CENTER);
+            }
+
+            if (useStateIndicators) DrawAppStateIndicator(rt, app, t);
+        }
+
+        if (!useStateIndicators) {
+            float pillW = app.isActive ? 16.0f : (6.0f + 4.0f * t);
+            float px = (app.rect.left + app.rect.right - pillW) * 0.5f;
+            m_d2d.FillRoundRect(D2D1::RectF(px, h - 4.0f, px + pillW, h - 1.5f), 1.2f,
+                                app.isActive ? Theme::AccentHover : LerpColor(Theme::TextMuted, Theme::AccentHover, t * 0.6f));
+        }
+
+        cx += itemW + gap;
+    }
+
+    if (alignRight) edgeX -= (totalW + 8.0f);
+    else edgeX += (totalW + 8.0f);
+}
+
+void CustomTaskbar::DrawTaskbarElement(const std::wstring& id, float& edgeX, bool alignRight,
+                                       float h, float btnSz, float iconSz, float maxAppsW) {
+    const auto& cfg = AppConfig::Instance();
+    if (id == L"start")            DrawStartButtonWidget(edgeX, alignRight, h, btnSz);
+    else if (id == L"explorer")    DrawExplorerButtonWidget(edgeX, alignRight, h, btnSz);
+    else if (id == L"apps")        DrawAppsWidget(edgeX, alignRight, h, btnSz, iconSz, maxAppsW);
+    else if (id == L"weather")     { if (cfg.taskbarShowWeather) DrawWeatherWidget(edgeX, alignRight, h); }
+    else if (id == L"ai_limits")   { if (cfg.taskbarShowAiLimits) DrawAiLimitsWidget(edgeX, alignRight, h); }
+    else if (id == L"media")       { if (cfg.taskbarShowMedia && (m_mediaInfo.hasMedia || !cfg.taskbarMediaHideWhenIdle)) DrawMediaWidget(edgeX, alignRight, h); }
+    else if (id == L"battery")     { if (cfg.taskbarShowBattery) DrawBatteryWidget(edgeX, alignRight, h); }
+    else if (id == L"speed_test")  { if (cfg.taskbarShowSpeedTest) DrawSpeedTestWidget(edgeX, alignRight, h); }
+    else if (id == L"stats")       { if (cfg.taskbarShowCpu || cfg.taskbarShowRam || cfg.taskbarShowGpu || cfg.taskbarShowNet) DrawStatsWidget(edgeX, alignRight, h); }
+    else if (id == L"drives")      { if (cfg.taskbarShowDrives && !m_drives.empty()) DrawDrivesWidget(edgeX, alignRight, h); }
+    else if (id == L"recycle_bin") { if (cfg.taskbarShowRecycleBin) DrawRecycleBinWidget(edgeX, alignRight, h); }
+    else if (id == L"tray")        DrawTrayIconsWidget(edgeX, alignRight, h);
+    else if (id == L"sys_icons")   DrawSysIconsWidget(edgeX, alignRight, h);
+    else if (id == L"clock")       DrawClockWidget(edgeX, alignRight, h);
+}
+
+float CustomTaskbar::MeasureTaskbarElementWidth(const std::wstring& id, float h, float btnSz, float maxAppsW) const {
+    const auto& cfg = AppConfig::Instance();
+    if (id == L"start")    return cfg.taskbarShowStart ? (btnSz + 6.0f) : 0.0f;
+    if (id == L"explorer") return cfg.taskbarShowExplorer ? (btnSz + 6.0f) : 0.0f;
+    if (id == L"apps") {
+        if (m_apps.empty()) return 0.0f;
+        float itemW = cfg.taskbarStateIndicators ? (btnSz + 8.0f) : (btnSz + 4.0f);
+        float gap = cfg.taskbarStateIndicators ? 4.0f : 6.0f;
+        float totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
+        return std::min(totalW, std::max(60.0f, maxAppsW)) + 8.0f;
+    }
+    if (id == L"weather")     return cfg.taskbarShowWeather ? 68.0f : 0.0f;
+    if (id == L"ai_limits")   return cfg.taskbarShowAiLimits ? (cfg.taskbarAiLimitsDisplayMode == 1 ? 66.0f : 112.0f) : 0.0f;
+    if (id == L"media")       return (cfg.taskbarShowMedia && (m_mediaInfo.hasMedia || !cfg.taskbarMediaHideWhenIdle)) ? static_cast<float>(std::clamp(cfg.taskbarMediaMaxWidth, 110, 340)) * 0.78f : 0.0f;
+    if (id == L"battery")     return cfg.taskbarShowBattery ? 96.0f : 0.0f;
+    if (id == L"speed_test")  return cfg.taskbarShowSpeedTest ? 74.0f : 0.0f;
+    if (id == L"stats") {
+        float w = 0.0f;
+        if (cfg.taskbarShowCpu) w += 64.0f;
+        if (cfg.taskbarShowRam) w += 68.0f;
+        if (cfg.taskbarShowGpu) w += 64.0f;
+        if (cfg.taskbarShowNet) w += 116.0f;
+        return w > 0.0f ? (w + 16.0f) : 0.0f;
+    }
+    if (id == L"drives")      return (cfg.taskbarShowDrives && !m_drives.empty()) ? (std::min<size_t>(m_drives.size(), 6) * 66.0f + 16.0f) : 0.0f;
+    if (id == L"recycle_bin") return cfg.taskbarShowRecycleBin ? 36.0f : 0.0f;
+    if (id == L"tray") {
+        if (!cfg.taskbarShowTrayIcons) return 0.0f;
+        int cnt = 0;
+        for (const auto& a : m_trayApps) if (a.isPromoted && cnt < 12) ++cnt;
+        return 32.0f + cnt * 31.0f;
+    }
+    if (id == L"sys_icons") {
+        int cnt = (cfg.taskbarShowVolume ? 1 : 0) + (cfg.taskbarShowDisplay ? 1 : 0) + (cfg.taskbarShowSettings ? 1 : 0);
+        return cnt * 33.0f;
+    }
+    if (id == L"clock") {
+        int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
+        bool showBadge = cfg.taskbarShowNotifBadge && unread > 0;
+        if (cfg.taskbarShowClock) return showBadge ? 98.0f : 76.0f;
+        return showBadge ? 30.0f : 0.0f;
+    }
+    return 0.0f;
+}
+
 void CustomTaskbar::Paint() {
     if (!m_d2d.BeginDraw()) return;
     auto* rt = m_d2d.Target();
@@ -3977,790 +4775,66 @@ void CustomTaskbar::Paint() {
     float h = sz.height;
     float iconSz = static_cast<float>(std::clamp(cfg.taskbarIconSize, 18, 36));
     float btnSz = std::min(h - 6.0f, iconSz + 14.0f);
-    float btnY = (h - btnSz) * 0.5f;
 
-    // 1. LEFT ZONE (Start, Explorer, Weather, AI Limits)
-    float lx = 10.0f;
+    // Reset all interactive hit rects before layout pass
     for (int i = 0; i < 3; ++i) m_leftBtns[i] = D2D1::RectF(0, 0, 0, 0);
+    for (int i = 0; i < 3; ++i) m_trayBtns[i] = D2D1::RectF(0, 0, 0, 0);
+    for (auto& a : m_apps) a.rect = D2D1::RectF(0, 0, 0, 0);
+    for (auto& t : m_trayApps) t.rect = D2D1::RectF(0, 0, 0, 0);
+    for (auto& d : m_drives) d.rect = D2D1::RectF(0, 0, 0, 0);
     m_weatherRect = D2D1::RectF(0, 0, 0, 0);
     m_aiLimitsRect = D2D1::RectF(0, 0, 0, 0);
     m_mediaRect = D2D1::RectF(0, 0, 0, 0);
     m_batteryRect = D2D1::RectF(0, 0, 0, 0);
     m_speedTestRect = D2D1::RectF(0, 0, 0, 0);
     m_recycleBinRect = D2D1::RectF(0, 0, 0, 0);
-
-    // Recycle Bin widget (Far Left, before Start/Explorer)
-    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 2) {
-        DrawRecycleBinWidget(lx, false, h);
-    }
-
-    if (cfg.taskbarShowStart) {
-        m_leftBtns[0] = D2D1::RectF(lx, btnY, lx + btnSz, btnY + btnSz);
-        float t = m_animLeftBtn[0];
-        ScopedHoverTransform tx(rt, m_leftBtns[0], t, 1.06f, 1.6f);
-        m_d2d.FillRoundRect(m_leftBtns[0], 8.0f, LerpColor(Theme::Accent, Theme::AccentHover, t));
-        {
-            ScopedHoverTransform icTx(rt, m_leftBtns[0], t, 1.05f, 0.8f);
-            m_d2d.DrawTextStr(L"\uE80F", m_leftBtns[0], m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-        lx += btnSz + 6.0f;
-    }
-    if (cfg.taskbarShowExplorer) {
-        m_leftBtns[1] = D2D1::RectF(lx, btnY, lx + btnSz, btnY + btnSz);
-        float t = m_animLeftBtn[1];
-        ScopedHoverTransform tx(rt, m_leftBtns[1], t, 1.06f, 1.6f);
-        if (t > 0.001f) m_d2d.FillRoundRect(m_leftBtns[1], 8.0f, WithAlpha(Theme::BgHover, t));
-        {
-            ScopedHoverTransform icTx(rt, m_leftBtns[1], t, 1.06f, 1.0f);
-            m_d2d.DrawFolderGlyph(m_leftBtns[1].left + (btnSz - 18.0f) * 0.5f, m_leftBtns[1].top + (btnSz - 18.0f) * 0.5f, 18.0f, Theme::FolderColor);
-        }
-        lx += btnSz + 6.0f;
-    }
-    if (cfg.taskbarShowWeather) {
-        WeatherData wd = WeatherService::Instance().GetData();
-        wchar_t tempBuf[16] = L"--°";
-        if (wd.valid) {
-            swprintf_s(tempBuf, L"%d°", static_cast<int>(std::lround(wd.temperatureC)));
-        }
-        float tempTextW = 28.0f;
-        if (D2DRenderer::WriteFactory() && m_d2d.FontHeading()) {
-            ComPtr<IDWriteTextLayout> tl;
-            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
-                    tempBuf, static_cast<UINT32>(wcslen(tempBuf)), m_d2d.FontHeading(), 80.0f, 36.0f, &tl)) && tl) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
-                    tempTextW = std::ceil(tm.widthIncludingTrailingWhitespace);
-                }
-            }
-        }
-        float wIconSz = std::min(20.0f, h - 14.0f);
-        float wH = std::min(h - 6.0f, 30.0f);
-        float wY = (h - wH) * 0.5f;
-        float wW = 8.0f + wIconSz + 5.0f + tempTextW + 8.0f;
-        m_weatherRect = D2D1::RectF(lx, wY, lx + wW, wY + wH);
-
-        float t = m_animWeather;
-        bool weatherPopOpen = WeatherPopup::Instance().IsVisible();
-        ScopedHoverTransform tx(rt, m_weatherRect, t, 1.03f, 1.5f);
-        if (weatherPopOpen) {
-            m_d2d.FillRoundRect(m_weatherRect, 7.0f, Theme::BgHover);
-        } else if (t > 0.001f) {
-            m_d2d.FillRoundRect(m_weatherRect, 7.0f, WithAlpha(Theme::BgHover, t));
-        }
-
-        D2D1_RECT_F icR = D2D1::RectF(
-            m_weatherRect.left + 8.0f,
-            (m_weatherRect.top + m_weatherRect.bottom - wIconSz) * 0.5f,
-            m_weatherRect.left + 8.0f + wIconSz,
-            (m_weatherRect.top + m_weatherRect.bottom + wIconSz) * 0.5f);
-        WeatherIconKind kind = wd.valid
-            ? WeatherService::IconKindFromWmo(wd.weatherCode, wd.isDay)
-            : WeatherIconKind::PartlyCloudy;
-        WeatherService::DrawWeatherIcon(m_d2d, icR, kind);
-
-        D2D1_RECT_F txtR = D2D1::RectF(icR.right + 5.0f, m_weatherRect.top, m_weatherRect.right - 6.0f, m_weatherRect.bottom);
-        m_d2d.DrawTextStr(tempBuf, txtR, m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_LEADING);
-
-        lx += wW + 6.0f;
-    }
-    if (cfg.taskbarShowAiLimits) {
-        AiLimitsData ai = AiLimitsService::Instance().GetData();
-        int gemPct = AiLimitsService::GetDisplayRemainingPct(ai.gemini, cfg.taskbarAiLimitsWindowMode);
-        int gptPct = AiLimitsService::GetDisplayRemainingPct(ai.gpt, cfg.taskbarAiLimitsWindowMode);
-        float pillH = std::min(h - 6.0f, 30.0f);
-        float pillY = (h - pillH) * 0.5f;
-
-        if (cfg.taskbarAiLimitsDisplayMode == 1) {
-            // Circular Ring mode: two crisp rings with Antigravity (Gemini) & Codex (GPT) icons inside
-            float ringR = std::min(10.5f, (pillH - 4.0f) * 0.5f);
-            float ringDiam = ringR * 2.0f;
-            float ringGap = 8.0f;
-            float pillW = 8.0f + ringDiam + ringGap + ringDiam + 8.0f;
-            m_aiLimitsRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
-
-            float t = m_animAiLimits;
-            bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
-            ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
-            if (aiPopOpen) {
-                m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
-            } else if (t > 0.001f) {
-                m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
-            }
-
-            float cy = (m_aiLimitsRect.top + m_aiLimitsRect.bottom) * 0.5f;
-            float innerIc = std::max(9.0f, ringR * 1.05f);
-            D2D1_COLOR_F trackCol = WithAlpha(Theme::BorderSubtle, 0.9f);
-
-            // Gemini (Antigravity) ring
-            float cx1 = m_aiLimitsRect.left + 8.0f + ringR;
-            float gemFrac = (ai.gemini.available && gemPct >= 0)
-                ? (std::clamp(gemPct, 0, 100) / 100.0f) : 0.0f;
-            D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
-            m_d2d.DrawCircularRing(cx1, cy, ringR, 2.2f, gemFrac, trackCol, gemCol);
-            AiLimitsService::DrawGeminiIcon(m_d2d, D2D1::RectF(cx1 - innerIc * 0.5f, cy - innerIc * 0.5f, cx1 + innerIc * 0.5f, cy + innerIc * 0.5f));
-
-            // GPT (Codex) ring
-            float cx2 = cx1 + ringDiam + ringGap;
-            float gptFrac = (ai.gpt.available && gptPct >= 0)
-                ? (std::clamp(gptPct, 0, 100) / 100.0f) : 0.0f;
-            D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
-            m_d2d.DrawCircularRing(cx2, cy, ringR, 2.2f, gptFrac, trackCol, gptCol);
-            AiLimitsService::DrawGptIcon(m_d2d, D2D1::RectF(cx2 - innerIc * 0.5f, cy - innerIc * 0.5f, cx2 + innerIc * 0.5f, cy + innerIc * 0.5f));
-
-            lx += pillW + 6.0f;
-        } else {
-        wchar_t gemBuf[16] = L"--";
-        wchar_t gptBuf[16] = L"--";
-        if (ai.gemini.available && gemPct >= 0) {
-            swprintf_s(gemBuf, L"%d%%", gemPct);
-        }
-        if (ai.gpt.available && gptPct >= 0) {
-            swprintf_s(gptBuf, L"%d%%", gptPct);
-        }
-
-        auto measureChipTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
-            if (!txt || !fmt || !D2DRenderer::WriteFactory()) return 22.0f;
-            ComPtr<IDWriteTextLayout> tl;
-            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
-                    txt, static_cast<UINT32>(wcslen(txt)), fmt, 80.0f, 36.0f, &tl)) && tl) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
-                    return std::ceil(tm.widthIncludingTrailingWhitespace);
-                }
-            }
-            return 22.0f;
-        };
-
-        float gemTextW = measureChipTextW(gemBuf, m_d2d.FontSmall());
-        float gptTextW = measureChipTextW(gptBuf, m_d2d.FontSmall());
-        float icSz = std::min(14.0f, h - 18.0f);
-        if (icSz < 11.0f) icSz = 11.0f;
-        float pillW = 8.0f + icSz + 4.0f + gemTextW + 10.0f + icSz + 4.0f + gptTextW + 8.0f;
-        m_aiLimitsRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
-
-        float t = m_animAiLimits;
-        bool aiPopOpen = AiLimitsPopup::Instance().IsVisible();
-        ScopedHoverTransform tx(rt, m_aiLimitsRect, t, 1.03f, 1.5f);
-        if (aiPopOpen) {
-            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, Theme::BgHover);
-        } else if (t > 0.001f) {
-            m_d2d.FillRoundRect(m_aiLimitsRect, 7.0f, WithAlpha(Theme::BgHover, t));
-        }
-
-        float curX = m_aiLimitsRect.left + 8.0f;
-        float icTop = (m_aiLimitsRect.top + m_aiLimitsRect.bottom - icSz) * 0.5f;
-        D2D1_RECT_F gemIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
-        AiLimitsService::DrawGeminiIcon(m_d2d, gemIcR);
-        curX = gemIcR.right + 4.0f;
-
-        D2D1_COLOR_F gemCol = (ai.gemini.available && gemPct >= 0) ? AiLimitsService::ColorForRemainingPct(gemPct) : Theme::TextMuted;
-        m_d2d.DrawTextStr(gemBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gemTextW + 2.0f, m_aiLimitsRect.bottom),
-                          m_d2d.FontSmall(), gemCol, DWRITE_TEXT_ALIGNMENT_LEADING);
-        curX += gemTextW + 5.0f;
-
-        // Subtle vertical separator
-        m_d2d.DrawLine(curX, m_aiLimitsRect.top + 8.0f, curX, m_aiLimitsRect.bottom - 8.0f, Theme::BorderSubtle, 1.0f);
-        curX += 5.0f;
-
-        D2D1_RECT_F gptIcR = D2D1::RectF(curX, icTop, curX + icSz, icTop + icSz);
-        AiLimitsService::DrawGptIcon(m_d2d, gptIcR);
-        curX = gptIcR.right + 4.0f;
-
-        D2D1_COLOR_F gptCol = (ai.gpt.available && gptPct >= 0) ? AiLimitsService::ColorForRemainingPct(gptPct) : Theme::TextMuted;
-        m_d2d.DrawTextStr(gptBuf, D2D1::RectF(curX, m_aiLimitsRect.top, curX + gptTextW + 2.0f, m_aiLimitsRect.bottom),
-                          m_d2d.FontSmall(), gptCol, DWRITE_TEXT_ALIGNMENT_LEADING);
-
-        lx += pillW + 6.0f;
-        }
-    }
-
-    // Active Media (Now Playing) widget on bottom-left
-    if (cfg.taskbarShowMedia && (m_mediaInfo.hasMedia || !cfg.taskbarMediaHideWhenIdle)) {
-        std::wstring mediaText;
-        if (m_mediaInfo.hasMedia && !m_mediaInfo.title.empty()) {
-            mediaText = m_mediaInfo.title;
-            if (cfg.taskbarMediaShowArtist && !m_mediaInfo.artist.empty()) {
-                std::wstring lowT = m_mediaInfo.title;
-                std::wstring lowA = m_mediaInfo.artist;
-                for (auto& c : lowT) c = static_cast<wchar_t>(towlower(c));
-                for (auto& c : lowA) c = static_cast<wchar_t>(towlower(c));
-                if (lowT.find(lowA) == std::wstring::npos) {
-                    mediaText += L" - " + m_mediaInfo.artist;
-                }
-            }
-        } else {
-            mediaText = Loc(L"No Active Media", L"Aktif Parça Yok");
-        }
-
-        float textW = 64.0f;
-        if (D2DRenderer::WriteFactory() && m_d2d.FontSmall()) {
-            ComPtr<IDWriteTextLayout> tl;
-            if (SUCCEEDED(D2DRenderer::WriteFactory()->CreateTextLayout(
-                    mediaText.c_str(), static_cast<UINT32>(mediaText.size()), m_d2d.FontSmall(), 400.0f, 36.0f, &tl)) && tl) {
-                DWRITE_TEXT_METRICS tm{};
-                if (SUCCEEDED(tl->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
-                    textW = std::ceil(tm.widthIncludingTrailingWhitespace);
-                }
-            }
-        }
-
-        float pillH = std::min(h - 6.0f, 30.0f);
-        float pillY = (h - pillH) * 0.5f;
-        float artSz = std::min(20.0f, pillH - 6.0f);
-        float maxPillW = static_cast<float>(std::clamp(cfg.taskbarMediaMaxWidth, 110, 340));
-        float desiredW = 8.0f + artSz + 6.0f + textW + 10.0f;
-        float pillW = std::clamp(desiredW, 96.0f, maxPillW);
-        m_mediaRect = D2D1::RectF(lx, pillY, lx + pillW, pillY + pillH);
-
-        float t = m_animMedia;
-        bool mediaPopOpen = MediaPopup::Instance().IsVisible();
-        ScopedHoverTransform tx(rt, m_mediaRect, t, 1.03f, 1.5f);
-        if (mediaPopOpen) {
-            m_d2d.FillRoundRect(m_mediaRect, 7.0f, Theme::BgHover);
-        } else if (t > 0.001f) {
-            m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgHover, t));
-        } else if (m_mediaInfo.hasMedia) {
-            m_d2d.FillRoundRect(m_mediaRect, 7.0f, WithAlpha(Theme::BgSurface, 0.7f));
-        }
-
-        D2D1_RECT_F artR = D2D1::RectF(
-            m_mediaRect.left + 6.0f,
-            (m_mediaRect.top + m_mediaRect.bottom - artSz) * 0.5f,
-            m_mediaRect.left + 6.0f + artSz,
-            (m_mediaRect.top + m_mediaRect.bottom + artSz) * 0.5f);
-
-        bool drewCover = false;
-        if (cfg.taskbarMediaShowArt && m_mediaInfo.hasMedia) {
-            EnsureMediaCoverBitmap();
-            if (m_mediaCoverBmp) {
-                D2D1_SIZE_F bmpSz = m_mediaCoverBmp->GetSize();
-                if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
-                    float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
-                    float dw = bmpSz.width * sc;
-                    float dh = bmpSz.height * sc;
-                    float ox = artR.left + (artSz - dw) * 0.5f;
-                    float oy = artR.top + (artSz - dh) * 0.5f;
-                    ComPtr<ID2D1BitmapBrush> bmpBrush;
-                    D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
-                        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                    if (SUCCEEDED(rt->CreateBitmapBrush(m_mediaCoverBmp.Get(), bp, &bmpBrush)) && bmpBrush) {
-                        bmpBrush->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(ox, oy));
-                        rt->FillRoundedRectangle(D2D1::RoundedRect(artR, 4.0f, 4.0f), bmpBrush.Get());
-                        drewCover = true;
-                    }
-                }
-            }
-        }
-        if (!drewCover) {
-            D2D1_COLOR_F iconCol = (m_mediaInfo.hasMedia && m_mediaInfo.isPlaying)
-                ? Theme::AccentHover
-                : (m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted);
-            m_d2d.DrawTextStr(L"\uE8D6", artR, m_d2d.FontIcon(), iconCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-
-        D2D1_RECT_F txtR = D2D1::RectF(artR.right + 6.0f, m_mediaRect.top, m_mediaRect.right - 8.0f, m_mediaRect.bottom);
-        D2D1_COLOR_F txtCol = m_mediaInfo.hasMedia ? Theme::TextPrimary : Theme::TextMuted;
-        m_d2d.DrawTextStr(mediaText, txtR, m_d2d.FontSmall(), txtCol, DWRITE_TEXT_ALIGNMENT_LEADING);
-
-        lx += pillW + 6.0f;
-    }
-
-    // Connected Device Batteries widget (if positioned on Left)
-    if (cfg.taskbarShowBattery && cfg.taskbarBatteryPosition == 0) {
-        DrawBatteryWidget(lx, false, h);
-    }
-
-    // Speed Test widget (if positioned on Left)
-    if (cfg.taskbarShowSpeedTest && cfg.taskbarSpeedTestPosition == 0) {
-        DrawSpeedTestWidget(lx, false, h);
-    }
-
-    // Recycle Bin widget (Left, after Widgets)
-    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 3) {
-        DrawRecycleBinWidget(lx, false, h);
-    }
-
-    // 2. RIGHT ZONE (Clock on far right, Gray Tray Icons to the left of Clock)
-    float rx = sz.width - 10.0f;
-
-    // Recycle Bin widget (Far Right, at right edge)
-    if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 1) {
-        DrawRecycleBinWidget(rx, true, h);
-    }
+    m_statsRect = D2D1::RectF(0, 0, 0, 0);
+    m_drivesRect = D2D1::RectF(0, 0, 0, 0);
     m_clockRect = D2D1::RectF(0, 0, 0, 0);
     m_notifBadgeRect = D2D1::RectF(0, 0, 0, 0);
-    int unread = cfg.notificationsEnabled ? NotificationManager::Instance().GetUnreadCount() : 0;
-    bool showBadge = cfg.taskbarShowNotifBadge && unread > 0;
-
-    if (cfg.taskbarShowClock) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        wchar_t timeBuf[16], dateBuf[16];
-        swprintf_s(timeBuf, L"%02u:%02u", st.wHour, st.wMinute);
-        swprintf_s(dateBuf, L"%02u.%02u.%04u", st.wDay, st.wMonth, st.wYear);
-
-        auto measureTextW = [](const wchar_t* txt, IDWriteTextFormat* fmt) -> float {
-            if (!txt || !fmt || !D2DRenderer::WriteFactory()) return 0.0f;
-            ComPtr<IDWriteTextLayout> layout;
-            UINT32 len = static_cast<UINT32>(wcslen(txt));
-            if (FAILED(D2DRenderer::WriteFactory()->CreateTextLayout(txt, len, fmt, 200.0f, 40.0f, &layout)) || !layout) {
-                return 0.0f;
-            }
-            DWRITE_TEXT_METRICS tm{};
-            if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
-            return tm.widthIncludingTrailingWhitespace;
-        };
-
-        float textW = std::max(measureTextW(timeBuf, m_d2d.FontHeading()),
-                               measureTextW(dateBuf, m_d2d.FontSmall()));
-        float badgeExtra = showBadge ? 22.0f : 0.0f;
-        float clockW = (textW > 1.0f ? std::ceil(textW) : 56.0f) + 12.0f + badgeExtra;
-        m_clockRect = D2D1::RectF(rx - clockW, 4.0f, rx, h - 4.0f);
-        {
-            float t = m_animClock;
-            ScopedHoverTransform tx(rt, m_clockRect, t, 1.03f, 1.5f);
-            if (t > 0.001f) m_d2d.FillRoundRect(m_clockRect, 7.0f, WithAlpha(Theme::BgHover, t));
-
-            m_d2d.DrawTextStr(timeBuf, D2D1::RectF(m_clockRect.left, m_clockRect.top + 1.0f, m_clockRect.right - 6.0f, h * 0.52f),
-                              m_d2d.FontHeading(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_TRAILING);
-            m_d2d.DrawTextStr(dateBuf, D2D1::RectF(m_clockRect.left, h * 0.48f, m_clockRect.right - 6.0f, m_clockRect.bottom - 1.0f),
-                              m_d2d.FontSmall(), Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_TRAILING);
-
-            if (showBadge) {
-                std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
-                D2D1_RECT_F badgeR = D2D1::RectF(m_clockRect.left + 4.0f, m_clockRect.top + 4.0f,
-                                                 m_clockRect.left + 22.0f, m_clockRect.top + 20.0f);
-                m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
-                m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
-                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            }
-        }
-        rx -= (clockW + 4.0f);
-    } else if (showBadge) {
-        std::wstring badgeTxt = unread > 9 ? L"9+" : std::to_wstring(unread);
-        float bw = 26.0f;
-        m_notifBadgeRect = D2D1::RectF(rx - bw, (h - 26.0f) * 0.5f, rx, (h + 26.0f) * 0.5f);
-        {
-            float t = m_animNotifBadge;
-            ScopedHoverTransform tx(rt, m_notifBadgeRect, t, 1.08f, 2.0f);
-            if (t > 0.001f) m_d2d.FillRoundRect(m_notifBadgeRect, 6.0f, WithAlpha(Theme::BgHover, t));
-            D2D1_RECT_F badgeR = D2D1::RectF(m_notifBadgeRect.left + 4.0f, m_notifBadgeRect.top + 5.0f,
-                                             m_notifBadgeRect.right - 4.0f, m_notifBadgeRect.bottom - 5.0f);
-            m_d2d.FillRoundRect(badgeR, 8.0f, Theme::Accent);
-            m_d2d.DrawTextStr(badgeTxt, badgeR, m_d2d.FontSmall(), Theme::AccentText,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        }
-        rx -= (bw + 4.0f);
-    }
-
-    for (int i = 0; i < 3; ++i) m_trayBtns[i] = D2D1::RectF(0, 0, 0, 0);
     m_chevronRect = D2D1::RectF(0, 0, 0, 0);
-    {
-        // Individual status/tray icons: [0]=Volume, [1]=Display (merged Brightness+Monitor), [2]=Settings
-        bool trayVisible[3] = {
-            cfg.taskbarShowVolume,
-            cfg.taskbarShowDisplay,
-            cfg.taskbarShowSettings
-        };
-        const bool isHeadphone =
-            m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headphones ||
-            m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset;
-        const wchar_t* volGlyph = L"\uE767";
-        if (isHeadphone) {
-            volGlyph = (m_cachedAudioDeviceType == SystemMedia::AudioDeviceType::Headset)
-                ? L"\uE95B"
-                : L"\uE7F6";
-        } else if (m_cachedMuted || m_cachedVolPct <= 0) {
-            volGlyph = L"\uE74F";
-        } else if (m_cachedVolPct < 33) {
-            volGlyph = L"\uE993";
-        } else if (m_cachedVolPct < 66) {
-            volGlyph = L"\uE994";
-        }
 
-        bool anyStatusBtn = false;
-        for (int i = 2; i >= 0; --i) {
-            if (!trayVisible[i]) continue;
-            anyStatusBtn = true;
-            float tw = 30.0f;
-            m_trayBtns[i] = D2D1::RectF(rx - tw, (h - 30.0f) * 0.5f, rx, (h + 30.0f) * 0.5f);
-            float t = m_animTrayBtn[i];
-            ScopedHoverTransform tx(rt, m_trayBtns[i], t, 1.08f, 2.0f);
-            if (t > 0.001f) m_d2d.FillRoundRect(m_trayBtns[i], 6.0f, WithAlpha(Theme::BgHover, t));
-
-            if (i == 0) {
-                D2D1_COLOR_F col = m_cachedMuted ? Theme::Danger
-                                                 : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
-                m_d2d.DrawTextStr(volGlyph, m_trayBtns[i], m_d2d.FontIcon(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
-                if (isHeadphone && (m_cachedMuted || m_cachedVolPct <= 0)) {
-                    float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
-                    float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
-                    D2D1_COLOR_F slashCol = m_cachedMuted ? Theme::Danger : Theme::TextMuted;
-                    rt->DrawLine(D2D1::Point2F(cx - 6.5f, cy + 6.5f),
-                                 D2D1::Point2F(cx + 6.5f, cy - 6.5f),
-                                 m_d2d.Brush(slashCol), 1.6f);
-                }
-            } else if (i == 1) {
-                // Merged Monitor + Brightness icon: color brightness + mini brightness bar inside the monitor screen
-                float bf = static_cast<float>(std::clamp(m_cachedBriPct, 0, 100)) / 100.0f;
-                D2D1_COLOR_F baseCol = Theme::TextSecondary;
-                if (bf >= 0.7f) baseCol = Theme::TextPrimary;
-                else if (bf <= 0.1f) baseCol = Theme::TextMuted;
-                D2D1_COLOR_F monCol = LerpColor(baseCol, Theme::TextPrimary, t);
-
-                m_d2d.DrawTextStr(L"\uE7F4", m_trayBtns[i], m_d2d.FontIcon(), monCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-                // Crisp brightness level bar inside monitor screen area
-                float cx = (m_trayBtns[i].left + m_trayBtns[i].right) * 0.5f;
-                float cy = (m_trayBtns[i].top + m_trayBtns[i].bottom) * 0.5f;
-                float barW = 10.0f;
-                float barL = cx - barW * 0.5f;
-                float barT = cy - 2.5f;
-                float barB = cy + 0.5f;
-                m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + barW, barB), 1.0f, Theme::BgSelected);
-                if (bf > 0.01f) {
-                    float fillW = std::max(2.0f, barW * bf);
-                    D2D1_COLOR_F fillCol = (bf >= 0.7f) ? Theme::AccentHover : Theme::TextSecondary;
-                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fillW, barB), 1.0f, fillCol);
-                }
-            } else {
-                m_d2d.DrawTextStr(L"\uE713", m_trayBtns[i], m_d2d.FontIcon(),
-                                  LerpColor(Theme::TextSecondary, Theme::TextPrimary, t),
-                                  DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
-            rx -= (tw + 3.0f);
-        }
-
-        // Recycle Bin icon button (Right - Tray area, default position 0)
-        if (cfg.taskbarShowRecycleBin && cfg.taskbarRecycleBinPosition == 0) {
-            anyStatusBtn = true;
-            DrawRecycleBinWidget(rx, true, h);
-        }
-
-        if (cfg.taskbarShowTrayIcons) {
-            if (anyStatusBtn) {
-                rx -= 4.0f;
-                m_d2d.DrawLine(rx, 10.0f, rx, h - 10.0f, Theme::BorderSubtle, 1.0f);
-                rx -= 6.0f;
-            }
-
-        // Show promoted (pinned) Windows System Tray icons directly on the taskbar
-        std::vector<int> promotedIndices;
-        for (int i = 0; i < static_cast<int>(m_trayApps.size()); ++i) {
-            m_trayApps[i].rect = D2D1::RectF(0, 0, 0, 0);
-            if (m_trayApps[i].isPromoted && static_cast<int>(promotedIndices.size()) < 12) {
-                promotedIndices.push_back(i);
-            }
-        }
-
-        std::wstring draggedTbKey = (m_dragActive && !m_dragFromOverflow) ? MakeTrayAppKey(m_dragApp) : L"";
-        for (int idxPos = static_cast<int>(promotedIndices.size()) - 1; idxPos >= 0; --idxPos) {
-            int i = promotedIndices[idxPos];
-            float bw = 28.0f;
-            m_trayApps[i].rect = D2D1::RectF(rx - bw, (h - 28.0f) * 0.5f, rx, (h + 28.0f) * 0.5f);
-            std::wstring trayKey = MakeTrayAppKey(m_trayApps[i]);
-            bool isDraggedSrc = !draggedTbKey.empty() && trayKey == draggedTbKey;
-            float t = 0.0f;
-            if (!m_dragActive) {
-                auto it = m_animTrayAppHover.find(trayKey);
-                if (it != m_animTrayAppHover.end()) t = it->second;
-            }
-            ScopedHoverTransform tx(rt, m_trayApps[i].rect, t, 1.08f, 2.0f);
-            if (t > 0.001f) {
-                m_d2d.FillRoundRect(m_trayApps[i].rect, 6.0f, WithAlpha(Theme::BgHover, t));
-            }
-            if (ID2D1Bitmap* bmp = GetOrCreateIconBitmap(m_trayApps[i].hIcon)) {
-                D2D1_RECT_F icR = D2D1::RectF(m_trayApps[i].rect.left + 5.0f, m_trayApps[i].rect.top + 5.0f,
-                                              m_trayApps[i].rect.right - 5.0f, m_trayApps[i].rect.bottom - 5.0f);
-                ScopedHoverTransform icTx(rt, icR, t, 1.06f, 0.8f);
-                rt->DrawBitmap(bmp, icR, isDraggedSrc ? 0.35f : 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            }
-            rx -= (bw + 3.0f);
-        }
-
-        // Visual drop-target slot when dragging an icon from the overflow menu onto the taskbar
-        if (m_dragActive && m_dragFromOverflow && m_dragOverTaskbar) {
-            float bw = 28.0f;
-            D2D1_RECT_F slotR = D2D1::RectF(rx - bw, (h - 28.0f) * 0.5f, rx, (h + 28.0f) * 0.5f);
-            m_d2d.FillRoundRect(slotR, 6.0f, Theme::AccentSoft);
-            m_d2d.StrokeRoundRect(slotR, 6.0f, Theme::BorderAccent, 1.5f);
-            rx -= (bw + 3.0f);
-        }
-
-        // Overflow chevron (^) button to view unpromoted System Tray icons in an icon-only grid
-        float chevW = 26.0f;
-        m_chevronRect = D2D1::RectF(rx - chevW, (h - 28.0f) * 0.5f, rx, (h + 28.0f) * 0.5f);
-        bool chevDropHighlight = m_dragActive && !m_dragFromOverflow && m_dragOverOverflow;
-        {
-            float t = m_animChevron;
-            bool ovVis = IsOverflowVisible();
-            ScopedHoverTransform tx(rt, m_chevronRect, t, 1.08f, 2.0f);
-            if (chevDropHighlight) {
-                m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::AccentSoft);
-                m_d2d.StrokeRoundRect(m_chevronRect, 6.0f, Theme::BorderAccent, 1.4f);
-            } else if (ovVis) {
-                m_d2d.FillRoundRect(m_chevronRect, 6.0f, Theme::BgHover);
-            } else if (t > 0.001f) {
-                m_d2d.FillRoundRect(m_chevronRect, 6.0f, WithAlpha(Theme::BgHover, t));
-            }
-            D2D1_COLOR_F chevCol = (chevDropHighlight || ovVis)
-                ? Theme::TextPrimary
-                : LerpColor(Theme::TextSecondary, Theme::TextPrimary, t);
-            m_d2d.DrawTextStr(L"\uE70E", m_chevronRect, m_d2d.FontIcon(), chevCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-        rx -= (chevW + 6.0f);
-        }
+    // 1. LEFT ZONE (drawn Left -> Right in user-defined order)
+    float lx = 10.0f;
+    float sideAppsBudget = std::max(160.0f, sz.width * 0.45f);
+    for (const auto& id : cfg.taskbarLeftItems) {
+        DrawTaskbarElement(id, lx, false, h, btnSz, iconSz, sideAppsBudget);
     }
 
-    // 2B. RESOURCE USAGE INDICATORS (CPU / RAM / GPU / NET)
-    m_statsRect = D2D1::RectF(0, 0, 0, 0);
-    if (cfg.taskbarShowCpu || cfg.taskbarShowRam || cfg.taskbarShowGpu || cfg.taskbarShowNet) {
-        auto usageColor = [](int pct) -> D2D1_COLOR_F {
-            if (pct >= 85) return Theme::Danger;
-            if (pct >= 60) return Theme::Warning;
-            return Theme::TextPrimary;
-        };
-        auto fmtRate = [](double bps) -> std::wstring {
-            wchar_t buf[32];
-            double kbps = (bps > 0.0) ? (bps / 1024.0) : 0.0;
-            swprintf_s(buf, L"%.0f KB", kbps);
-            return buf;
-        };
-
-        struct StatChip {
-            std::wstring text;
-            D2D1_COLOR_F color;
-            float width;
-        };
-        std::vector<StatChip> chips;
-        if (cfg.taskbarShowCpu) {
-            chips.push_back({L"CPU " + std::to_wstring(m_stats.cpuPct) + L"%", usageColor(m_stats.cpuPct), 60.0f});
-        }
-        if (cfg.taskbarShowRam) {
-            chips.push_back({L"RAM " + std::to_wstring(m_stats.ramPct) + L"%", usageColor(m_stats.ramPct), 64.0f});
-        }
-        if (cfg.taskbarShowGpu) {
-            chips.push_back({L"GPU " + std::to_wstring(m_stats.gpuPct) + L"%", usageColor(m_stats.gpuPct), 60.0f});
-        }
-        if (cfg.taskbarShowNet) {
-            std::wstring netStr = L"↓" + fmtRate(m_stats.netDownBps) + L" ↑" + fmtRate(m_stats.netUpBps);
-            float netW = std::max(108.0f, static_cast<float>(netStr.size()) * 7.2f + 12.0f);
-            chips.push_back({netStr, Theme::CodeColor, netW});
-        }
-
-        if (!chips.empty()) {
-            float totalChipsW = 8.0f; // inner padding
-            for (size_t i = 0; i < chips.size(); ++i) {
-                totalChipsW += chips[i].width + (i + 1 < chips.size() ? 4.0f : 0.0f);
-            }
-            float pillH = std::min(h - 10.0f, 26.0f);
-            float pillY = (h - pillH) * 0.5f;
-            m_statsRect = D2D1::RectF(rx - totalChipsW, pillY, rx, pillY + pillH);
-            {
-                float t = m_animStats;
-                ScopedHoverTransform tx(rt, m_statsRect, t, 1.03f, 1.5f);
-                m_d2d.FillRoundRect(m_statsRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t));
-                m_d2d.StrokeRoundRect(m_statsRect, 6.0f, Theme::BorderSubtle, 1.0f);
-
-                float sx = m_statsRect.left + 4.0f;
-                for (const auto& c : chips) {
-                    D2D1_RECT_F cr = D2D1::RectF(sx, m_statsRect.top, sx + c.width, m_statsRect.bottom);
-                    m_d2d.DrawTextStr(c.text, cr, m_d2d.FontSmall(), c.color, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    sx += c.width + 4.0f;
-                }
-            }
-            rx -= (totalChipsW + 8.0f);
-        }
-    }
-
-    // 2C. DRIVES & REMAINING SPACE WIDGET
-    m_drivesRect = D2D1::RectF(0, 0, 0, 0);
-    for (auto& d : m_drives) d.rect = D2D1::RectF(0, 0, 0, 0);
-    if (cfg.taskbarShowDrives && !m_drives.empty()) {
-        auto fmtFreeCompact = [](uint64_t bytes) -> std::wstring {
-            constexpr double kGB = 1024.0 * 1024.0 * 1024.0;
-            constexpr double kTB = kGB * 1024.0;
-            constexpr double kMB = 1024.0 * 1024.0;
-            wchar_t buf[32];
-            if (bytes >= static_cast<uint64_t>(kTB)) {
-                swprintf_s(buf, L"%.1f TB", static_cast<double>(bytes) / kTB);
-            } else if (bytes >= static_cast<uint64_t>(kGB * 100.0)) {
-                swprintf_s(buf, L"%.0f GB", static_cast<double>(bytes) / kGB);
-            } else if (bytes >= static_cast<uint64_t>(kGB)) {
-                swprintf_s(buf, L"%.1f GB", static_cast<double>(bytes) / kGB);
-            } else {
-                swprintf_s(buf, L"%.0f MB", static_cast<double>(bytes) / kMB);
-            }
-            return buf;
-        };
-
-        struct DriveRenderItem {
-            size_t idx;
-            std::wstring text;
-            float width;
-        };
-        std::vector<DriveRenderItem> items;
-        items.reserve(m_drives.size());
-        float totalDrivesW = 8.0f;
-        for (size_t i = 0; i < m_drives.size() && i < 6; ++i) {
-            std::wstring txt = std::wstring(1, m_drives[i].letter) + L": " + fmtFreeCompact(m_drives[i].freeBytes);
-            float cw = std::max(58.0f, static_cast<float>(txt.size()) * 6.8f + 12.0f);
-            items.push_back({i, std::move(txt), cw});
-            totalDrivesW += cw + (i > 0 ? 4.0f : 0.0f);
-        }
-
-        if (!items.empty()) {
-            float pillH = std::min(h - 10.0f, 26.0f);
-            float pillY = (h - pillH) * 0.5f;
-            m_drivesRect = D2D1::RectF(rx - totalDrivesW, pillY, rx, pillY + pillH);
-            {
-                float t = m_animDrives;
-                ScopedHoverTransform tx(rt, m_drivesRect, t, 1.02f, 1.2f);
-                m_d2d.FillRoundRect(m_drivesRect, 6.0f, LerpColor(Theme::BgSurface, Theme::BgHover, t * 0.55f));
-                m_d2d.StrokeRoundRect(m_drivesRect, 6.0f, Theme::BorderSubtle, 1.0f);
-
-                float dx = m_drivesRect.left + 4.0f;
-                for (const auto& item : items) {
-                    auto& drv = m_drives[item.idx];
-                    D2D1_RECT_F cr = D2D1::RectF(dx, m_drivesRect.top, dx + item.width, m_drivesRect.bottom);
-                    drv.rect = cr;
-
-                    bool isHov = (m_hoverDriveIdx == static_cast<int>(item.idx));
-                    if (isHov) {
-                        D2D1_RECT_F hr = D2D1::RectF(cr.left + 1.0f, cr.top + 2.0f, cr.right - 1.0f, cr.bottom - 2.0f);
-                        m_d2d.FillRoundRect(hr, 4.0f, Theme::BgHover);
-                    }
-
-                    D2D1_COLOR_F col = Theme::TextPrimary;
-                    D2D1_COLOR_F barCol = Theme::Accent;
-                    if (drv.usedPct >= 90) {
-                        col = Theme::Danger;
-                        barCol = Theme::Danger;
-                    } else if (drv.usedPct >= 80) {
-                        col = Theme::Warning;
-                        barCol = Theme::Warning;
-                    }
-
-                    D2D1_RECT_F textR = D2D1::RectF(cr.left, cr.top - 1.5f, cr.right, cr.bottom - 3.0f);
-                    m_d2d.DrawTextStr(item.text, textR, m_d2d.FontSmall(), col, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-                    // Subtle usage bar under each drive chip
-                    float barL = cr.left + 6.0f;
-                    float barR = cr.right - 6.0f;
-                    float barW = std::max(4.0f, barR - barL);
-                    float barT = cr.bottom - 4.0f;
-                    float barB = barT + 2.0f;
-                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barR, barB), 1.0f, Theme::BgSelected);
-                    float fw = std::max(2.0f, barW * (static_cast<float>(drv.usedPct) / 100.0f));
-                    m_d2d.FillRoundRect(D2D1::RectF(barL, barT, barL + fw, barB), 1.0f, barCol);
-
-                    dx += item.width + 4.0f;
-                }
-            }
-            rx -= (totalDrivesW + 8.0f);
-        }
-    }
-
-    // Connected Device Batteries widget (if positioned on Right)
-    if (cfg.taskbarShowBattery && cfg.taskbarBatteryPosition != 0) {
-        DrawBatteryWidget(rx, true, h);
-    }
-
-    // Speed Test widget (if positioned on Right)
-    if (cfg.taskbarShowSpeedTest && cfg.taskbarSpeedTestPosition != 0) {
-        DrawSpeedTestWidget(rx, true, h);
+    // 2. RIGHT ZONE (drawn Right -> Left in reverse order so item[0] is leftmost and item[last] is rightmost!)
+    float rx = sz.width - 10.0f;
+    for (auto it = cfg.taskbarRightItems.rbegin(); it != cfg.taskbarRightItems.rend(); ++it) {
+        DrawTaskbarElement(*it, rx, true, h, btnSz, iconSz, sideAppsBudget);
     }
 
     m_barWidthDip = sz.width;
     m_rightZoneStartX = rx - 6.0f;
 
-    // 3. CENTER ZONE (Running Open Applications)
-    float appsLeftX = sz.width * 0.5f;
-    float appsRightX = sz.width * 0.5f;
-    if (!m_apps.empty()) {
-        const bool useStateIndicators = cfg.taskbarStateIndicators;
-        float itemW = useStateIndicators ? (btnSz + 8.0f) : (btnSz + 4.0f);
-        float gap = useStateIndicators ? 4.0f : 6.0f;
-        float totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
-        float maxAvail = std::max(60.0f, (m_rightZoneStartX - 10.0f) - (lx + 10.0f));
-        if (totalW > maxAvail) {
-            itemW = std::max(28.0f, (maxAvail - (m_apps.size() - 1) * gap) / m_apps.size());
-            totalW = m_apps.size() * itemW + (m_apps.size() - 1) * gap;
-        }
-        float cx = std::max(lx + 10.0f, (sz.width - totalW) * 0.5f);
-        if (cx + totalW > m_rightZoneStartX - 8.0f) cx = std::max(lx + 10.0f, m_rightZoneStartX - 8.0f - totalW);
-        appsLeftX = cx;
-        appsRightX = cx + totalW;
-
-        for (int i = 0; i < static_cast<int>(m_apps.size()); ++i) {
-            auto& app = m_apps[i];
-            app.rect = D2D1::RectF(cx, btnY, cx + itemW, btnY + btnSz);
-
-            float t = 0.0f;
-            auto itAnim = m_animAppHover.find(app.hwnd);
-            if (itAnim != m_animAppHover.end()) t = itAnim->second;
-
-            {
-                ScopedHoverTransform bgTx(rt, app.rect, t, 1.05f, 1.2f);
-                if (useStateIndicators) {
-                    // Clean subtle hover/active fill without colliding with the state indicator frame
-                    if (app.isActive) {
-                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgElevated, 0.55f + 0.35f * t));
-                    } else if (t > 0.001f) {
-                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t * 0.75f));
-                    }
-                } else {
-                    if (app.isActive) {
-                        m_d2d.FillRoundRect(app.rect, 8.0f, LerpColor(Theme::BgElevated, Theme::BgHover, t * 0.45f));
-                        m_d2d.StrokeRoundRect(app.rect, 8.0f, Theme::BorderSubtle, 1.0f);
-                    } else if (t > 0.001f) {
-                        m_d2d.FillRoundRect(app.rect, 8.0f, WithAlpha(Theme::BgHover, t));
-                    }
-                }
-
-                // Draw real app icon bitmap (or crisp fallback glyph) with extra subtle lift & scale
-                ID2D1Bitmap* bmp = GetOrCreateIconBitmap(app.hIcon);
-                float drawIc = useStateIndicators
-                    ? std::min(iconSz, std::max(14.0f, btnSz - 10.0f))
-                    : std::min(iconSz, btnSz - 8.0f);
-                float iconOffsetY = useStateIndicators ? 0.0f : -1.0f;
-                D2D1_RECT_F icR = D2D1::RectF(
-                    (app.rect.left + app.rect.right - drawIc) * 0.5f,
-                    (app.rect.top + app.rect.bottom - drawIc) * 0.5f + iconOffsetY,
-                    (app.rect.left + app.rect.right + drawIc) * 0.5f,
-                    (app.rect.top + app.rect.bottom + drawIc) * 0.5f + iconOffsetY);
-
-                ScopedHoverTransform icTx(rt, icR, t, 1.08f, 1.3f);
-                float iconOpacity = (useStateIndicators && app.windowState == AppWindowState::OffScreen) ? 0.55f : 1.0f;
-                if (bmp) {
-                    rt->DrawBitmap(bmp, icR, iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                } else {
-                    m_d2d.DrawTextStr(L"\uE737", app.rect, m_d2d.FontIcon(),
-                                      WithAlpha(Theme::TextPrimary, iconOpacity), DWRITE_TEXT_ALIGNMENT_CENTER);
-                }
-
-                if (useStateIndicators) {
-                    DrawAppStateIndicator(rt, app, t);
-                }
-            }
-
-            if (!useStateIndicators) {
-                // Classic active / open indicator pill at bottom
-                float pillW = app.isActive ? 16.0f : (6.0f + 4.0f * t);
-                float px = (app.rect.left + app.rect.right - pillW) * 0.5f;
-                m_d2d.FillRoundRect(D2D1::RectF(px, h - 4.0f, px + pillW, h - 1.5f), 1.2f,
-                                    app.isActive ? Theme::AccentHover : LerpColor(Theme::TextMuted, Theme::AccentHover, t * 0.6f));
-            }
-
-            cx += itemW + gap;
-        }
+    // 3. CENTER ZONE (measured & centered horizontally between Left and Right zones)
+    float centerLeftBound = lx + 8.0f;
+    float centerRightBound = m_rightZoneStartX - 8.0f;
+    float centerAvail = std::max(60.0f, centerRightBound - centerLeftBound);
+    float nonAppsCenterW = 0.0f;
+    bool hasAppsInCenter = false;
+    for (const auto& id : cfg.taskbarCenterItems) {
+        if (id == L"apps") hasAppsInCenter = true;
+        else nonAppsCenterW += MeasureTaskbarElementWidth(id, h, btnSz, centerAvail);
     }
+    float centerAppsBudget = std::max(60.0f, centerAvail - nonAppsCenterW);
+    float totalCenterW = nonAppsCenterW + (hasAppsInCenter ? MeasureTaskbarElementWidth(L"apps", h, btnSz, centerAppsBudget) : 0.0f);
+    float cx = std::max(centerLeftBound, (sz.width - totalCenterW) * 0.5f);
+    if (cx + totalCenterW > centerRightBound) cx = std::max(centerLeftBound, centerRightBound - totalCenterW);
+    float centerStartX = cx;
+    for (const auto& id : cfg.taskbarCenterItems) {
+        DrawTaskbarElement(id, cx, false, h, btnSz, iconSz, centerAppsBudget);
+    }
+    float centerEndX = cx;
 
-    // Compute intuitive left/right zone boundaries without overlapping centered app icons
-    if (!m_apps.empty()) {
-        m_leftZoneEndX = std::max(lx + 6.0f, std::min(appsLeftX - 6.0f, sz.width * 0.22f));
+    // Compute intuitive left/right zone boundaries without overlapping centered elements
+    if (totalCenterW > 1.0f) {
+        m_leftZoneEndX = std::max(lx + 6.0f, std::min(centerStartX - 6.0f, sz.width * 0.22f));
         if (m_rightZoneStartX > sz.width * 0.82f) {
-            m_rightZoneStartX = std::min(m_rightZoneStartX, std::max(appsRightX + 6.0f, sz.width * 0.82f));
+            m_rightZoneStartX = std::min(m_rightZoneStartX, std::max(centerEndX + 6.0f, sz.width * 0.82f));
         }
     } else {
         m_leftZoneEndX = std::max(lx + 6.0f, sz.width * 0.22f);
@@ -5387,9 +5461,63 @@ void CustomTaskbar::ShowClockContextMenu(POINT screenPt) {
 }
 
 void CustomTaskbar::ShowEmptyAreaContextMenu(POINT screenPt) {
+    const auto& cfg = AppConfig::Instance();
     std::vector<DarkMenuItem> items;
     items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
                      []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
+
+    // Quick Widgets On/Off submenu
+    {
+        auto makeWidgetToggle = [](const wchar_t* label, bool on, std::function<void()> toggleFn) -> DarkMenuItem {
+            DarkMenuItem mi;
+            mi.label = label;
+            mi.isToggle = true;
+            mi.isChecked = on;
+            mi.action = std::move(toggleFn);
+            return mi;
+        };
+        DarkMenuItem widSub;
+        widSub.label = Loc(L"Taskbar Widgets", L"Görev Çubuğu Bileşenleri");
+        widSub.iconGlyph = L"\uE74C";
+        widSub.subItems = {
+            makeWidgetToggle(Loc(L"Now Playing Media", L"Aktif Medya Göstergesi"), cfg.taskbarShowMedia, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowMedia = !c.taskbarShowMedia; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Weather", L"Hava Durumu"), cfg.taskbarShowWeather, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowWeather = !c.taskbarShowWeather; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"AI Limits (Gemini & GPT)", L"AI Limitleri (Gemini & GPT)"), cfg.taskbarShowAiLimits, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowAiLimits = !c.taskbarShowAiLimits; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Device Battery", L"Cihaz Pil Göstergesi"), cfg.taskbarShowBattery, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowBattery = !c.taskbarShowBattery; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Speed Test", L"Hız Testi"), cfg.taskbarShowSpeedTest, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowSpeedTest = !c.taskbarShowSpeedTest; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Disk Drives", L"Disk Sürücüleri"), cfg.taskbarShowDrives, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowDrives = !c.taskbarShowDrives; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Recycle Bin", L"Geri Dönüşüm Kutusu"), cfg.taskbarShowRecycleBin, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowRecycleBin = !c.taskbarShowRecycleBin; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            DarkMenuItem::Separator(),
+            makeWidgetToggle(Loc(L"CPU Usage", L"CPU Kullanımı"), cfg.taskbarShowCpu, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowCpu = !c.taskbarShowCpu; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"RAM Usage", L"RAM Kullanımı"), cfg.taskbarShowRam, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowRam = !c.taskbarShowRam; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"GPU Usage", L"GPU Kullanımı"), cfg.taskbarShowGpu, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowGpu = !c.taskbarShowGpu; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+            makeWidgetToggle(Loc(L"Network Speed", L"Ağ Hızı"), cfg.taskbarShowNet, []() {
+                auto& c = AppConfig::Instance(); c.taskbarShowNet = !c.taskbarShowNet; c.Save(); CustomTaskbar::Instance().ApplyConfig();
+            }),
+        };
+        items.push_back(std::move(widSub));
+    }
+
     items.push_back({Loc(L"Monitor Layout...", L"Monitör Düzeni..."), L"", L"\uE7F4", false, false, false, true,
                      [screenPt]() { MonitorSwitcher::ShowQuickMenu(screenPt); }});
     items.push_back({Loc(L"Task Manager", L"Görev Yöneticisi"), L"", L"\uE9D9", false, false, false, true,
@@ -5854,6 +5982,18 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         items.push_back({Loc(L"Refresh Weather", L"Hava Durumunu Yenile"), L"", L"\uE72C", false, false, false, true,
                          []() { WeatherService::Instance().RefreshAsync(true); }});
         items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"weather");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"weather", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"weather", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"weather", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide Weather Widget", L"Hava Durumu Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
+                         []() { auto& c = AppConfig::Instance(); c.taskbarShowWeather = false; c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
@@ -5898,6 +6038,18 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
                              CustomTaskbar::Instance().RefreshTheme();
                          }});
         items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"ai_limits");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"ai_limits", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"ai_limits", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"ai_limits", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide AI Limits Widget", L"AI Limitleri Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
+                         []() { auto& c = AppConfig::Instance(); c.taskbarShowAiLimits = false; c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
@@ -5921,6 +6073,18 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         items.push_back({Loc(L"Next Track", L"Sonraki Parça"), L"", L"\uE893", false, false, false, true,
                          []() { SystemMedia::MediaNextTrack(); }});
         items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"media");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"media", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"media", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"media", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide Media Widget", L"Medya Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
+                         []() { auto& c = AppConfig::Instance(); c.taskbarShowMedia = false; c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
@@ -5944,6 +6108,18 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
             }});
         }
         items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"battery");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"battery", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"battery", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"battery", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Hide Battery Widget", L"Pil Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
+                         []() { auto& c = AppConfig::Instance(); c.taskbarShowBattery = false; c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         DarkContextMenu::Instance().Show(screenPt, std::move(items));
@@ -5965,21 +6141,15 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
                              }});
         }
         items.push_back(DarkMenuItem::Separator());
-        bool isLeft = (AppConfig::Instance().taskbarSpeedTestPosition == 0);
-        items.push_back({std::wstring(isLeft ? L"✓ " : L"   ") + Loc(L"Position: Left", L"Konum: Sol"), L"", L"\uE76B", false, false, false, true,
-                         []() {
-                             auto& cfg = AppConfig::Instance();
-                             cfg.taskbarSpeedTestPosition = 0;
-                             cfg.Save();
-                             CustomTaskbar::Instance().ApplyConfig();
-                         }});
-        items.push_back({std::wstring(!isLeft ? L"✓ " : L"   ") + Loc(L"Position: Right", L"Konum: Sağ"), L"", L"\uE76C", false, false, false, true,
-                         []() {
-                             auto& cfg = AppConfig::Instance();
-                             cfg.taskbarSpeedTestPosition = 1;
-                             cfg.Save();
-                             CustomTaskbar::Instance().ApplyConfig();
-                         }});
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"speed_test");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"speed_test", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"speed_test", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"speed_test", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Hide Speed Test Widget", L"Hız Testi Göstergesini Gizle"), L"", L"\uED1A", false, false, false, true,
                          []() {
@@ -6007,6 +6177,16 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         std::vector<DarkMenuItem> items;
         items.push_back({Loc(L"Task Manager", L"Görev Yöneticisi"), L"", L"\uE9D9", false, false, false, true,
                          []() { WinUtils::OpenWithDefaultApp(L"taskmgr.exe"); }});
+        items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"stats");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"stats", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"stats", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"stats", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
@@ -6037,15 +6217,15 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         items.push_back({Loc(L"Properties", L"Özellikler"), L"", L"\uE946", false, false, false, true,
                          [hwnd = m_hwnd]() { WinUtils::ShowRecycleBinProperties(hwnd); }});
         items.push_back(DarkMenuItem::Separator());
-        std::wstring posLbl = std::wstring(Loc(L"Position: ", L"Konum: ")) +
-                              RecycleBinPositionName(AppConfig::Instance().taskbarRecycleBinPosition);
-        items.push_back({posLbl, L"", L"\uE7C2", false, false, false, true,
-                         [this]() {
-                             auto& cfg = AppConfig::Instance();
-                             cfg.taskbarRecycleBinPosition = (cfg.taskbarRecycleBinPosition + 1) % 4;
-                             cfg.Save();
-                             InvalidateRect(m_hwnd, nullptr, FALSE);
-                         }});
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"recycle_bin");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"recycle_bin", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"recycle_bin", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"recycle_bin", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
         items.push_back({Loc(L"Choose Custom Icon File...", L"Özel İkon Dosyası Seç..."), L"", L"\uE91B", false, false, false, true,
                          [this]() {
                              std::wstring picked;
@@ -6089,6 +6269,17 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
                              RefreshDriveStats();
                              InvalidateRect(m_hwnd, nullptr, FALSE);
                          }});
+        items.push_back(DarkMenuItem::Separator());
+        {
+            int curZ = AppConfig::Instance().GetTaskbarItemZone(L"drives");
+            items.push_back({std::wstring(curZ == 0 ? L"✓ " : L"   ") + Loc(L"Zone: Left", L"Bölge: Sol"), L"", L"\uE76B", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"drives", 0); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 1 ? L"✓ " : L"   ") + Loc(L"Zone: Center", L"Bölge: Orta"), L"", L"\uE8E4", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"drives", 1); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+            items.push_back({std::wstring(curZ == 2 ? L"✓ " : L"   ") + Loc(L"Zone: Right", L"Bölge: Sağ"), L"", L"\uE76C", false, false, false, true,
+                             []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"drives", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
+        }
+        items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"), L"", L"\uED1A", false, false, false, true,
                          [this]() {
                              auto& cfg = AppConfig::Instance();

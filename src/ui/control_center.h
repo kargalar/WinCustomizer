@@ -77,6 +77,8 @@ private:
     float m_sidebarContentHeight = 520.0f;
     ScrollUI::Controller m_scroll;
     int m_tbActionZone = 1; // 0=Left, 1=Right
+    int m_tbLayoutZone = 0; // 0=Left, 1=Center, 2=Right
+    std::vector<std::wstring> m_tbLayoutItemsCache;
     std::vector<std::wstring> m_trayGroupNamesCache;
     std::vector<std::pair<std::wstring, std::wstring>> m_trayAppKeysCache;
     std::vector<std::pair<std::wstring, std::wstring>> m_batDeviceCache; // {key, defaultName}

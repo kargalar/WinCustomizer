@@ -456,7 +456,22 @@ enum ZoneId {
     Z_TB_OV_W_DEC,
     Z_TB_OV_W_INC,
     Z_TB_OV_PAD_DEC,
-    Z_TB_OV_PAD_INC
+    Z_TB_OV_PAD_INC,
+    Z_TB_WEATHER_POS,
+    Z_TB_AI_POS,
+    Z_TB_MEDIA_POS,
+    Z_TB_STATS_POS,
+    Z_TB_DRIVES_POS,
+    Z_TB_APPS_ALIGN,
+    Z_TB_WID_UP_BASE = 2500,      // 2500..2519
+    Z_TB_WID_DOWN_BASE = 2520,    // 2520..2539
+    Z_TB_LAYOUT_TAB_0 = 2540,
+    Z_TB_LAYOUT_TAB_1,
+    Z_TB_LAYOUT_TAB_2,
+    Z_TB_LAYOUT_RESET,
+    Z_TB_ITEM_MOVE_L_BASE = 2560, // 2560..2579
+    Z_TB_ITEM_MOVE_C_BASE = 2580, // 2580..2599
+    Z_TB_ITEM_MOVE_R_BASE = 2600  // 2600..2619
 };
 
 struct CtxItemMeta {
@@ -1910,19 +1925,19 @@ void ControlCenter::Paint() {
     } break;
 
     case TAB_TASKBAR:
-    // CARD 3B: Custom Dark Taskbar
+    // CARD 3B: Custom Dark Taskbar — Appearance
     {
-        float cardH = 764.0f;
+        float cardH = 212.0f;
         D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
         m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.taskbarEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
         m_d2d.DrawTextStr(L"\uE75B", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(Loc(L"Custom Taskbar", L"Özel Görev Çubuğu (Custom Taskbar)"),
+        m_d2d.DrawTextStr(Loc(L"Custom Taskbar — Appearance", L"Özel Görev Çubuğu — Görünüm"),
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 80.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(Loc(L"Dock/Full Bottom layout, width, color, opacity, live resource monitors, and mouse gestures", L"Dock/Tam Alt yerleşimi, genişlik, renk, opaklık, canlı kaynak göstergeleri ve fare jestleri"),
+        m_d2d.DrawTextStr(Loc(L"Size, Dock/Full Bottom layout, opacity, background color, and auto-hide", L"Boyut, Dock/Tam Alt yerleşimi, opaklık, arkaplan rengi ve otomatik gizleme"),
                           D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 80.0f, card.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -1935,7 +1950,7 @@ void ControlCenter::Paint() {
         float sy = card.top + 68.0f;
         bool en = cfg.taskbarEnabled;
 
-        // Row 1: Height +/- and Icon Size +/-
+        // Row 1: Height, Icon Size
         m_d2d.DrawTextStr(Loc(L"Height:", L"Yükseklik:"), D2D1::RectF(card.left + 20.0f, sy, card.left + 96.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
         D2D1_RECT_F hDec = D2D1::RectF(card.left + 98.0f, sy + 1.0f, card.left + 124.0f, sy + 27.0f);
         D2D1_RECT_F hInc = D2D1::RectF(card.left + 172.0f, sy + 1.0f, card.left + 198.0f, sy + 27.0f);
@@ -1943,9 +1958,9 @@ void ControlCenter::Paint() {
         m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarHeight) + L"px", D2D1::RectF(hDec.right, sy, hInc.left, sy + 28.0f), m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         m_d2d.DrawButton(hInc, L"+", false, en && m_hoverZoneId == Z_TB_H_INC, !en);
 
-        m_d2d.DrawTextStr(Loc(L"Icon Size:", L"Simge Boyutu:"), D2D1::RectF(card.left + 220.0f, sy, card.left + 320.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F iDec = D2D1::RectF(card.left + 322.0f, sy + 1.0f, card.left + 348.0f, sy + 27.0f);
-        D2D1_RECT_F iInc = D2D1::RectF(card.left + 396.0f, sy + 1.0f, card.left + 422.0f, sy + 27.0f);
+        m_d2d.DrawTextStr(Loc(L"Icon Size:", L"Simge Boyutu:"), D2D1::RectF(card.left + 216.0f, sy, card.left + 314.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F iDec = D2D1::RectF(card.left + 316.0f, sy + 1.0f, card.left + 342.0f, sy + 27.0f);
+        D2D1_RECT_F iInc = D2D1::RectF(card.left + 390.0f, sy + 1.0f, card.left + 416.0f, sy + 27.0f);
         m_d2d.DrawButton(iDec, L"−", false, en && m_hoverZoneId == Z_TB_IC_DEC, !en);
         m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarIconSize) + L"px", D2D1::RectF(iDec.right, sy, iInc.left, sy + 28.0f), m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         m_d2d.DrawButton(iInc, L"+", false, en && m_hoverZoneId == Z_TB_IC_INC, !en);
@@ -1953,9 +1968,9 @@ void ControlCenter::Paint() {
             m_zones.push_back({Z_TB_H_DEC, hDec}); m_zones.push_back({Z_TB_H_INC, hInc});
             m_zones.push_back({Z_TB_IC_DEC, iDec}); m_zones.push_back({Z_TB_IC_INC, iInc});
         }
-        sy += 36.0f;
+        sy += 34.0f;
 
-        // Row 2: Width % +/- and Opacity % +/-
+        // Row 2: Width %, Opacity %
         m_d2d.DrawTextStr(Loc(L"Width:", L"Genişlik:"), D2D1::RectF(card.left + 20.0f, sy, card.left + 96.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
         D2D1_RECT_F wDec = D2D1::RectF(card.left + 98.0f, sy + 1.0f, card.left + 124.0f, sy + 27.0f);
         D2D1_RECT_F wInc = D2D1::RectF(card.left + 172.0f, sy + 1.0f, card.left + 198.0f, sy + 27.0f);
@@ -1963,9 +1978,9 @@ void ControlCenter::Paint() {
         m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarWidthPercent) + L"%", D2D1::RectF(wDec.right, sy, wInc.left, sy + 28.0f), m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         m_d2d.DrawButton(wInc, L"+", false, en && m_hoverZoneId == Z_TB_W_INC, !en);
 
-        m_d2d.DrawTextStr(Loc(L"Opacity:", L"Opaklık:"), D2D1::RectF(card.left + 220.0f, sy, card.left + 320.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F opDec = D2D1::RectF(card.left + 322.0f, sy + 1.0f, card.left + 348.0f, sy + 27.0f);
-        D2D1_RECT_F opInc = D2D1::RectF(card.left + 396.0f, sy + 1.0f, card.left + 422.0f, sy + 27.0f);
+        m_d2d.DrawTextStr(Loc(L"Opacity:", L"Opaklık:"), D2D1::RectF(card.left + 216.0f, sy, card.left + 314.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F opDec = D2D1::RectF(card.left + 316.0f, sy + 1.0f, card.left + 342.0f, sy + 27.0f);
+        D2D1_RECT_F opInc = D2D1::RectF(card.left + 390.0f, sy + 1.0f, card.left + 416.0f, sy + 27.0f);
         m_d2d.DrawButton(opDec, L"−", false, en && m_hoverZoneId == Z_TB_OP_DEC, !en);
         m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarOpacity) + L"%", D2D1::RectF(opDec.right, sy, opInc.left, sy + 28.0f), m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
         m_d2d.DrawButton(opInc, L"+", false, en && m_hoverZoneId == Z_TB_OP_INC, !en);
@@ -1973,22 +1988,22 @@ void ControlCenter::Paint() {
             m_zones.push_back({Z_TB_W_DEC, wDec}); m_zones.push_back({Z_TB_W_INC, wInc});
             m_zones.push_back({Z_TB_OP_DEC, opDec}); m_zones.push_back({Z_TB_OP_INC, opInc});
         }
-        sy += 36.0f;
+        sy += 34.0f;
 
-        // Row 3: Layout mode (Tam Alt / Yüzen Dock) and Background Color picker + Reset
+        // Row 3: Layout mode & Background Color
         m_d2d.DrawTextStr(Loc(L"Layout:", L"Yerleşim:"), D2D1::RectF(card.left + 20.0f, sy, card.left + 96.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F dockBtn = D2D1::RectF(card.left + 98.0f, sy + 1.0f, card.left + 210.0f, sy + 27.0f);
+        D2D1_RECT_F dockBtn = D2D1::RectF(card.left + 98.0f, sy + 1.0f, card.left + 206.0f, sy + 27.0f);
         m_d2d.DrawButton(dockBtn, cfg.taskbarDockMode ? Loc(L"Floating Dock", L"Yüzen Dock") : Loc(L"Full Bottom", L"Tam Alt"), cfg.taskbarDockMode, en && m_hoverZoneId == Z_TB_DOCK_MODE, !en);
 
-        m_d2d.DrawTextStr(Loc(L"Background:", L"Arkaplan:"), D2D1::RectF(card.left + 220.0f, sy, card.left + 288.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F bgSwatch = D2D1::RectF(card.left + 290.0f, sy + 3.0f, card.left + 314.0f, sy + 25.0f);
+        m_d2d.DrawTextStr(Loc(L"Background:", L"Arkaplan:"), D2D1::RectF(card.left + 216.0f, sy, card.left + 284.0f, sy + 28.0f), m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F bgSwatch = D2D1::RectF(card.left + 286.0f, sy + 3.0f, card.left + 310.0f, sy + 25.0f);
         D2D1_COLOR_F previewBg = cfg.taskbarUseCustomBg ? ToD2D(cfg.taskbarBgColor) : Theme::BgBase;
         m_d2d.FillRoundRect(bgSwatch, 5.0f, previewBg);
         m_d2d.StrokeRoundRect(bgSwatch, 5.0f, Theme::BorderSubtle, 1.0f);
 
-        D2D1_RECT_F bgPickBtn = D2D1::RectF(card.left + 320.0f, sy + 1.0f, card.left + 408.0f, sy + 27.0f);
+        D2D1_RECT_F bgPickBtn = D2D1::RectF(card.left + 316.0f, sy + 1.0f, card.left + 404.0f, sy + 27.0f);
         m_d2d.DrawButton(bgPickBtn, Loc(L"Pick Color", L"Renk Seç"), false, en && m_hoverZoneId == Z_TB_BG_PICK, !en);
-        D2D1_RECT_F bgResetBtn = D2D1::RectF(card.left + 414.0f, sy + 1.0f, card.left + 482.0f, sy + 27.0f);
+        D2D1_RECT_F bgResetBtn = D2D1::RectF(card.left + 410.0f, sy + 1.0f, card.left + 478.0f, sy + 27.0f);
         m_d2d.DrawButton(bgResetBtn, Loc(L"Reset", L"Sıfırla"), false, en && m_hoverZoneId == Z_TB_BG_RESET, !en || !cfg.taskbarUseCustomBg);
         if (en) {
             m_zones.push_back({Z_TB_DOCK_MODE, dockBtn});
@@ -1996,250 +2011,341 @@ void ControlCenter::Paint() {
             m_zones.push_back({Z_TB_BG_PICK, bgPickBtn});
             if (cfg.taskbarUseCustomBg) m_zones.push_back({Z_TB_BG_RESET, bgResetBtn});
         }
-        sy += 38.0f;
-
-        drawSubToggleRow(card.left + 12.0f, sy,         w - 24.0f, Loc(L"Show Start button", L"Başlat butonunu göster"), cfg.taskbarShowStart, Z_TB_START, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 36.0f, w - 24.0f, Loc(L"Show Custom File Explorer button", L"Özel Dosya Yöneticisi butonunu göster"), cfg.taskbarShowExplorer, Z_TB_EXPLORER, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 72.0f, w - 24.0f, Loc(L"Show Weather widget on left", L"Solda Hava Durumu göstergesini göster"), cfg.taskbarShowWeather, Z_TB_WEATHER, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 108.0f, w - 24.0f, Loc(L"Show AI Limits widget on left (Gemini & GPT)", L"Solda AI Limitleri göstergesini göster (Gemini & GPT)"), cfg.taskbarShowAiLimits, Z_TB_AI_LIMITS, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 144.0f, w - 24.0f, Loc(L"Show Speed Test widget", L"Hız Testi göstergesini göster"), cfg.taskbarShowSpeedTest, Z_TB_SPEEDTEST, en);
-        drawSubToggleRow(card.left + 12.0f, sy + 180.0f, w - 24.0f, Loc(L"Show system tray app icons (^)", L"Sistem tepsisi uygulama simgeleri (^) göster"), cfg.taskbarShowTrayIcons, Z_TB_TRAY, en);
-        sy += 218.0f;
-
-        float widHalfW = (w - 36.0f) * 0.5f;
-        drawSubToggleRow(card.left + 12.0f,            sy,         widHalfW, Loc(L"Now Playing Media Widget", L"Medya Oynatıcı Bileşeni"), cfg.taskbarShowMedia,      Z_TB_MEDIA,   en);
-        drawSubToggleRow(card.left + 24.0f + widHalfW, sy,         widHalfW, Loc(L"Device Battery Widget", L"Cihaz Pil Göstergesi"),       cfg.taskbarShowBattery,    Z_TB_BATTERY, en);
-        drawSubToggleRow(card.left + 12.0f,            sy + 36.0f, widHalfW, Loc(L"Recycle Bin Widget", L"Geri Dönüşüm Kutusu"),           cfg.taskbarShowRecycleBin, Z_TB_RECYCLE, en);
-        drawSubToggleRow(card.left + 24.0f + widHalfW, sy + 36.0f, widHalfW, Loc(L"Disk Drives Widget", L"Disk Sürücüleri"),               cfg.taskbarShowDrives,     Z_TB_DRIVES,  en);
-        sy += 78.0f;
-
-        // Individual right-side taskbar item toggles
-        m_d2d.DrawLine(card.left + 14.0f, sy, card.right - 14.0f, sy, Theme::BorderSubtle, 1.0f);
-        sy += 6.0f;
-        m_d2d.DrawTextStr(Loc(L"Right Area Items (Show / Hide Individually)", L"Sağ Alan Öğeleri (Tek Tek Göster / Gizle)"),
-                          D2D1::RectF(card.left + 20.0f, sy, card.right - 20.0f, sy + 20.0f),
-                          m_d2d.FontSmall(), en ? Theme::TextSecondary : Theme::TextMuted);
-        sy += 24.0f;
-
-        float itemHalfW = (w - 36.0f) * 0.5f;
-        drawSubToggleRow(card.left + 12.0f,                 sy,         itemHalfW, Loc(L"Volume Icon", L"Ses İkonu"),                            cfg.taskbarShowVolume,     Z_TB_SHOW_VOL,      en);
-        drawSubToggleRow(card.left + 24.0f + itemHalfW,     sy,         itemHalfW, Loc(L"Display & Brightness Icon", L"Ekran & Parlaklık İkonu"), cfg.taskbarShowDisplay,    Z_TB_SHOW_DISP,     en);
-        drawSubToggleRow(card.left + 12.0f,                 sy + 36.0f, itemHalfW, Loc(L"Settings Icon", L"Ayarlar İkonu"),                      cfg.taskbarShowSettings,   Z_TB_SHOW_SETTINGS, en);
-        drawSubToggleRow(card.left + 24.0f + itemHalfW,     sy + 36.0f, itemHalfW, Loc(L"Notification Badge", L"Bildirim Rozeti"),               cfg.taskbarShowNotifBadge, Z_TB_SHOW_BADGE,    en);
-        drawSubToggleRow(card.left + 12.0f,                 sy + 72.0f, w - 24.0f, Loc(L"Show Date and Clock", L"Tarih ve Saati Göster"),        cfg.taskbarShowClock,      Z_TB_CLOCK,         en);
-        sy += 112.0f;
-
-        // Resource usage indicators section
-        m_d2d.DrawLine(card.left + 14.0f, sy, card.right - 14.0f, sy, Theme::BorderSubtle, 1.0f);
-        sy += 6.0f;
-        m_d2d.DrawTextStr(Loc(L"Resource Usage Indicators (click → Task Manager)", L"Kaynak Kullanımı Göstergeleri (tıkla → Görev Yöneticisi)"),
-                          D2D1::RectF(card.left + 20.0f, sy, card.right - 20.0f, sy + 20.0f),
-                          m_d2d.FontSmall(), en ? Theme::TextSecondary : Theme::TextMuted);
-        sy += 24.0f;
-
-        float halfW = (w - 36.0f) * 0.5f;
-        drawSubToggleRow(card.left + 12.0f,                sy,         halfW, Loc(L"CPU Usage (%)", L"CPU Kullanımı (%)"), cfg.taskbarShowCpu, Z_TB_SHOW_CPU, en);
-        drawSubToggleRow(card.left + 24.0f + halfW,        sy,         halfW, Loc(L"Memory / RAM (%)", L"Bellek / RAM (%)"), cfg.taskbarShowRam, Z_TB_SHOW_RAM, en);
-        drawSubToggleRow(card.left + 12.0f,                sy + 36.0f, halfW, Loc(L"GPU Usage (%)", L"GPU Kullanımı (%)"), cfg.taskbarShowGpu, Z_TB_SHOW_GPU, en);
-        drawSubToggleRow(card.left + 24.0f + halfW,        sy + 36.0f, halfW, Loc(L"Network Speed (↓ / ↑)", L"Ağ Hızı (↓ / ↑)"), cfg.taskbarShowNet, Z_TB_SHOW_NET, en);
-        sy += 74.0f;
-
-        // Refresh interval stepper for resource usage indicators
-        m_d2d.DrawTextStr(Loc(L"Refresh Interval:", L"Yenileme Sıklığı:"),
-                          D2D1::RectF(card.left + 20.0f, sy, card.left + 148.0f, sy + 28.0f),
-                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
-        D2D1_RECT_F siDec = D2D1::RectF(card.left + 150.0f, sy + 1.0f, card.left + 176.0f, sy + 27.0f);
-        D2D1_RECT_F siInc = D2D1::RectF(card.left + 230.0f, sy + 1.0f, card.left + 256.0f, sy + 27.0f);
-        m_d2d.DrawButton(siDec, L"−", false, en && m_hoverZoneId == Z_TB_STATS_INT_DEC, !en);
-        m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarStatsIntervalSec) + Loc(L" s", L" sn"),
-                          D2D1::RectF(siDec.right, sy, siInc.left, sy + 28.0f),
-                          m_d2d.FontMono(), en ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawButton(siInc, L"+", false, en && m_hoverZoneId == Z_TB_STATS_INT_INC, !en);
-        if (en) {
-            m_zones.push_back({Z_TB_STATS_INT_DEC, siDec});
-            m_zones.push_back({Z_TB_STATS_INT_INC, siInc});
-        }
-        sy += 34.0f;
+        sy += 36.0f;
 
         drawSubToggleRow(card.left + 12.0f, sy, w - 24.0f, Loc(L"Auto-Hide (show when cursor reaches bottom edge)", L"Otomatik Gizle (alt kenara götürünce göster)"), cfg.taskbarAutoHide, Z_TB_AUTOHIDE, en);
 
         y += cardH + 14.0f;
 
-        // CARD 3B-1B: Taskbar Widget Customization (Media, Battery, Weather, AI Limits, Speed Test, Recycle Bin)
+        // CARD 3B-1B: 3-Zone Free Modular Taskbar Layout & Widgets (Left / Center / Right)
         {
-            float wCardH = 446.0f;
+            int activeZone = std::clamp(m_tbLayoutZone, 0, 2);
+            const auto& activeList = (activeZone == 0) ? cfg.taskbarLeftItems
+                                   : (activeZone == 1) ? cfg.taskbarCenterItems
+                                                       : cfg.taskbarRightItems;
+            m_tbLayoutItemsCache = activeList;
+
+            auto itemBoxHeight = [](const std::wstring& id) -> float {
+                if (id == L"media")     return 114.0f;
+                if (id == L"battery")   return 150.0f;
+                if (id == L"weather")   return 82.0f;
+                if (id == L"ai_limits") return 82.0f;
+                if (id == L"stats")     return 114.0f;
+                if (id == L"sys_icons") return 80.0f;
+                if (id == L"clock")     return 80.0f;
+                return 42.0f;
+            };
+
+            float itemsTotalH = 0.0f;
+            if (activeList.empty()) {
+                itemsTotalH = 54.0f;
+            } else {
+                for (size_t i = 0; i < activeList.size(); ++i) {
+                    itemsTotalH += itemBoxHeight(activeList[i]) + (i + 1 < activeList.size() ? 10.0f : 0.0f);
+                }
+            }
+            float wCardH = 114.0f + itemsTotalH + 28.0f;
             D2D1_RECT_F wCard = D2D1::RectF(pad, y, pad + w, y + wCardH);
             m_d2d.FillRoundRect(wCard, 12.0f, Theme::BgSurface);
             m_d2d.StrokeRoundRect(wCard, 12.0f, Theme::BorderSubtle, 1.0f);
 
             m_d2d.DrawTextStr(L"\uE74C", D2D1::RectF(wCard.left + 16.0f, wCard.top + 14.0f, wCard.left + 38.0f, wCard.top + 38.0f),
                               m_d2d.FontIcon(), en ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_d2d.DrawTextStr(Loc(L"Taskbar Widget Settings", L"Görev Çubuğu Bileşen Ayarları"),
-                              D2D1::RectF(wCard.left + 46.0f, wCard.top + 11.0f, wCard.right - 20.0f, wCard.top + 33.0f),
+            m_d2d.DrawTextStr(Loc(L"Taskbar Zones & Items (Left • Center • Right)", L"Görev Çubuğu Bölgeleri & Öğeler (Sol • Orta • Sağ)"),
+                              D2D1::RectF(wCard.left + 46.0f, wCard.top + 11.0f, wCard.right - 146.0f, wCard.top + 33.0f),
                               m_d2d.FontHeading(), en ? Theme::TextPrimary : Theme::TextMuted);
-            m_d2d.DrawTextStr(Loc(L"Customize Media, Battery, Weather, AI Limits, Speed Test, and Recycle Bin widgets", L"Medya, Pil, Hava Durumu, AI Limitleri, Hız Testi ve Geri Dönüşüm bileşenlerini özelleştirin"),
-                              D2D1::RectF(wCard.left + 46.0f, wCard.top + 32.0f, wCard.right - 20.0f, wCard.top + 50.0f),
+            m_d2d.DrawTextStr(Loc(L"Freely move any item between Left, Center, and Right zones and reorder Left → Right with ↑ / ↓", L"Herhangi bir öğeyi Sol, Orta ve Sağ bölgeler arasında taşıyın ve ↑ / ↓ ile soldan sağa sıralayın"),
+                              D2D1::RectF(wCard.left + 46.0f, wCard.top + 32.0f, wCard.right - 146.0f, wCard.top + 50.0f),
                               m_d2d.FontSmall(), Theme::TextSecondary);
+
+            D2D1_RECT_F rstLayBtn = D2D1::RectF(wCard.right - 134.0f, wCard.top + 14.0f, wCard.right - 14.0f, wCard.top + 40.0f);
+            m_d2d.DrawButton(rstLayBtn, Loc(L"Reset Layout", L"Düzeni Sıfırla"), false, en && m_hoverZoneId == Z_TB_LAYOUT_RESET, !en);
+            if (en) m_zones.push_back({Z_TB_LAYOUT_RESET, rstLayBtn});
+
             m_d2d.DrawLine(wCard.left + 14.0f, wCard.top + 58.0f, wCard.right - 14.0f, wCard.top + 58.0f, Theme::BorderSubtle, 1.0f);
 
-            float wy = wCard.top + 66.0f;
-            float wHalf = (w - 36.0f) * 0.5f;
-
-            // Media Widget section
-            bool medEn = en && cfg.taskbarShowMedia;
-            m_d2d.DrawTextStr(Loc(L"MEDIA WIDGET", L"MEDYA BİLEŞENİ"),
-                              D2D1::RectF(wCard.left + 20.0f, wy, wCard.right - 20.0f, wy + 18.0f),
-                              m_d2d.FontSmall(), Theme::TextMuted);
-            wy += 22.0f;
-            drawSubToggleRow(wCard.left + 12.0f,         wy,         wHalf, Loc(L"Hide when idle", L"Boştayken gizle"),         cfg.taskbarMediaHideWhenIdle, Z_TB_MEDIA_HIDE_IDLE, medEn);
-            drawSubToggleRow(wCard.left + 24.0f + wHalf, wy,         wHalf, Loc(L"Show album art", L"Albüm kapağını göster"),   cfg.taskbarMediaShowArt,      Z_TB_MEDIA_ART,       medEn);
-            drawSubToggleRow(wCard.left + 12.0f,         wy + 34.0f, wHalf, Loc(L"Show artist name", L"Sanatçı adını göster"),  cfg.taskbarMediaShowArtist,   Z_TB_MEDIA_ARTIST,    medEn);
-
-            float mwX = wCard.left + 24.0f + wHalf + 8.0f;
-            m_d2d.DrawTextStr(Loc(L"Max Width:", L"Maks. Genişlik:"), D2D1::RectF(mwX, wy + 36.0f, mwX + 96.0f, wy + 64.0f),
-                              m_d2d.FontSmall(), medEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F mwDec = D2D1::RectF(mwX + 98.0f, wy + 37.0f, mwX + 124.0f, wy + 63.0f);
-            D2D1_RECT_F mwInc = D2D1::RectF(mwDec.right + 52.0f, wy + 37.0f, mwDec.right + 78.0f, wy + 63.0f);
-            m_d2d.DrawButton(mwDec, L"−", false, medEn && m_hoverZoneId == Z_TB_MEDIA_W_DEC, !medEn);
-            m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarMediaMaxWidth) + L"px",
-                              D2D1::RectF(mwDec.right, wy + 36.0f, mwInc.left, wy + 64.0f),
-                              m_d2d.FontMono(), medEn ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_d2d.DrawButton(mwInc, L"+", false, medEn && m_hoverZoneId == Z_TB_MEDIA_W_INC, !medEn);
-            if (medEn) {
-                m_zones.push_back({Z_TB_MEDIA_W_DEC, mwDec});
-                m_zones.push_back({Z_TB_MEDIA_W_INC, mwInc});
-            }
-            wy += 74.0f;
-
-            // Battery Widget section
-            m_d2d.DrawLine(wCard.left + 14.0f, wy, wCard.right - 14.0f, wy, Theme::BorderSubtle, 1.0f);
-            wy += 8.0f;
-            bool batEn = en && cfg.taskbarShowBattery;
-            m_d2d.DrawTextStr(Loc(L"DEVICE BATTERY WIDGET", L"CİHAZ PİL GÖSTERGESİ"),
-                              D2D1::RectF(wCard.left + 20.0f, wy, wCard.right - 20.0f, wy + 18.0f),
-                              m_d2d.FontSmall(), Theme::TextMuted);
-            wy += 22.0f;
-
-            const wchar_t* batModes[6] = {
-                Loc(L"Icon + %", L"Simge + %"),
-                Loc(L"Icon + Name + %", L"Simge + Ad + %"),
-                Loc(L"Icon + Bar", L"Simge + Çubuk"),
-                Loc(L"% Only", L"Sadece %"),
-                Loc(L"Compact", L"Kompakt"),
-                Loc(L"Circular Ring", L"Dairesel Halka")
+            // 3 Zone Tabs: Left / Center / Right
+            float tabY = wCard.top + 68.0f;
+            float tabGap = 8.0f;
+            float tabW = (w - 28.0f - tabGap * 2.0f) / 3.0f;
+            const std::wstring zLabels[3] = {
+                std::wstring(Loc(L"◀ Left Zone", L"◀ Sol Bölge")) + L" (" + std::to_wstring(cfg.taskbarLeftItems.size()) + L")",
+                std::wstring(Loc(L"● Center Zone", L"● Orta Bölge")) + L" (" + std::to_wstring(cfg.taskbarCenterItems.size()) + L")",
+                std::wstring(Loc(L"Right Zone ▶", L"Sağ Bölge ▶")) + L" (" + std::to_wstring(cfg.taskbarRightItems.size()) + L")"
             };
-            const wchar_t* batModeLbl = batModes[std::clamp(cfg.taskbarBatteryDisplayMode, 0, 5)];
-            m_d2d.DrawTextStr(Loc(L"Style:", L"Stil:"), D2D1::RectF(wCard.left + 20.0f, wy, wCard.left + 64.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), batEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F bmBtn = D2D1::RectF(wCard.left + 66.0f, wy + 1.0f, wCard.left + 196.0f, wy + 27.0f);
-            m_d2d.DrawButton(bmBtn, batModeLbl, false, batEn && m_hoverZoneId == Z_TB_BAT_MODE, !batEn);
-
-            m_d2d.DrawTextStr(Loc(L"Side:", L"Taraf:"), D2D1::RectF(wCard.left + 210.0f, wy, wCard.left + 256.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), batEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F bpBtn = D2D1::RectF(wCard.left + 258.0f, wy + 1.0f, wCard.left + 334.0f, wy + 27.0f);
-            m_d2d.DrawButton(bpBtn, cfg.taskbarBatteryPosition == 0 ? Loc(L"Left", L"Sol") : Loc(L"Right", L"Sağ"),
-                             false, batEn && m_hoverZoneId == Z_TB_BAT_POS, !batEn);
-
-            m_d2d.DrawTextStr(Loc(L"Max:", L"Maks:"), D2D1::RectF(wCard.left + 350.0f, wy, wCard.left + 394.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), batEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F bxDec = D2D1::RectF(wCard.left + 396.0f, wy + 1.0f, wCard.left + 422.0f, wy + 27.0f);
-            D2D1_RECT_F bxInc = D2D1::RectF(bxDec.right + 32.0f, wy + 1.0f, bxDec.right + 58.0f, wy + 27.0f);
-            m_d2d.DrawButton(bxDec, L"−", false, batEn && m_hoverZoneId == Z_TB_BAT_MAX_DEC, !batEn);
-            m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarBatteryMaxVisible), D2D1::RectF(bxDec.right, wy, bxInc.left, wy + 28.0f),
-                              m_d2d.FontMono(), batEn ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_d2d.DrawButton(bxInc, L"+", false, batEn && m_hoverZoneId == Z_TB_BAT_MAX_INC, !batEn);
-            if (batEn) {
-                m_zones.push_back({Z_TB_BAT_MODE, bmBtn});
-                m_zones.push_back({Z_TB_BAT_POS, bpBtn});
-                m_zones.push_back({Z_TB_BAT_MAX_DEC, bxDec});
-                m_zones.push_back({Z_TB_BAT_MAX_INC, bxInc});
-            }
-            wy += 34.0f;
-
-            drawSubToggleRow(wCard.left + 12.0f, wy, w - 24.0f, Loc(L"Show toast when wireless device connects/disconnects", L"Kablosuz cihaz bağlandığında/ayrıldığında bildirim göster"), cfg.taskbarDeviceConnectToast, Z_TB_BAT_TOAST, batEn);
-            wy += 36.0f;
-
-            struct BatChip { const wchar_t* lbl; bool on; int id; };
-            BatChip batChips[6] = {
-                {Loc(L"Audio", L"Ses"),        cfg.taskbarBatteryShowAudio,    Z_TB_BAT_AUDIO},
-                {Loc(L"Mouse", L"Fare"),       cfg.taskbarBatteryShowMouse,    Z_TB_BAT_MOUSE},
-                {Loc(L"Keyboard", L"Klavye"),  cfg.taskbarBatteryShowKeyboard, Z_TB_BAT_KEYBOARD},
-                {Loc(L"Gamepad", L"Oyun Kolu"),cfg.taskbarBatteryShowGamepad,  Z_TB_BAT_GAMEPAD},
-                {Loc(L"System", L"Sistem"),    cfg.taskbarBatteryShowSystem,   Z_TB_BAT_SYSTEM},
-                {Loc(L"Other", L"Diğer"),      cfg.taskbarBatteryShowOther,    Z_TB_BAT_OTHER}
-            };
-            float bcx = wCard.left + 20.0f;
-            for (int i = 0; i < 6; ++i) {
-                float bcw = static_cast<float>(wcslen(batChips[i].lbl)) * 7.6f + 34.0f;
-                D2D1_RECT_F r = D2D1::RectF(bcx, wy, bcx + bcw, wy + 26.0f);
-                bool on = batChips[i].on && batEn;
-                bool hov = batEn && (m_hoverZoneId == batChips[i].id);
-                m_d2d.FillRoundRect(r, 7.0f, on ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgElevated));
-                m_d2d.StrokeRoundRect(r, 7.0f, on ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
-                m_d2d.DrawTextStr((on ? L"✓ " : L"○ ") + std::wstring(batChips[i].lbl), r, m_d2d.FontSmall(),
-                                  on ? Theme::AccentHover : (batEn ? Theme::TextSecondary : Theme::TextMuted),
+            const int zTabIds[3] = { Z_TB_LAYOUT_TAB_0, Z_TB_LAYOUT_TAB_1, Z_TB_LAYOUT_TAB_2 };
+            for (int zi = 0; zi < 3; ++zi) {
+                D2D1_RECT_F tr = D2D1::RectF(wCard.left + 14.0f + zi * (tabW + tabGap), tabY,
+                                             wCard.left + 14.0f + zi * (tabW + tabGap) + tabW, tabY + 32.0f);
+                bool sel = (activeZone == zi);
+                bool hov = en && (m_hoverZoneId == zTabIds[zi]);
+                m_d2d.FillRoundRect(tr, 8.0f, sel ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgElevated));
+                m_d2d.StrokeRoundRect(tr, 8.0f, sel ? Theme::BorderAccent : Theme::BorderSubtle, sel ? 1.4f : 1.0f);
+                m_d2d.DrawTextStr(zLabels[zi], tr, m_d2d.FontSmall(),
+                                  !en ? Theme::TextMuted : (sel ? Theme::AccentHover : Theme::TextPrimary),
                                   DWRITE_TEXT_ALIGNMENT_CENTER);
-                if (batEn) m_zones.push_back({batChips[i].id, r});
-                bcx += bcw + 7.0f;
+                if (en) m_zones.push_back({zTabIds[zi], tr});
             }
-            wy += 36.0f;
 
-            // Weather, AI Limits, Speed Test & Recycle Bin options
-            m_d2d.DrawLine(wCard.left + 14.0f, wy, wCard.right - 14.0f, wy, Theme::BorderSubtle, 1.0f);
-            wy += 8.0f;
-            m_d2d.DrawTextStr(Loc(L"OTHER WIDGETS (WEATHER • AI LIMITS • SPEED TEST • RECYCLE BIN)", L"DİĞER BİLEŞENLER (HAVA DURUMU • AI LİMİTLERİ • HIZ TESTİ • GERİ DÖNÜŞÜM)"),
-                              D2D1::RectF(wCard.left + 20.0f, wy, wCard.right - 20.0f, wy + 18.0f),
+            float wy = tabY + 44.0f;
+            float bx = wCard.left + 14.0f;
+            float bw = w - 28.0f;
+
+            auto drawPillChip = [&](float cx, float cy, const wchar_t* lbl, bool active, int zoneId, bool enabled) -> float {
+                float cw = static_cast<float>(wcslen(lbl)) * 7.5f + 32.0f;
+                D2D1_RECT_F r = D2D1::RectF(cx, cy, cx + cw, cy + 26.0f);
+                bool on = active && enabled;
+                bool hov = enabled && (m_hoverZoneId == zoneId);
+                m_d2d.FillRoundRect(r, 7.0f, on ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgSurface));
+                m_d2d.StrokeRoundRect(r, 7.0f, on ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+                m_d2d.DrawTextStr((on ? L"✓ " : L"○ ") + std::wstring(lbl), r, m_d2d.FontSmall(),
+                                  on ? Theme::AccentHover : (enabled ? Theme::TextSecondary : Theme::TextMuted),
+                                  DWRITE_TEXT_ALIGNMENT_CENTER);
+                if (enabled) m_zones.push_back({zoneId, r});
+                return cw + 7.0f;
+            };
+
+            auto drawZoneItemBox = [&](size_t orderIdx, size_t orderCount, float topY, float boxH,
+                                       const wchar_t* icon, const wchar_t* title,
+                                       bool isOn, int toggleZoneId) -> D2D1_RECT_F {
+                D2D1_RECT_F box = D2D1::RectF(bx, topY, bx + bw, topY + boxH);
+                bool activeBox = en && isOn;
+                m_d2d.FillRoundRect(box, 9.0f, Theme::BgElevated);
+                m_d2d.StrokeRoundRect(box, 9.0f, activeBox ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+
+                // Icon badge
+                D2D1_RECT_F icBadge = D2D1::RectF(box.left + 10.0f, box.top + 8.0f, box.left + 36.0f, box.top + 34.0f);
+                m_d2d.FillRoundRect(icBadge, 7.0f, activeBox ? Theme::AccentSoft : Theme::BgSurface);
+                m_d2d.DrawTextStr(icon, icBadge, m_d2d.FontIcon(), activeBox ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+                // Right-aligned controls: [◀ L][● C][R ▶]  [↑][↓]  [Toggle]
+                float rightEdge = box.right - 12.0f;
+                if (toggleZoneId > 0) {
+                    D2D1_RECT_F tog = D2D1::RectF(rightEdge - 42.0f, box.top + 10.0f, rightEdge, box.top + 32.0f);
+                    m_d2d.DrawToggleSwitch(tog, isOn, en && m_hoverZoneId == toggleZoneId);
+                    if (en) m_zones.push_back({toggleZoneId, tog});
+                    rightEdge = tog.left - 8.0f;
+                } else {
+                    rightEdge -= 50.0f; // Keep columns aligned for always-on/grouped items
+                }
+
+                // Reorder Down / Up buttons within this zone
+                {
+                    bool canDown = en && (orderIdx + 1 < orderCount);
+                    bool canUp = en && (orderIdx > 0);
+                    int dnId = Z_TB_WID_DOWN_BASE + static_cast<int>(orderIdx);
+                    int upId = Z_TB_WID_UP_BASE + static_cast<int>(orderIdx);
+                    D2D1_RECT_F dnBtn = D2D1::RectF(rightEdge - 24.0f, box.top + 8.0f, rightEdge, box.top + 34.0f);
+                    D2D1_RECT_F upBtn = D2D1::RectF(dnBtn.left - 28.0f, box.top + 8.0f, dnBtn.left - 4.0f, box.top + 34.0f);
+                    m_d2d.DrawButton(dnBtn, L"↓", false, canDown && m_hoverZoneId == dnId, !canDown);
+                    m_d2d.DrawButton(upBtn, L"↑", false, canUp && m_hoverZoneId == upId, !canUp);
+                    if (canDown) m_zones.push_back({dnId, dnBtn});
+                    if (canUp) m_zones.push_back({upId, upBtn});
+                    rightEdge = upBtn.left - 8.0f;
+                }
+
+                // 3-Way Zone Move Buttons: [Sol] [Orta] [Sağ]
+                {
+                    int idR = Z_TB_ITEM_MOVE_R_BASE + static_cast<int>(orderIdx);
+                    int idC = Z_TB_ITEM_MOVE_C_BASE + static_cast<int>(orderIdx);
+                    int idL = Z_TB_ITEM_MOVE_L_BASE + static_cast<int>(orderIdx);
+                    float zw = 44.0f;
+                    D2D1_RECT_F rBtn = D2D1::RectF(rightEdge - zw, box.top + 8.0f, rightEdge, box.top + 34.0f);
+                    D2D1_RECT_F cBtn = D2D1::RectF(rBtn.left - zw - 3.0f, box.top + 8.0f, rBtn.left - 3.0f, box.top + 34.0f);
+                    D2D1_RECT_F lBtn = D2D1::RectF(cBtn.left - zw - 3.0f, box.top + 8.0f, cBtn.left - 3.0f, box.top + 34.0f);
+                    m_d2d.DrawButton(lBtn, Loc(L"Left", L"Sol"),    activeZone == 0, en && m_hoverZoneId == idL, !en);
+                    m_d2d.DrawButton(cBtn, Loc(L"Mid", L"Orta"),    activeZone == 1, en && m_hoverZoneId == idC, !en);
+                    m_d2d.DrawButton(rBtn, Loc(L"Right", L"Sağ"),   activeZone == 2, en && m_hoverZoneId == idR, !en);
+                    if (en) {
+                        m_zones.push_back({idL, lBtn});
+                        m_zones.push_back({idC, cBtn});
+                        m_zones.push_back({idR, rBtn});
+                    }
+                    rightEdge = lBtn.left - 10.0f;
+                }
+
+                // Title
+                m_d2d.DrawTextStr(title, D2D1::RectF(icBadge.right + 10.0f, box.top + 8.0f, rightEdge, box.top + 34.0f),
+                                  m_d2d.FontBody(), activeBox ? Theme::TextPrimary : (en ? Theme::TextSecondary : Theme::TextMuted));
+
+                if (boxH > 46.0f) {
+                    m_d2d.DrawLine(box.left + 10.0f, box.top + 42.0f, box.right - 10.0f, box.top + 42.0f, Theme::BorderSubtle, 1.0f);
+                }
+                return box;
+            };
+
+            if (activeList.empty()) {
+                D2D1_RECT_F emptyR = D2D1::RectF(bx, wy, bx + bw, wy + 44.0f);
+                m_d2d.FillRoundRect(emptyR, 8.0f, Theme::BgElevated);
+                m_d2d.DrawTextStr(Loc(L"This zone is empty. Move items here from another zone using the Left / Mid / Right buttons.",
+                                      L"Bu bölge boş. Diğer bölgelerdeki öğeleri Sol / Orta / Sağ butonlarıyla buraya taşıyabilirsiniz."),
+                                  emptyR, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+            } else {
+                const size_t widCount = activeList.size();
+                for (size_t wi = 0; wi < widCount; ++wi) {
+                    const auto& wid = activeList[wi];
+                    if (wid == L"start") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE80F", Loc(L"Start Button", L"Başlat Butonu"), cfg.taskbarShowStart, Z_TB_START);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"explorer") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE8B7", Loc(L"Custom Explorer Button", L"Özel Explorer Butonu"), cfg.taskbarShowExplorer, Z_TB_EXPLORER);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"apps") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE737", Loc(L"Running Applications", L"Açık Uygulamalar"), true, 0);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"tray") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE70E", Loc(L"System Tray Icons (^)", L"Sistem Tepsisi (^)"), cfg.taskbarShowTrayIcons, Z_TB_TRAY);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"sys_icons") {
+                        bool anySys = cfg.taskbarShowVolume || cfg.taskbarShowDisplay || cfg.taskbarShowSettings;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 80.0f, L"\uE713", Loc(L"System Controls (Volume • Display • Settings)", L"Sistem Kontrolleri (Ses • Ekran • Ayarlar)"), anySys, 0);
+                        float ry = box.top + 48.0f;
+                        float cx = box.left + 12.0f;
+                        cx += drawPillChip(cx, ry, Loc(L"Volume Icon", L"Ses İkonu"),                cfg.taskbarShowVolume,   Z_TB_SHOW_VOL,      en);
+                        cx += drawPillChip(cx, ry, Loc(L"Display & Brightness", L"Ekran & Parlaklık"), cfg.taskbarShowDisplay,  Z_TB_SHOW_DISP,     en);
+                        drawPillChip(cx, ry, Loc(L"Settings Icon", L"Ayarlar İkonu"),                 cfg.taskbarShowSettings, Z_TB_SHOW_SETTINGS, en);
+                        wy += 80.0f + 10.0f;
+                    } else if (wid == L"clock") {
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 80.0f, L"\uE823", Loc(L"Date & Clock", L"Tarih ve Saat"), cfg.taskbarShowClock, Z_TB_CLOCK);
+                        drawPillChip(box.left + 12.0f, box.top + 48.0f, Loc(L"Show Notification Badge", L"Bildirim Rozetini Göster"), cfg.taskbarShowNotifBadge, Z_TB_SHOW_BADGE, en);
+                        wy += 80.0f + 10.0f;
+                    } else if (wid == L"media") {
+                        bool medEn = en && cfg.taskbarShowMedia;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 114.0f, L"\uE8D6", Loc(L"Now Playing Media Widget", L"Aktif Medya Göstergesi"), cfg.taskbarShowMedia, Z_TB_MEDIA);
+                        float cx = box.left + 12.0f;
+                        float ry = box.top + 49.0f;
+                        cx += drawPillChip(cx, ry, Loc(L"Hide When Idle", L"Boştayken Gizle"), cfg.taskbarMediaHideWhenIdle, Z_TB_MEDIA_HIDE_IDLE, medEn);
+                        cx += drawPillChip(cx, ry, Loc(L"Album Art", L"Albüm Kapağı"),         cfg.taskbarMediaShowArt,      Z_TB_MEDIA_ART,       medEn);
+                        drawPillChip(cx, ry, Loc(L"Artist Name", L"Sanatçı Adı"),              cfg.taskbarMediaShowArtist,   Z_TB_MEDIA_ARTIST,    medEn);
+
+                        float ry2 = box.top + 81.0f;
+                        m_d2d.DrawTextStr(Loc(L"Max Width:", L"Maks. Genişlik:"), D2D1::RectF(box.left + 14.0f, ry2, box.left + 112.0f, ry2 + 26.0f),
+                                          m_d2d.FontSmall(), medEn ? Theme::TextPrimary : Theme::TextMuted);
+                        D2D1_RECT_F mwDec = D2D1::RectF(box.left + 114.0f, ry2 + 1.0f, box.left + 140.0f, ry2 + 25.0f);
+                        D2D1_RECT_F mwInc = D2D1::RectF(mwDec.right + 52.0f, ry2 + 1.0f, mwDec.right + 78.0f, ry2 + 25.0f);
+                        m_d2d.DrawButton(mwDec, L"−", false, medEn && m_hoverZoneId == Z_TB_MEDIA_W_DEC, !medEn);
+                        m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarMediaMaxWidth) + L"px",
+                                          D2D1::RectF(mwDec.right, ry2, mwInc.left, ry2 + 26.0f),
+                                          m_d2d.FontMono(), medEn ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        m_d2d.DrawButton(mwInc, L"+", false, medEn && m_hoverZoneId == Z_TB_MEDIA_W_INC, !medEn);
+                        if (medEn) {
+                            m_zones.push_back({Z_TB_MEDIA_W_DEC, mwDec});
+                            m_zones.push_back({Z_TB_MEDIA_W_INC, mwInc});
+                        }
+                        wy += 114.0f + 10.0f;
+                    } else if (wid == L"battery") {
+                        bool batEn = en && cfg.taskbarShowBattery;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 150.0f, L"\uE83F", Loc(L"Device Battery Widget", L"Cihaz Pil Göstergesi"), cfg.taskbarShowBattery, Z_TB_BATTERY);
+                        const wchar_t* batModes[6] = {
+                            Loc(L"Icon + %", L"Simge + %"), Loc(L"Icon + Name + %", L"Simge + Ad + %"),
+                            Loc(L"Icon + Bar", L"Simge + Çubuk"), Loc(L"% Only", L"Sadece %"),
+                            Loc(L"Compact", L"Kompakt"), Loc(L"Circular Ring", L"Dairesel Halka")
+                        };
+                        float ry = box.top + 49.0f;
+                        m_d2d.DrawTextStr(Loc(L"Style:", L"Stil:"), D2D1::RectF(box.left + 14.0f, ry, box.left + 56.0f, ry + 26.0f),
+                                          m_d2d.FontSmall(), batEn ? Theme::TextPrimary : Theme::TextMuted);
+                        D2D1_RECT_F bmBtn = D2D1::RectF(box.left + 58.0f, ry, box.left + 190.0f, ry + 26.0f);
+                        m_d2d.DrawButton(bmBtn, batModes[std::clamp(cfg.taskbarBatteryDisplayMode, 0, 5)], false, batEn && m_hoverZoneId == Z_TB_BAT_MODE, !batEn);
+
+                        m_d2d.DrawTextStr(Loc(L"Max Devices:", L"Maks. Cihaz:"), D2D1::RectF(box.left + 206.0f, ry, box.left + 296.0f, ry + 26.0f),
+                                          m_d2d.FontSmall(), batEn ? Theme::TextPrimary : Theme::TextMuted);
+                        D2D1_RECT_F bxDec = D2D1::RectF(box.left + 298.0f, ry + 1.0f, box.left + 324.0f, ry + 25.0f);
+                        D2D1_RECT_F bxInc = D2D1::RectF(bxDec.right + 32.0f, ry + 1.0f, bxDec.right + 58.0f, ry + 25.0f);
+                        m_d2d.DrawButton(bxDec, L"−", false, batEn && m_hoverZoneId == Z_TB_BAT_MAX_DEC, !batEn);
+                        m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarBatteryMaxVisible), D2D1::RectF(bxDec.right, ry, bxInc.left, ry + 26.0f),
+                                          m_d2d.FontMono(), batEn ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        m_d2d.DrawButton(bxInc, L"+", false, batEn && m_hoverZoneId == Z_TB_BAT_MAX_INC, !batEn);
+                        if (batEn) {
+                            m_zones.push_back({Z_TB_BAT_MODE, bmBtn});
+                            m_zones.push_back({Z_TB_BAT_MAX_DEC, bxDec});
+                            m_zones.push_back({Z_TB_BAT_MAX_INC, bxInc});
+                        }
+
+                        drawPillChip(box.left + 12.0f, box.top + 81.0f, Loc(L"Connect / Disconnect Toast", L"Bağlantı / Kopma Bildirimi"),
+                                     cfg.taskbarDeviceConnectToast, Z_TB_BAT_TOAST, batEn);
+
+                        float ry3 = box.top + 114.0f;
+                        float bcx = box.left + 12.0f;
+                        bcx += drawPillChip(bcx, ry3, Loc(L"Audio", L"Ses"),         cfg.taskbarBatteryShowAudio,    Z_TB_BAT_AUDIO,    batEn);
+                        bcx += drawPillChip(bcx, ry3, Loc(L"Mouse", L"Fare"),        cfg.taskbarBatteryShowMouse,    Z_TB_BAT_MOUSE,    batEn);
+                        bcx += drawPillChip(bcx, ry3, Loc(L"Keyboard", L"Klavye"),   cfg.taskbarBatteryShowKeyboard, Z_TB_BAT_KEYBOARD, batEn);
+                        bcx += drawPillChip(bcx, ry3, Loc(L"Gamepad", L"Oyun Kolu"), cfg.taskbarBatteryShowGamepad,  Z_TB_BAT_GAMEPAD,  batEn);
+                        bcx += drawPillChip(bcx, ry3, Loc(L"System", L"Sistem"),     cfg.taskbarBatteryShowSystem,   Z_TB_BAT_SYSTEM,   batEn);
+                        drawPillChip(bcx, ry3, Loc(L"Other", L"Diğer"),              cfg.taskbarBatteryShowOther,    Z_TB_BAT_OTHER,    batEn);
+                        wy += 150.0f + 10.0f;
+                    } else if (wid == L"weather") {
+                        bool weaEn = en && cfg.taskbarShowWeather;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 82.0f, L"\uE753", Loc(L"Weather Widget", L"Hava Durumu Göstergesi"), cfg.taskbarShowWeather, Z_TB_WEATHER);
+                        float ry = box.top + 49.0f;
+                        D2D1_RECT_F waBtn = D2D1::RectF(box.left + 12.0f, ry, box.left + 150.0f, ry + 26.0f);
+                        m_d2d.DrawButton(waBtn, cfg.weatherAutoLocation ? Loc(L"Auto Location", L"Otomatik Konum") : Loc(L"Manual City", L"Manuel Şehir"),
+                                         cfg.weatherAutoLocation, weaEn && m_hoverZoneId == Z_TB_WEATHER_AUTO, !weaEn);
+                        std::wstring cityLbl = cfg.weatherCity.empty() ? Loc(L"Set City...", L"Şehir Seç...") : cfg.weatherCity;
+                        D2D1_RECT_F wcBtn = D2D1::RectF(box.left + 158.0f, ry, box.left + 340.0f, ry + 26.0f);
+                        m_d2d.DrawButton(wcBtn, cityLbl, false, weaEn && m_hoverZoneId == Z_TB_WEATHER_CITY, !weaEn);
+                        if (weaEn) {
+                            m_zones.push_back({Z_TB_WEATHER_AUTO, waBtn});
+                            m_zones.push_back({Z_TB_WEATHER_CITY, wcBtn});
+                        }
+                        wy += 82.0f + 10.0f;
+                    } else if (wid == L"ai_limits") {
+                        bool aiEn = en && cfg.taskbarShowAiLimits;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 82.0f, L"\uE945", Loc(L"AI Limits Widget (Gemini & GPT)", L"AI Limitleri Göstergesi (Gemini & GPT)"), cfg.taskbarShowAiLimits, Z_TB_AI_LIMITS);
+                        float ry = box.top + 49.0f;
+                        D2D1_RECT_F aiDispBtn = D2D1::RectF(box.left + 12.0f, ry, box.left + 156.0f, ry + 26.0f);
+                        m_d2d.DrawButton(aiDispBtn, cfg.taskbarAiLimitsDisplayMode == 0 ? Loc(L"Style: Percentage (%)", L"Stil: Yüzde (%)") : Loc(L"Style: Circular Ring", L"Stil: Dairesel Halka"),
+                                         false, aiEn && m_hoverZoneId == Z_TB_AI_DISPLAY, !aiEn);
+                        D2D1_RECT_F aiWinBtn = D2D1::RectF(box.left + 164.0f, ry, box.left + 324.0f, ry + 26.0f);
+                        m_d2d.DrawButton(aiWinBtn, cfg.taskbarAiLimitsWindowMode == 0 ? Loc(L"Window: 5-Hour", L"Pencere: 5 Saatlik") : Loc(L"Window: Weekly", L"Pencere: Haftalık"),
+                                         false, aiEn && m_hoverZoneId == Z_TB_AI_WINDOW, !aiEn);
+                        if (aiEn) {
+                            m_zones.push_back({Z_TB_AI_DISPLAY, aiDispBtn});
+                            m_zones.push_back({Z_TB_AI_WINDOW, aiWinBtn});
+                        }
+                        wy += 82.0f + 10.0f;
+                    } else if (wid == L"stats") {
+                        bool anyStats = cfg.taskbarShowCpu || cfg.taskbarShowRam || cfg.taskbarShowGpu || cfg.taskbarShowNet;
+                        D2D1_RECT_F box = drawZoneItemBox(wi, widCount, wy, 114.0f, L"\uE9D9", Loc(L"Resource Monitor (CPU • RAM • GPU • Net)", L"Kaynak Kullanımı (CPU • RAM • GPU • Ağ)"), anyStats, 0);
+                        float ry = box.top + 49.0f;
+                        float cx = box.left + 12.0f;
+                        cx += drawPillChip(cx, ry, Loc(L"CPU (%)", L"CPU (%)"),         cfg.taskbarShowCpu, Z_TB_SHOW_CPU, en);
+                        cx += drawPillChip(cx, ry, Loc(L"RAM (%)", L"RAM (%)"),         cfg.taskbarShowRam, Z_TB_SHOW_RAM, en);
+                        cx += drawPillChip(cx, ry, Loc(L"GPU (%)", L"GPU (%)"),         cfg.taskbarShowGpu, Z_TB_SHOW_GPU, en);
+                        drawPillChip(cx, ry, Loc(L"Network (↓/↑)", L"Ağ Hızı (↓/↑)"),   cfg.taskbarShowNet, Z_TB_SHOW_NET, en);
+
+                        float ry2 = box.top + 81.0f;
+                        m_d2d.DrawTextStr(Loc(L"Refresh Interval:", L"Yenileme Sıklığı:"),
+                                          D2D1::RectF(box.left + 14.0f, ry2, box.left + 132.0f, ry2 + 26.0f),
+                                          m_d2d.FontSmall(), (en && anyStats) ? Theme::TextPrimary : Theme::TextMuted);
+                        D2D1_RECT_F siDec = D2D1::RectF(box.left + 134.0f, ry2 + 1.0f, box.left + 160.0f, ry2 + 25.0f);
+                        D2D1_RECT_F siInc = D2D1::RectF(siDec.right + 48.0f, ry2 + 1.0f, siDec.right + 74.0f, ry2 + 25.0f);
+                        m_d2d.DrawButton(siDec, L"−", false, en && anyStats && m_hoverZoneId == Z_TB_STATS_INT_DEC, !(en && anyStats));
+                        m_d2d.DrawTextStr(std::to_wstring(cfg.taskbarStatsIntervalSec) + Loc(L" s", L" sn"),
+                                          D2D1::RectF(siDec.right, ry2, siInc.left, ry2 + 26.0f),
+                                          m_d2d.FontMono(), (en && anyStats) ? Theme::TextPrimary : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        m_d2d.DrawButton(siInc, L"+", false, en && anyStats && m_hoverZoneId == Z_TB_STATS_INT_INC, !(en && anyStats));
+                        if (en && anyStats) {
+                            m_zones.push_back({Z_TB_STATS_INT_DEC, siDec});
+                            m_zones.push_back({Z_TB_STATS_INT_INC, siInc});
+                        }
+                        wy += 114.0f + 10.0f;
+                    } else if (wid == L"speed_test") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uEC4A", Loc(L"Speed Test Widget", L"Hız Testi Göstergesi"), cfg.taskbarShowSpeedTest, Z_TB_SPEEDTEST);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"drives") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uEDA2", Loc(L"Disk Drives Widget", L"Disk Sürücüleri Göstergesi"), cfg.taskbarShowDrives, Z_TB_DRIVES);
+                        wy += 42.0f + 10.0f;
+                    } else if (wid == L"recycle_bin") {
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE74D", Loc(L"Recycle Bin Widget", L"Geri Dönüşüm Kutusu"), cfg.taskbarShowRecycleBin, Z_TB_RECYCLE);
+                        wy += 42.0f + 10.0f;
+                    }
+                }
+            }
+
+            m_d2d.DrawTextStr(Loc(L"Order inside each zone runs Left → Right (top item is leftmost, bottom item is rightmost).",
+                                  L"Her bölge içindeki sıra Soldan → Sağa işler (en üstteki en solda, en alttaki en sağda görünür)."),
+                              D2D1::RectF(wCard.left + 18.0f, wCard.bottom - 24.0f, wCard.right - 16.0f, wCard.bottom - 6.0f),
                               m_d2d.FontSmall(), Theme::TextMuted);
-            wy += 24.0f;
-
-            // Row A: Weather auto-location & city
-            bool weaEn = en && cfg.taskbarShowWeather;
-            m_d2d.DrawTextStr(Loc(L"Weather:", L"Hava:"), D2D1::RectF(wCard.left + 20.0f, wy, wCard.left + 84.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), weaEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F waBtn = D2D1::RectF(wCard.left + 86.0f, wy + 1.0f, wCard.left + 216.0f, wy + 27.0f);
-            m_d2d.DrawButton(waBtn, cfg.weatherAutoLocation ? Loc(L"Auto Location", L"Otomatik Konum") : Loc(L"Manual City", L"Manuel Şehir"),
-                             cfg.weatherAutoLocation, weaEn && m_hoverZoneId == Z_TB_WEATHER_AUTO, !weaEn);
-            std::wstring cityLbl = cfg.weatherCity.empty() ? Loc(L"Set City...", L"Şehir Seç...") : (L"\uE707 " + cfg.weatherCity);
-            D2D1_RECT_F wcBtn = D2D1::RectF(wCard.left + 224.0f, wy + 1.0f, wCard.left + 394.0f, wy + 27.0f);
-            m_d2d.DrawButton(wcBtn, cityLbl, false, weaEn && m_hoverZoneId == Z_TB_WEATHER_CITY, !weaEn);
-            if (weaEn) {
-                m_zones.push_back({Z_TB_WEATHER_AUTO, waBtn});
-                m_zones.push_back({Z_TB_WEATHER_CITY, wcBtn});
-            }
-            wy += 34.0f;
-
-            // Row B: AI Limits Display & Window mode
-            bool aiEn = en && cfg.taskbarShowAiLimits;
-            m_d2d.DrawTextStr(Loc(L"AI Limits:", L"AI Limiti:"), D2D1::RectF(wCard.left + 20.0f, wy, wCard.left + 84.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), aiEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F aiDispBtn = D2D1::RectF(wCard.left + 86.0f, wy + 1.0f, wCard.left + 216.0f, wy + 27.0f);
-            m_d2d.DrawButton(aiDispBtn, cfg.taskbarAiLimitsDisplayMode == 0 ? Loc(L"Percentage (%)", L"Yüzde (%)") : Loc(L"Circular Ring", L"Dairesel Halka"),
-                             false, aiEn && m_hoverZoneId == Z_TB_AI_DISPLAY, !aiEn);
-            D2D1_RECT_F aiWinBtn = D2D1::RectF(wCard.left + 224.0f, wy + 1.0f, wCard.left + 360.0f, wy + 27.0f);
-            m_d2d.DrawButton(aiWinBtn, cfg.taskbarAiLimitsWindowMode == 0 ? Loc(L"5-Hour Window", L"5 Saatlik Limit") : Loc(L"Weekly Window", L"Haftalık Limit"),
-                             false, aiEn && m_hoverZoneId == Z_TB_AI_WINDOW, !aiEn);
-            if (aiEn) {
-                m_zones.push_back({Z_TB_AI_DISPLAY, aiDispBtn});
-                m_zones.push_back({Z_TB_AI_WINDOW, aiWinBtn});
-            }
-            wy += 34.0f;
-
-            // Row C: Speed Test Position & Recycle Bin Position
-            bool stEn = en && cfg.taskbarShowSpeedTest;
-            bool rbEn = en && cfg.taskbarShowRecycleBin;
-            m_d2d.DrawTextStr(Loc(L"Speed Test:", L"Hız Testi:"), D2D1::RectF(wCard.left + 20.0f, wy, wCard.left + 94.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), stEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F stPosBtn = D2D1::RectF(wCard.left + 96.0f, wy + 1.0f, wCard.left + 186.0f, wy + 27.0f);
-            m_d2d.DrawButton(stPosBtn, cfg.taskbarSpeedTestPosition == 0 ? Loc(L"Left", L"Sol") : Loc(L"Right", L"Sağ"),
-                             false, stEn && m_hoverZoneId == Z_TB_SPEEDTEST_POS, !stEn);
-
-            m_d2d.DrawTextStr(Loc(L"Recycle Bin:", L"Geri Dönüşüm:"), D2D1::RectF(wCard.left + 204.0f, wy, wCard.left + 300.0f, wy + 28.0f),
-                              m_d2d.FontSmall(), rbEn ? Theme::TextPrimary : Theme::TextMuted);
-            D2D1_RECT_F rbPosBtn = D2D1::RectF(wCard.left + 302.0f, wy + 1.0f, wCard.left + 448.0f, wy + 27.0f);
-            m_d2d.DrawButton(rbPosBtn, CustomTaskbar::RecycleBinPositionName(cfg.taskbarRecycleBinPosition),
-                             false, rbEn && m_hoverZoneId == Z_TB_RECYCLE_POS, !rbEn);
-            if (stEn) m_zones.push_back({Z_TB_SPEEDTEST_POS, stPosBtn});
-            if (rbEn) m_zones.push_back({Z_TB_RECYCLE_POS, rbPosBtn});
 
             y += wCardH + 14.0f;
         }
@@ -3595,6 +3701,69 @@ void ControlCenter::HandleClick(float x, float y) {
             return;
         }
 
+        if (z.id >= Z_TB_LAYOUT_TAB_0 && z.id <= Z_TB_LAYOUT_TAB_2) {
+            m_tbLayoutZone = z.id - Z_TB_LAYOUT_TAB_0;
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+        if (z.id == Z_TB_LAYOUT_RESET) {
+            cfg.ResetTaskbarLayoutToDefault();
+            cfg.Save();
+            if (m_onConfigChanged) m_onConfigChanged();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+        if (z.id >= Z_TB_WID_UP_BASE && z.id < Z_TB_WID_UP_BASE + 20) {
+            size_t idx = static_cast<size_t>(z.id - Z_TB_WID_UP_BASE);
+            if (idx < m_tbLayoutItemsCache.size()) {
+                cfg.MoveTaskbarItemInZone(m_tbLayoutItemsCache[idx], -1);
+                cfg.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_WID_DOWN_BASE && z.id < Z_TB_WID_DOWN_BASE + 20) {
+            size_t idx = static_cast<size_t>(z.id - Z_TB_WID_DOWN_BASE);
+            if (idx < m_tbLayoutItemsCache.size()) {
+                cfg.MoveTaskbarItemInZone(m_tbLayoutItemsCache[idx], +1);
+                cfg.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_ITEM_MOVE_L_BASE && z.id < Z_TB_ITEM_MOVE_L_BASE + 20) {
+            size_t idx = static_cast<size_t>(z.id - Z_TB_ITEM_MOVE_L_BASE);
+            if (idx < m_tbLayoutItemsCache.size()) {
+                cfg.SetTaskbarItemZone(m_tbLayoutItemsCache[idx], 0);
+                cfg.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_ITEM_MOVE_C_BASE && z.id < Z_TB_ITEM_MOVE_C_BASE + 20) {
+            size_t idx = static_cast<size_t>(z.id - Z_TB_ITEM_MOVE_C_BASE);
+            if (idx < m_tbLayoutItemsCache.size()) {
+                cfg.SetTaskbarItemZone(m_tbLayoutItemsCache[idx], 1);
+                cfg.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+        if (z.id >= Z_TB_ITEM_MOVE_R_BASE && z.id < Z_TB_ITEM_MOVE_R_BASE + 20) {
+            size_t idx = static_cast<size_t>(z.id - Z_TB_ITEM_MOVE_R_BASE);
+            if (idx < m_tbLayoutItemsCache.size()) {
+                cfg.SetTaskbarItemZone(m_tbLayoutItemsCache[idx], 2);
+                cfg.Save();
+                if (m_onConfigChanged) m_onConfigChanged();
+                InvalidateRect(m_hwnd, nullptr, FALSE);
+            }
+            return;
+        }
+
         switch (z.id) {
         case Z_START_OPEN_NOW:
             if (m_onOpenStartMenu) m_onOpenStartMenu();
@@ -4176,6 +4345,24 @@ void ControlCenter::HandleClick(float x, float y) {
             break;
         case Z_TB_OV_PAD_INC:
             cfg.taskbarTrayOverflowPadding = std::clamp(cfg.taskbarTrayOverflowPadding + 2, 4, 24);
+            break;
+        case Z_TB_WEATHER_POS:
+            cfg.taskbarWeatherPosition = (cfg.taskbarWeatherPosition == 0) ? 1 : 0;
+            break;
+        case Z_TB_AI_POS:
+            cfg.taskbarAiLimitsPosition = (cfg.taskbarAiLimitsPosition == 0) ? 1 : 0;
+            break;
+        case Z_TB_MEDIA_POS:
+            cfg.taskbarMediaPosition = (cfg.taskbarMediaPosition == 0) ? 1 : 0;
+            break;
+        case Z_TB_STATS_POS:
+            cfg.taskbarStatsPosition = (cfg.taskbarStatsPosition == 0) ? 1 : 0;
+            break;
+        case Z_TB_DRIVES_POS:
+            cfg.taskbarDrivesPosition = (cfg.taskbarDrivesPosition == 0) ? 1 : 0;
+            break;
+        case Z_TB_APPS_ALIGN:
+            cfg.taskbarAppsAlignment = (cfg.taskbarAppsAlignment + 1) % 3;
             break;
         case Z_TB_TRAY:
             cfg.taskbarShowTrayIcons = !cfg.taskbarShowTrayIcons;
