@@ -5,6 +5,8 @@
 #include "core/ui_tooltip.h"
 
 #include <algorithm>
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <windowsx.h>
 
 namespace {
@@ -34,6 +36,120 @@ std::wstring FormatShortTime(const FILETIME& ft) {
         return buf;
     }
     return Loc(L"Now", L"Şimdi");
+}
+
+std::wstring ExpandKnownFolderPrefix(const std::wstring& path) {
+    if (path.size() < 40 || path[0] != L'{') return path;
+    size_t closeBrace = path.find(L'}');
+    if (closeBrace == std::wstring::npos) return path;
+
+    std::wstring guidStr = path.substr(0, closeBrace + 1);
+    GUID kfId{};
+    if (FAILED(CLSIDFromString(guidStr.c_str(), &kfId))) return path;
+
+    wchar_t* kfPath = nullptr;
+    if (FAILED(SHGetKnownFolderPath(kfId, 0, nullptr, &kfPath)) || !kfPath) return path;
+
+    std::wstring expanded = kfPath;
+    CoTaskMemFree(kfPath);
+    if (closeBrace + 1 < path.size()) {
+        expanded += path.substr(closeBrace + 1);
+    }
+    return expanded;
+}
+
+std::wstring FindExePathForAppName(const std::wstring& appName) {
+    if (appName.empty()) return {};
+    std::wstring needle = appName;
+    CharLowerBuffW(needle.data(), static_cast<DWORD>(needle.size()));
+    if (needle == L"windows" || needle == L"system" || needle == L"sistem") return {};
+
+    struct SearchCtx {
+        std::wstring needle;
+        std::wstring exactExe;
+        std::wstring partialExe;
+    } ctx{ needle, {}, {} };
+
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<SearchCtx*>(lp);
+        if (!IsWindowVisible(hwnd) && !IsIconic(hwnd)) return TRUE;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (!pid) return TRUE;
+
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) return TRUE;
+        wchar_t exe[MAX_PATH] = {};
+        DWORD sz = MAX_PATH;
+        bool ok = QueryFullProcessImageNameW(hProc, 0, exe, &sz) != FALSE;
+        CloseHandle(hProc);
+        if (!ok || !exe[0]) return TRUE;
+
+        std::wstring base = PathFindFileNameW(exe);
+        if (base.size() > 4 && _wcsicmp(base.c_str() + base.size() - 4, L".exe") == 0) {
+            base.resize(base.size() - 4);
+        }
+        CharLowerBuffW(base.data(), static_cast<DWORD>(base.size()));
+
+        if (base == c->needle) {
+            c->exactExe = exe;
+            return FALSE;
+        }
+        if (c->partialExe.empty()) {
+            if (base.find(c->needle) != std::wstring::npos) {
+                c->partialExe = exe;
+            } else {
+                wchar_t title[256] = {};
+                if (GetWindowTextW(hwnd, title, 256) > 0) {
+                    std::wstring lt = title;
+                    CharLowerBuffW(lt.data(), static_cast<DWORD>(lt.size()));
+                    if (lt.find(c->needle) != std::wstring::npos) {
+                        c->partialExe = exe;
+                    }
+                }
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+
+    return !ctx.exactExe.empty() ? ctx.exactExe : ctx.partialExe;
+}
+
+ComPtr<ID2D1Bitmap> ResolveNotificationAppIcon(D2DRenderer& d2d, const NotificationItem& item) {
+    // 1. Explicit notification image from payload
+    if (!item.imagePath.empty()) {
+        if (auto bmp = d2d.CreateBitmapFromFile(item.imagePath)) return bmp;
+    }
+
+    // 2. Direct executable / KnownFolder-prefixed path in appId
+    if (!item.appId.empty()) {
+        std::wstring candidate = ExpandKnownFolderPrefix(item.appId);
+        DWORD attrs = GetFileAttributesW(candidate.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (auto bmp = d2d.CreateBitmapFromShellPath(candidate)) return bmp;
+        }
+
+        // 3. AppsFolder lookup by AUMID (works for UWP, MSIX, and registered Win32/Electron apps)
+        ComPtr<IShellItemImageFactory> factory;
+        std::wstring appsPath = L"shell:AppsFolder\\" + item.appId;
+        if (SUCCEEDED(SHCreateItemFromParsingName(appsPath.c_str(), nullptr, IID_PPV_ARGS(&factory))) && factory) {
+            HBITMAP hBmp = nullptr;
+            if (SUCCEEDED(factory->GetImage(SIZE{ 48, 48 }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hBmp)) && hBmp) {
+                auto bmp = d2d.CreateBitmapFromHBitmap(hBmp);
+                DeleteObject(hBmp);
+                if (bmp) return bmp;
+            }
+        }
+    }
+
+    // 4. Fallback: running application executable matching appName
+    std::wstring exePath = FindExePathForAppName(item.appName);
+    if (!exePath.empty()) {
+        if (auto bmp = d2d.CreateBitmapFromShellPath(exePath)) return bmp;
+    }
+
+    return nullptr;
 }
 
 } // namespace
@@ -71,12 +187,17 @@ void NotificationToast::Show(const NotificationItem& item) {
     card->item = item;
     card->durationMs = durMs;
     card->remainingMs = durMs;
-    card->heightDip = item.body.empty() ? 78 : (item.body.size() > 75 ? 112 : 96);
+    bool duplicateTitle = item.title.empty() || _wcsicmp(item.appName.c_str(), item.title.c_str()) == 0;
+    if (duplicateTitle) {
+        card->heightDip = item.body.empty() ? 66 : (item.body.size() > 75 ? 98 : 80);
+    } else {
+        card->heightDip = item.body.empty() ? 78 : (item.body.size() > 75 ? 112 : 96);
+    }
 
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kToastClassName,
-        L"WinCustomizer Notification",
+        L"doors Notification",
         WS_POPUP,
         -2000, -2000, kCardWidthDip, card->heightDip,
         nullptr, nullptr, GetModuleHandleW(nullptr), card.get());
@@ -175,27 +296,19 @@ void NotificationToast::PaintCard(ToastCard* card) {
     D2D1_RECT_F outer = D2D1::RectF(0.5f, 0.5f, sz.width - 0.5f, sz.height - 0.5f);
     card->d2d.StrokeRoundRect(outer, 10.0f, card->hovered ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
-    // Left accent strip
-    D2D1_RECT_F strip = D2D1::RectF(1.0f, 10.0f, 4.0f, sz.height - 12.0f);
-    card->d2d.FillRoundRect(strip, 1.5f, Theme::Accent);
-
-    // App badge or notification image
-    float contentLeft = 16.0f;
-    if (!card->imageLoaded && !card->item.imagePath.empty()) {
+    // App icon (only shown if resolved; no generic bell placeholder)
+    if (!card->imageLoaded) {
         card->imageLoaded = true;
-        card->imageBmp = card->d2d.CreateBitmapFromFile(card->item.imagePath);
+        card->imageBmp = ResolveNotificationAppIcon(card->d2d, card->item);
     }
 
-    D2D1_RECT_F iconBox = D2D1::RectF(14.0f, 14.0f, 50.0f, 50.0f);
+    float contentLeft = 16.0f;
     if (card->imageBmp) {
+        float iconTop = std::max(12.0f, (sz.height - 36.0f) * 0.5f);
+        D2D1_RECT_F iconBox = D2D1::RectF(14.0f, iconTop, 50.0f, iconTop + 36.0f);
         rt->DrawBitmap(card->imageBmp.Get(), iconBox);
-    } else {
-        card->d2d.FillRoundRect(iconBox, 9.0f, Theme::BgElevated);
-        card->d2d.StrokeRoundRect(iconBox, 9.0f, Theme::BorderSubtle, 1.0f);
-        card->d2d.DrawTextStr(L"\uEA8F", iconBox, card->d2d.FontIcon(), Theme::AccentHover,
-                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        contentLeft = 60.0f;
     }
-    contentLeft = 60.0f;
 
     // Close button (top-right)
     card->closeRect = D2D1::RectF(sz.width - 32.0f, 8.0f, sz.width - 10.0f, 30.0f);
@@ -213,35 +326,47 @@ void NotificationToast::PaintCard(ToastCard* card) {
                               DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
-    // App name (top subtle line)
     float textRight = sz.width - (card->hovered ? 38.0f : 66.0f);
-    card->d2d.DrawTextStr(card->item.appName,
-                          D2D1::RectF(contentLeft, 10.0f, textRight, 26.0f),
-                          card->d2d.FontSmall(), Theme::TextSecondary,
-                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    bool duplicateTitle = card->item.title.empty() ||
+                          _wcsicmp(card->item.appName.c_str(), card->item.title.c_str()) == 0;
 
-    // Title
-    card->d2d.DrawTextStr(card->item.title,
-                          D2D1::RectF(contentLeft, 27.0f, sz.width - 14.0f, 47.0f),
-                          card->d2d.FontHeading(), Theme::TextPrimary,
-                          DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
-
-    // Body
-    if (!card->item.body.empty()) {
-        card->d2d.DrawTextStr(card->item.body,
-                              D2D1::RectF(contentLeft, 48.0f, sz.width - 14.0f, sz.height - 10.0f),
+    if (duplicateTitle) {
+        const std::wstring& heading = card->item.title.empty() ? card->item.appName : card->item.title;
+        if (card->item.body.empty()) {
+            card->d2d.DrawTextStr(heading,
+                                  D2D1::RectF(contentLeft, 14.0f, textRight, 50.0f),
+                                  card->d2d.FontHeading(), Theme::TextPrimary,
+                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+        } else {
+            card->d2d.DrawTextStr(heading,
+                                  D2D1::RectF(contentLeft, 12.0f, textRight, 32.0f),
+                                  card->d2d.FontHeading(), Theme::TextPrimary,
+                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+            card->d2d.DrawTextStr(card->item.body,
+                                  D2D1::RectF(contentLeft, 34.0f, sz.width - 14.0f, sz.height - 10.0f),
+                                  card->d2d.FontSmall(), Theme::TextSecondary,
+                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+        }
+    } else {
+        // App name (top subtle line)
+        card->d2d.DrawTextStr(card->item.appName,
+                              D2D1::RectF(contentLeft, 10.0f, textRight, 26.0f),
                               card->d2d.FontSmall(), Theme::TextSecondary,
-                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-    }
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 
-    // Remaining time progress bar along bottom
-    float ratio = card->durationMs > 0
-        ? std::clamp(static_cast<float>(card->remainingMs) / static_cast<float>(card->durationMs), 0.0f, 1.0f)
-        : 0.0f;
-    float barW = (sz.width - 20.0f) * ratio;
-    if (barW > 1.0f) {
-        D2D1_RECT_F prog = D2D1::RectF(10.0f, sz.height - 4.0f, 10.0f + barW, sz.height - 1.5f);
-        card->d2d.FillRoundRect(prog, 1.2f, card->hovered ? Theme::TextMuted : Theme::Accent);
+        // Title
+        card->d2d.DrawTextStr(card->item.title,
+                              D2D1::RectF(contentLeft, 27.0f, sz.width - 14.0f, 47.0f),
+                              card->d2d.FontHeading(), Theme::TextPrimary,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+
+        // Body
+        if (!card->item.body.empty()) {
+            card->d2d.DrawTextStr(card->item.body,
+                                  D2D1::RectF(contentLeft, 48.0f, sz.width - 14.0f, sz.height - 10.0f),
+                                  card->d2d.FontSmall(), Theme::TextSecondary,
+                                  DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+        }
     }
 
     card->d2d.EndDraw();
@@ -254,7 +379,7 @@ void NotificationToast::HandleClick(ToastCard* card, float x, float y) {
         return;
     }
     NotificationItem copy = card->item;
-    NotificationManager::Instance().MarkRead(copy.uid);
+    NotificationManager::Instance().DismissItem(copy.uid);
     DismissCard(card);
     NotificationManager::Instance().ActivateApp(copy);
 }
@@ -329,7 +454,6 @@ LRESULT CALLBACK NotificationToast::CardWndProc(HWND hwnd, UINT msg, WPARAM wPar
                     Instance().DismissCard(card);
                     return 0;
                 }
-                InvalidateRect(hwnd, nullptr, FALSE);
             }
         }
         return 0;

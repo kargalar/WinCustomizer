@@ -345,7 +345,7 @@ void DeviceBatteryPopup::ShowContextMenu(POINT screenPt, float localX, float loc
                              [this, key, defName]() { PromptRenameDevice(key, defName); }});
             items.push_back({Loc(L"Change Icon...", L"Simgeyi Değiştir..."), L"", L"\uE771", false, false, false, true,
                              [this, key, screenPt]() { ShowIconPickerMenu(key, screenPt); }});
-            items.push_back({hidden ? Loc(L"Show on Taskbar", L"Görev Çubuğunda Göster") : Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"),
+            items.push_back({hidden ? Loc(L"Show on Status", L"Status'ta Göster") : Loc(L"Hide from Status", L"Status'tan Gizle"),
                              L"", hidden ? L"\uE7B3" : L"\uED1A", false, false, false, true,
                              [this, key, hidden]() {
                                  auto& cfg = AppConfig::Instance();
@@ -447,7 +447,7 @@ LRESULT CALLBACK DeviceBatteryPopup::WndProc(HWND hwnd, UINT msg, WPARAM wParam,
         } else if (hVis >= 0 && hVis < static_cast<int>(self->m_rowHits.size())) {
             bool hidden = AppConfig::Instance().IsBatteryDeviceHidden(self->m_rowHits[hVis].deviceKey);
             UiTooltip::Instance().Update(hwnd,
-                hidden ? Loc(L"Show on Taskbar", L"Görev Çubuğunda Göster") : Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"),
+                hidden ? Loc(L"Show on Status", L"Status'ta Göster") : Loc(L"Hide from Status", L"Status'tan Gizle"),
                 self->m_rowHits[hVis].visBtnRect);
         } else {
             UiTooltip::Instance().Hide(hwnd);

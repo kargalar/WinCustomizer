@@ -11,6 +11,7 @@
 #include "ui/volume_mixer.h"
 #include "ui/action_center.h"
 #include "ui/start_menu.h"
+#include "ui/tray_icon.h"
 #include "ui/weather_popup.h"
 #include "ui/ai_limits_popup.h"
 #include "ui/media_popup.h"
@@ -71,9 +72,13 @@ constexpr UINT WM_APP_WEATHER_UPDATED   = WM_APP + 262;
 constexpr UINT WM_APP_AI_LIMITS_UPDATED = WM_APP + 263;
 constexpr UINT WM_APP_BATTERY_UPDATED   = WM_APP + 264;
 constexpr UINT WM_APP_APPS_REFRESH      = WM_APP + 265;
-constexpr UINT WM_APP_RECYCLE_REFRESH   = WM_APP + 266;
-constexpr UINT WM_APP_SPEEDTEST_UPDATED = WM_APP + 267;
-constexpr uint32_t kShellTraySignature  = 0x34753423;
+constexpr UINT WM_APP_RECYCLE_REFRESH      = WM_APP + 266;
+constexpr UINT WM_APP_SPEEDTEST_UPDATED    = WM_APP + 267;
+constexpr UINT WM_APP_STATS_UPDATED        = WM_APP + 268;
+constexpr UINT WM_APP_RECYCLE_UPDATED      = WM_APP + 269;
+constexpr UINT WM_APP_DRIVES_UPDATED       = WM_APP + 270;
+constexpr UINT WM_APP_TRAY_SNAPSHOT_READY  = WM_APP + 271;
+constexpr uint32_t kShellTraySignature     = 0x34753423;
 
 #pragma pack(push, 1)
 struct NotifyIconData32 {
@@ -605,8 +610,8 @@ std::wstring CustomTaskbar::ActionName(TaskbarActionType a) {
     case TaskbarActionType::PrevVirtualDesktop:   return Loc(L"Previous Desktop", L"Önceki Masaüstü");
     case TaskbarActionType::TaskView:             return Loc(L"Task View (Win+Tab)", L"Görev Görünümü (Win+Tab)");
     case TaskbarActionType::MinimizeAll:          return Loc(L"Minimize All Windows", L"Tüm Pencereleri Küçült");
-    case TaskbarActionType::OpenStartMenu:        return Loc(L"Custom Start Menu", L"Özel Başlat Menüsü");
-    case TaskbarActionType::OpenExplorer:         return Loc(L"Custom File Explorer", L"Özel Dosya Yöneticisi");
+    case TaskbarActionType::OpenStartMenu:        return L"Home";
+    case TaskbarActionType::OpenExplorer:         return L"File Manager";
     case TaskbarActionType::OpenControlCenter:    return Loc(L"Control Center", L"Kontrol Merkezi");
     case TaskbarActionType::ToggleNotifications:  return Loc(L"Notification Center", L"Bildirim Merkezi");
     case TaskbarActionType::OpenClipboard:        return Loc(L"Clipboard History", L"Pano Geçmişi");
@@ -683,7 +688,7 @@ void CustomTaskbar::ApplyConfig() {
             if (cfg.taskbarShowBattery || cfg.taskbarDeviceConnectToast) {
                 DeviceBatteryService::Instance().SetNotifyTarget(m_hwnd, WM_APP_BATTERY_UPDATED);
                 DeviceBatteryService::Instance().RefreshAsync(false);
-                SetTimer(m_hwnd, kTimerBatteryRefresh, 2500, nullptr);
+                SetTimer(m_hwnd, kTimerBatteryRefresh, 15000, nullptr);
             } else {
                 KillTimer(m_hwnd, kTimerBatteryRefresh);
                 KillTimer(m_hwnd, kTimerBatteryDebounce);
@@ -1154,8 +1159,8 @@ void CustomTaskbar::ShowFallbackTrayAppMenu(const TrayAppIcon& copy, POINT scree
     std::vector<DarkMenuItem> items;
     if (copy.pid == GetCurrentProcessId()) {
         items.push_back({Loc(L"Control Center", L"Kontrol Merkezi"), L"", L"\uE713", false, true, false, true, m_onControlCenter});
-        items.push_back({Loc(L"Custom Start Menu", L"Özel Başlat Menüsü"), L"Win", L"\uE80F", false, false, false, true, m_onStart});
-        items.push_back({Loc(L"Open Custom Explorer", L"Özel Explorer'ı Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
+        items.push_back({L"Home", L"Win", L"\uE80F", false, false, false, true, m_onStart});
+        items.push_back({Loc(L"Open File Manager", L"File Manager'ı Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Optimize Memory", L"Belleği Optimize Et"), L"", L"\uE945", false, false, false, true,
                          []() { WinUtils::TrimWorkingSet(); }});
@@ -1372,7 +1377,7 @@ void CustomTaskbar::Enable() {
     DeviceBatteryService::Instance().SetNotifyTarget(m_hwnd, WM_APP_BATTERY_UPDATED);
     if (AppConfig::Instance().taskbarShowBattery || AppConfig::Instance().taskbarDeviceConnectToast) {
         DeviceBatteryService::Instance().RefreshAsync(false);
-        SetTimer(m_hwnd, kTimerBatteryRefresh, 2500, nullptr);
+        SetTimer(m_hwnd, kTimerBatteryRefresh, 15000, nullptr);
     }
     SpeedTestService::Instance().SetNotifyTarget(m_hwnd, WM_APP_SPEEDTEST_UPDATED);
     if (!m_devNotify && m_hwnd) {
@@ -1401,8 +1406,14 @@ void CustomTaskbar::Disable() {
     SpeedTestPopup::Instance().Hide();
     VolumeMixerPopup::Instance().Hide();
     ShutdownGpuMonitor();
-    m_stats.hasCpuSample = false;
-    m_stats.hasNetSample = false;
+    {
+        std::lock_guard<std::mutex> lk(m_bgStatsMutex);
+        m_bgStats.hasCpuSample = false;
+        m_bgStats.hasNetSample = false;
+    }
+    m_hwndIconCache.clear();
+    m_pidExeCache.clear();
+    m_lastClockMinute = 0xFFFF;
     if (m_dragGhostHwnd) {
         DestroyWindow(m_dragGhostHwnd);
         m_dragGhostHwnd = nullptr;
@@ -1467,6 +1478,7 @@ void CustomTaskbar::ClearIconCache() {
         if (h) DestroyIcon(h);
     }
     m_exeIconHandles.clear();
+    m_exeIconMtimes.clear();
 }
 
 ID2D1Bitmap* CustomTaskbar::GetOrCreateIconBitmap(HICON hIcon) {
@@ -1553,19 +1565,32 @@ ID2D1Bitmap* CustomTaskbar::GetOrCreateIconBitmapForTarget(ID2D1RenderTarget* rt
     return nullptr;
 }
 
-void CustomTaskbar::RefreshRunningApps() {
+bool CustomTaskbar::RefreshRunningApps() {
     HWND fg = GetForegroundWindow();
     const auto& cfg = AppConfig::Instance();
     const bool collectStates = cfg.taskbarStateIndicators;
+    ULONGLONG nowTick = GetTickCount64();
+    const bool pollProgressNow = ((++m_progressPollCounter % 4) == 0);
 
     // Clear foreground and closed windows from flashing set
     if (fg) m_flashingWindows.erase(fg);
-    ULONGLONG nowTick = GetTickCount64();
     for (auto it = m_flashingWindows.begin(); it != m_flashingWindows.end(); ) {
         if (!IsWindow(it->first) || (nowTick - it->second) > 60000ULL) {
             it = m_flashingWindows.erase(it);
         } else {
             ++it;
+        }
+    }
+
+    // Map previous progress state so intermediate ticks don't need EnumChildWindows + SendMessageTimeoutW
+    std::unordered_map<HWND, std::pair<AppProgressState, float>> prevProgress;
+    std::unordered_map<HWND, bool> prevBusy;
+    if (!pollProgressNow && collectStates && cfg.taskbarIndicatorProgress) {
+        prevProgress.reserve(m_apps.size());
+        prevBusy.reserve(m_apps.size());
+        for (const auto& a : m_apps) {
+            prevProgress[a.hwnd] = {a.progressState, a.progressValue};
+            prevBusy[a.hwnd] = a.isBusy;
         }
     }
 
@@ -1582,17 +1607,22 @@ void CustomTaskbar::RefreshRunningApps() {
     }
 
     std::vector<RunningApp> next;
-    std::unordered_map<DWORD, std::wstring> pidExeCache;
     struct Ctx {
         std::vector<RunningApp>* out;
         HWND fg;
         IVirtualDesktopManager* vdm;
         bool collectStates;
         bool checkProgress;
+        bool pollProgressNow;
+        ULONGLONG nowTick;
+        std::unordered_map<HWND, CachedHwndIcon>* iconCache;
         std::unordered_map<DWORD, std::wstring>* pidExeCache;
         const std::unordered_map<HWND, ULONGLONG>* flashing;
+        const std::unordered_map<HWND, std::pair<AppProgressState, float>>* prevProgress;
+        const std::unordered_map<HWND, bool>* prevBusy;
     };
-    Ctx ctx{&next, fg, m_vdm.Get(), collectStates, cfg.taskbarIndicatorProgress, &pidExeCache, &m_flashingWindows};
+    Ctx ctx{&next, fg, m_vdm.Get(), collectStates, cfg.taskbarIndicatorProgress, pollProgressNow, nowTick,
+            &m_hwndIconCache, &m_pidExeCache, &m_flashingWindows, &prevProgress, &prevBusy};
 
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lp);
@@ -1605,7 +1635,15 @@ void CustomTaskbar::RefreshRunningApps() {
         RunningApp app{};
         app.hwnd = hwnd;
         app.title = title;
-        app.hIcon = ExtractWindowIcon(hwnd);
+
+        // Reuse cached HICON for 4 seconds to avoid cross-process SendMessageTimeoutW(WM_GETICON) every 400ms
+        auto icIt = c->iconCache->find(hwnd);
+        if (icIt != c->iconCache->end() && icIt->second.hIcon && (c->nowTick - icIt->second.tick) < 4000ULL) {
+            app.hIcon = icIt->second.hIcon;
+        } else {
+            app.hIcon = ExtractWindowIcon(hwnd);
+            (*c->iconCache)[hwnd] = {app.hIcon, c->nowTick};
+        }
         app.isActive = (hwnd == c->fg);
 
         if (c->collectStates) {
@@ -1642,7 +1680,7 @@ void CustomTaskbar::RefreshRunningApps() {
             // Attention (flashing)
             app.isFlashing = (c->flashing->find(hwnd) != c->flashing->end());
 
-            // Busy / Progress detection
+            // Busy / Progress detection (throttled child enumeration + skip non-Win32 browser/UWP frames)
             if (c->checkProgress) {
                 if (IsHungAppWindow(hwnd)) {
                     app.isBusy = true;
@@ -1650,7 +1688,30 @@ void CustomTaskbar::RefreshRunningApps() {
                 } else {
                     float pct = 0.0f;
                     uint8_t stCode = 0;
-                    if (QueryChildProgressBar(hwnd, pct, stCode) || ExtractTitleProgress(app.title, pct, stCode)) {
+                    bool gotProgress = false;
+                    if (c->pollProgressNow) {
+                        wchar_t cls[64] = {};
+                        GetClassNameW(hwnd, cls, 64);
+                        bool skipChildScan = (_wcsicmp(cls, L"Chrome_WidgetWin_1") == 0 ||
+                                              _wcsicmp(cls, L"MozillaWindowClass") == 0 ||
+                                              _wcsicmp(cls, L"ApplicationFrameWindow") == 0);
+                        gotProgress = (!skipChildScan && QueryChildProgressBar(hwnd, pct, stCode)) ||
+                                      ExtractTitleProgress(app.title, pct, stCode);
+                    } else if (ExtractTitleProgress(app.title, pct, stCode)) {
+                        gotProgress = true;
+                    } else {
+                        auto pp = c->prevProgress->find(hwnd);
+                        if (pp != c->prevProgress->end()) {
+                            app.progressState = pp->second.first;
+                            app.progressValue = pp->second.second;
+                        }
+                        auto pb = c->prevBusy->find(hwnd);
+                        if (pb != c->prevBusy->end()) {
+                            app.isBusy = pb->second;
+                        }
+                    }
+
+                    if (gotProgress) {
                         app.progressValue = pct;
                         if (stCode == 1) app.progressState = AppProgressState::Normal;
                         else if (stCode == 2) app.progressState = AppProgressState::Paused;
@@ -1670,6 +1731,22 @@ void CustomTaskbar::RefreshRunningApps() {
         c->out->push_back(std::move(app));
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
+
+    // Periodically prune stale HWND icon cache & PID exe cache entries
+    if (m_hwndIconCache.size() > 64) {
+        for (auto it = m_hwndIconCache.begin(); it != m_hwndIconCache.end(); ) {
+            if (!IsWindow(it->first)) it = m_hwndIconCache.erase(it);
+            else ++it;
+        }
+    }
+    if (m_pidExeCache.size() > 128) {
+        std::set<DWORD> activePids;
+        for (const auto& a : next) if (a.pid) activePids.insert(a.pid);
+        for (auto it = m_pidExeCache.begin(); it != m_pidExeCache.end(); ) {
+            if (activePids.find(it->first) == activePids.end()) it = m_pidExeCache.erase(it);
+            else ++it;
+        }
+    }
 
     // Count windows per app (by exeName) & match NotificationManager unread counts
     if (collectStates) {
@@ -1705,8 +1782,27 @@ void CustomTaskbar::RefreshRunningApps() {
         return reinterpret_cast<uintptr_t>(a.hwnd) < reinterpret_cast<uintptr_t>(b.hwnd);
     });
 
+    bool changed = (next.size() != m_apps.size());
+    if (!changed) {
+        for (size_t i = 0; i < next.size(); ++i) {
+            const auto& a = next[i];
+            const auto& b = m_apps[i];
+            if (a.hwnd != b.hwnd || a.hIcon != b.hIcon || a.isActive != b.isActive ||
+                a.windowState != b.windowState || a.isPinnedTop != b.isPinnedTop ||
+                a.isFlashing != b.isFlashing || a.isBusy != b.isBusy ||
+                a.progressState != b.progressState ||
+                std::fabs(a.progressValue - b.progressValue) > 0.005f ||
+                a.notifCount != b.notifCount || a.sameAppCount != b.sameAppCount ||
+                a.title != b.title) {
+                changed = true;
+                break;
+            }
+        }
+    }
+
     m_apps = std::move(next);
     UpdateIndicatorAnimTimer();
+    return changed;
 }
 
 void CustomTaskbar::EnsureIndicatorResources() {
@@ -1939,11 +2035,18 @@ void CustomTaskbar::DrawAppStateIndicator(ID2D1RenderTarget* rt, const RunningAp
     }
 }
 
-void CustomTaskbar::RefreshAudioBrightnessState() {
-    m_cachedVolPct = SystemMedia::GetVolumePercent();
-    m_cachedMuted = SystemMedia::IsMuted();
-    m_cachedAudioDeviceType = SystemMedia::GetDefaultAudioOutputDeviceType();
-    m_cachedBriPct = SystemMedia::GetBrightnessPercent();
+bool CustomTaskbar::RefreshAudioBrightnessState() {
+    int vol = SystemMedia::GetVolumePercent();
+    bool muted = SystemMedia::IsMuted();
+    auto devType = SystemMedia::GetDefaultAudioOutputDeviceType();
+    int bri = SystemMedia::GetBrightnessPercent();
+    bool changed = (vol != m_cachedVolPct) || (muted != m_cachedMuted) ||
+                   (devType != m_cachedAudioDeviceType) || (bri != m_cachedBriPct);
+    m_cachedVolPct = vol;
+    m_cachedMuted = muted;
+    m_cachedAudioDeviceType = devType;
+    m_cachedBriPct = bri;
+    return changed;
 }
 
 void CustomTaskbar::NotifyAudioStateChanged() {
@@ -1982,143 +2085,194 @@ void CustomTaskbar::NotifyBrightnessChanged(int percent) {
     }
 }
 
+void CustomTaskbar::NotifyMediaStateChanged() {
+    if (m_hwnd && m_active && AppConfig::Instance().taskbarShowMedia) {
+        RefreshMediaWidgetState();
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
+}
+
 void CustomTaskbar::ShutdownGpuMonitor() {
-    if (m_stats.pdhQuery) {
-        PdhCloseQuery(reinterpret_cast<PDH_HQUERY>(m_stats.pdhQuery));
-        m_stats.pdhQuery = nullptr;
-        m_stats.pdhGpuCounter = nullptr;
-        m_stats.gpuReady = false;
+    std::lock_guard<std::mutex> lk(m_bgStatsMutex);
+    if (m_bgStats.pdhQuery) {
+        PdhCloseQuery(reinterpret_cast<PDH_HQUERY>(m_bgStats.pdhQuery));
+        m_bgStats.pdhQuery = nullptr;
+        m_bgStats.pdhGpuCounter = nullptr;
+        m_bgStats.gpuReady = false;
     }
 }
 
 void CustomTaskbar::RefreshResourceStats() {
+    RefreshResourceStatsAsync();
+}
+
+void CustomTaskbar::RefreshResourceStatsAsync() {
     const auto& cfg = AppConfig::Instance();
-    if (!cfg.taskbarShowCpu && !cfg.taskbarShowRam && !cfg.taskbarShowGpu && !cfg.taskbarShowNet) {
-        return;
-    }
+    const bool wantCpu = cfg.taskbarShowCpu;
+    const bool wantRam = cfg.taskbarShowRam;
+    const bool wantGpu = cfg.taskbarShowGpu;
+    const bool wantNet = cfg.taskbarShowNet;
+    if (!wantCpu && !wantRam && !wantGpu && !wantNet) return;
 
-    // 1. CPU %
-    if (cfg.taskbarShowCpu) {
-        FILETIME ftIdle{}, ftKernel{}, ftUser{};
-        if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
-            auto toU64 = [](const FILETIME& ft) -> uint64_t {
-                return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-            };
-            uint64_t idle = toU64(ftIdle);
-            uint64_t kern = toU64(ftKernel);
-            uint64_t user = toU64(ftUser);
-            if (m_stats.hasCpuSample) {
-                uint64_t dIdle = idle - m_stats.prevIdle;
-                uint64_t dKern = kern - m_stats.prevKernel;
-                uint64_t dUser = user - m_stats.prevUser;
-                uint64_t dTotal = dKern + dUser;
-                if (dTotal > 0 && dTotal >= dIdle) {
-                    double pct = (static_cast<double>(dTotal - dIdle) * 100.0) / static_cast<double>(dTotal);
-                    m_stats.cpuPct = std::clamp(static_cast<int>(pct + 0.5), 0, 100);
+    bool expected = false;
+    if (!m_bgStatsInFlight.compare_exchange_strong(expected, true)) return;
+
+    HWND targetHwnd = m_hwnd;
+    std::thread([this, targetHwnd, wantCpu, wantRam, wantGpu, wantNet]() {
+        struct Guard {
+            std::atomic<bool>& flag;
+            ~Guard() { flag.store(false); }
+        } guard{m_bgStatsInFlight};
+
+        std::lock_guard<std::mutex> lk(m_bgStatsMutex);
+        auto& st = m_bgStats;
+
+        // 1. CPU %
+        if (wantCpu) {
+            FILETIME ftIdle{}, ftKernel{}, ftUser{};
+            if (GetSystemTimes(&ftIdle, &ftKernel, &ftUser)) {
+                auto toU64 = [](const FILETIME& ft) -> uint64_t {
+                    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+                };
+                uint64_t idle = toU64(ftIdle);
+                uint64_t kern = toU64(ftKernel);
+                uint64_t user = toU64(ftUser);
+                if (st.hasCpuSample) {
+                    uint64_t dIdle = idle - st.prevIdle;
+                    uint64_t dKern = kern - st.prevKernel;
+                    uint64_t dUser = user - st.prevUser;
+                    uint64_t dTotal = dKern + dUser;
+                    if (dTotal > 0 && dTotal >= dIdle) {
+                        double pct = (static_cast<double>(dTotal - dIdle) * 100.0) / static_cast<double>(dTotal);
+                        st.latest.cpuPct = std::clamp(static_cast<int>(pct + 0.5), 0, 100);
+                    }
                 }
+                st.prevIdle = idle;
+                st.prevKernel = kern;
+                st.prevUser = user;
+                st.hasCpuSample = true;
             }
-            m_stats.prevIdle = idle;
-            m_stats.prevKernel = kern;
-            m_stats.prevUser = user;
-            m_stats.hasCpuSample = true;
         }
-    }
 
-    // 2. RAM %
-    if (cfg.taskbarShowRam) {
-        MEMORYSTATUSEX ms{sizeof(ms)};
-        if (GlobalMemoryStatusEx(&ms)) {
-            m_stats.ramPct = std::clamp(static_cast<int>(ms.dwMemoryLoad), 0, 100);
+        // 2. RAM %
+        if (wantRam) {
+            MEMORYSTATUSEX ms{sizeof(ms)};
+            if (GlobalMemoryStatusEx(&ms)) {
+                st.latest.ramPct = std::clamp(static_cast<int>(ms.dwMemoryLoad), 0, 100);
+            }
         }
-    }
 
-    // 3. GPU % (via PDH "\GPU Engine(*)\Utilization Percentage", matches Task Manager)
-    if (cfg.taskbarShowGpu) {
-        if (!m_stats.pdhQuery) {
-            PDH_HQUERY hq = nullptr;
-            if (PdhOpenQueryW(nullptr, 0, &hq) == ERROR_SUCCESS && hq) {
-                PDH_HCOUNTER hc = nullptr;
-                if (PdhAddEnglishCounterW(hq, L"\\GPU Engine(*)\\Utilization Percentage", 0, &hc) == ERROR_SUCCESS && hc) {
-                    m_stats.pdhQuery = hq;
-                    m_stats.pdhGpuCounter = hc;
-                    PdhCollectQueryData(hq); // First baseline sample
-                    m_stats.gpuReady = true;
-                } else {
-                    PdhCloseQuery(hq);
+        // 3. GPU % (via PDH "\GPU Engine(*)\Utilization Percentage", run off the UI/hook thread!)
+        if (wantGpu) {
+            if (!st.pdhQuery) {
+                PDH_HQUERY hq = nullptr;
+                if (PdhOpenQueryW(nullptr, 0, &hq) == ERROR_SUCCESS && hq) {
+                    PDH_HCOUNTER hc = nullptr;
+                    if (PdhAddEnglishCounterW(hq, L"\\GPU Engine(*)\\Utilization Percentage", 0, &hc) == ERROR_SUCCESS && hc) {
+                        st.pdhQuery = hq;
+                        st.pdhGpuCounter = hc;
+                        PdhCollectQueryData(hq); // First baseline sample
+                        st.gpuReady = true;
+                    } else {
+                        PdhCloseQuery(hq);
+                    }
                 }
-            }
-        } else if (m_stats.gpuReady) {
-            auto hq = reinterpret_cast<PDH_HQUERY>(m_stats.pdhQuery);
-            auto hc = reinterpret_cast<PDH_HCOUNTER>(m_stats.pdhGpuCounter);
-            if (PdhCollectQueryData(hq) == ERROR_SUCCESS) {
-                DWORD bufSize = 0, itemCount = 0;
-                PDH_STATUS st = PdhGetFormattedCounterArrayW(hc, PDH_FMT_DOUBLE, &bufSize, &itemCount, nullptr);
-                if (st == PDH_MORE_DATA && bufSize > 0) {
-                    std::vector<BYTE> raw(bufSize);
-                    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(raw.data());
-                    if (PdhGetFormattedCounterArrayW(hc, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
-                        std::unordered_map<std::wstring, double> engineTotals;
-                        for (DWORD i = 0; i < itemCount; ++i) {
-                            if (items[i].FmtValue.CStatus != ERROR_SUCCESS || !items[i].szName) continue;
-                            double val = items[i].FmtValue.doubleValue;
-                            if (val <= 0.0) continue;
-                            std::wstring inst = items[i].szName;
-                            size_t pos = inst.find(L"engtype_");
-                            std::wstring key = (pos != std::wstring::npos) ? inst.substr(pos) : L"default";
-                            engineTotals[key] += val;
+            } else if (st.gpuReady) {
+                auto hq = reinterpret_cast<PDH_HQUERY>(st.pdhQuery);
+                auto hc = reinterpret_cast<PDH_HCOUNTER>(st.pdhGpuCounter);
+                if (PdhCollectQueryData(hq) == ERROR_SUCCESS) {
+                    DWORD bufSize = 0, itemCount = 0;
+                    PDH_STATUS pstatus = PdhGetFormattedCounterArrayW(hc, PDH_FMT_DOUBLE, &bufSize, &itemCount, nullptr);
+                    if (pstatus == PDH_MORE_DATA && bufSize > 0) {
+                        std::vector<BYTE> raw(bufSize);
+                        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(raw.data());
+                        if (PdhGetFormattedCounterArrayW(hc, PDH_FMT_DOUBLE, &bufSize, &itemCount, items) == ERROR_SUCCESS) {
+                            std::unordered_map<std::wstring, double> engineTotals;
+                            for (DWORD i = 0; i < itemCount; ++i) {
+                                if (items[i].FmtValue.CStatus != ERROR_SUCCESS || !items[i].szName) continue;
+                                double val = items[i].FmtValue.doubleValue;
+                                if (val <= 0.0) continue;
+                                std::wstring inst = items[i].szName;
+                                size_t pos = inst.find(L"engtype_");
+                                std::wstring key = (pos != std::wstring::npos) ? inst.substr(pos) : L"default";
+                                engineTotals[key] += val;
+                            }
+                            double maxEngine = 0.0;
+                            for (const auto& kv : engineTotals) {
+                                if (kv.second > maxEngine) maxEngine = kv.second;
+                            }
+                            st.latest.gpuPct = std::clamp(static_cast<int>(maxEngine + 0.5), 0, 100);
                         }
-                        double maxEngine = 0.0;
-                        for (const auto& kv : engineTotals) {
-                            if (kv.second > maxEngine) maxEngine = kv.second;
-                        }
-                        m_stats.gpuPct = std::clamp(static_cast<int>(maxEngine + 0.5), 0, 100);
                     }
                 }
             }
         }
-    }
 
-    // 4. Network Speed (bytes/sec across active hardware NICs)
-    if (cfg.taskbarShowNet) {
-        PMIB_IF_TABLE2 table = nullptr;
-        if (GetIfTable2(&table) == NO_ERROR && table) {
-            uint64_t hwIn = 0, hwOut = 0;
-            uint64_t fbIn = 0, fbOut = 0;
-            bool foundHw = false;
-            for (ULONG i = 0; i < table->NumEntries; ++i) {
-                const auto& r = table->Table[i];
-                if (r.OperStatus != IfOperStatusUp) continue;
-                if (r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.Type == IF_TYPE_TUNNEL) continue;
-                if (r.InterfaceAndOperStatusFlags.FilterInterface) continue;
-                if (r.InterfaceAndOperStatusFlags.HardwareInterface) {
-                    hwIn += r.InOctets;
-                    hwOut += r.OutOctets;
-                    foundHw = true;
-                } else if (r.PhysicalAddressLength > 0) {
-                    fbIn += r.InOctets;
-                    fbOut += r.OutOctets;
+        // 4. Network Speed (bytes/sec across active hardware NICs)
+        if (wantNet) {
+            PMIB_IF_TABLE2 table = nullptr;
+            if (GetIfTable2(&table) == NO_ERROR && table) {
+                uint64_t hwIn = 0, hwOut = 0;
+                uint64_t fbIn = 0, fbOut = 0;
+                bool foundHw = false;
+                for (ULONG i = 0; i < table->NumEntries; ++i) {
+                    const auto& r = table->Table[i];
+                    if (r.OperStatus != IfOperStatusUp) continue;
+                    if (r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.Type == IF_TYPE_TUNNEL) continue;
+                    if (r.InterfaceAndOperStatusFlags.FilterInterface) continue;
+                    if (r.InterfaceAndOperStatusFlags.HardwareInterface) {
+                        hwIn += r.InOctets;
+                        hwOut += r.OutOctets;
+                        foundHw = true;
+                    } else if (r.PhysicalAddressLength > 0) {
+                        fbIn += r.InOctets;
+                        fbOut += r.OutOctets;
+                    }
                 }
-            }
-            FreeMibTable(table);
+                FreeMibTable(table);
 
-            uint64_t curIn = foundHw ? hwIn : fbIn;
-            uint64_t curOut = foundHw ? hwOut : fbOut;
-            ULONGLONG nowTick = GetTickCount64();
+                uint64_t curIn = foundHw ? hwIn : fbIn;
+                uint64_t curOut = foundHw ? hwOut : fbOut;
+                ULONGLONG nowTick = GetTickCount64();
 
-            if (m_stats.hasNetSample && nowTick > m_stats.prevNetTick) {
-                double dt = static_cast<double>(nowTick - m_stats.prevNetTick) / 1000.0;
-                if (dt > 0.05) {
-                    uint64_t dIn = (curIn >= m_stats.prevNetIn) ? (curIn - m_stats.prevNetIn) : 0;
-                    uint64_t dOut = (curOut >= m_stats.prevNetOut) ? (curOut - m_stats.prevNetOut) : 0;
-                    m_stats.netDownBps = static_cast<double>(dIn) / dt;
-                    m_stats.netUpBps = static_cast<double>(dOut) / dt;
+                if (st.hasNetSample && nowTick > st.prevNetTick) {
+                    double dt = static_cast<double>(nowTick - st.prevNetTick) / 1000.0;
+                    if (dt > 0.05) {
+                        uint64_t dIn = (curIn >= st.prevNetIn) ? (curIn - st.prevNetIn) : 0;
+                        uint64_t dOut = (curOut >= st.prevNetOut) ? (curOut - st.prevNetOut) : 0;
+                        st.latest.netDownBps = static_cast<double>(dIn) / dt;
+                        st.latest.netUpBps = static_cast<double>(dOut) / dt;
+                    }
                 }
+                st.prevNetIn = curIn;
+                st.prevNetOut = curOut;
+                st.prevNetTick = nowTick;
+                st.hasNetSample = true;
             }
-            m_stats.prevNetIn = curIn;
-            m_stats.prevNetOut = curOut;
-            m_stats.prevNetTick = nowTick;
-            m_stats.hasNetSample = true;
         }
+
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_STATS_UPDATED, 0, 0);
+        }
+    }).detach();
+}
+
+void CustomTaskbar::ApplyResourceStatsFromBg() {
+    ResourceStats next;
+    {
+        std::lock_guard<std::mutex> lk(m_bgStatsMutex);
+        next = m_bgStats.latest;
+    }
+    bool changed = (next.cpuPct != m_stats.cpuPct) ||
+                   (next.ramPct != m_stats.ramPct) ||
+                   (next.gpuPct != m_stats.gpuPct) ||
+                   (std::fabs(next.netDownBps - m_stats.netDownBps) >= 128.0) ||
+                   (std::fabs(next.netUpBps - m_stats.netUpBps) >= 128.0) ||
+                   ((next.netDownBps == 0.0) != (m_stats.netDownBps == 0.0)) ||
+                   ((next.netUpBps == 0.0) != (m_stats.netUpBps == 0.0));
+    m_stats = next;
+    if (changed && m_hwnd && m_active && !m_fullscreenHidden) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 }
 
@@ -2274,81 +2428,179 @@ void CustomTaskbar::DrawRecycleBinWidget(float& edgeX, bool alignRight, float h)
 }
 
 void CustomTaskbar::RefreshRecycleBinState() {
+    RefreshRecycleBinStateAsync();
+}
+
+void CustomTaskbar::RefreshRecycleBinStateAsync() {
     if (!AppConfig::Instance().taskbarShowRecycleBin) return;
 
-    SHQUERYRBINFO rbi{};
-    rbi.cbSize = sizeof(rbi);
-    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
-        m_recycleItemCount = rbi.i64NumItems;
-        m_recycleSizeBytes = rbi.i64Size;
-    }
+    bool expected = false;
+    if (!m_bgRecycleInFlight.compare_exchange_strong(expected, true)) return;
 
-    uint64_t totalCapBytes = 0;
-    HKEY hVolRoot = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume",
-                      0, KEY_READ, &hVolRoot) == ERROR_SUCCESS && hVolRoot) {
-        wchar_t subName[128] = {};
-        for (DWORD idx = 0; ; ++idx) {
-            DWORD nameLen = static_cast<DWORD>(std::size(subName));
-            if (RegEnumKeyExW(hVolRoot, idx, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
-                break;
-            }
-            HKEY hSub = nullptr;
-            if (RegOpenKeyExW(hVolRoot, subName, 0, KEY_READ, &hSub) == ERROR_SUCCESS && hSub) {
-                DWORD nuke = 0;
-                DWORD sz = sizeof(nuke);
-                RegQueryValueExW(hSub, L"NukeOnDelete", nullptr, nullptr, reinterpret_cast<LPBYTE>(&nuke), &sz);
-                if (nuke == 0) {
-                    DWORD maxCapMB = 0;
-                    sz = sizeof(maxCapMB);
-                    if (RegQueryValueExW(hSub, L"MaxCapacity", nullptr, nullptr,
-                                         reinterpret_cast<LPBYTE>(&maxCapMB), &sz) == ERROR_SUCCESS && maxCapMB > 0) {
-                        totalCapBytes += static_cast<uint64_t>(maxCapMB) * 1024ULL * 1024ULL;
-                    }
-                }
-                RegCloseKey(hSub);
-            }
+    HWND targetHwnd = m_hwnd;
+    std::thread([this, targetHwnd]() {
+        struct Guard {
+            std::atomic<bool>& flag;
+            ~Guard() { flag.store(false); }
+        } guard{m_bgRecycleInFlight};
+
+        int64_t count = 0;
+        int64_t sizeBytes = 0;
+        bool gotRb = false;
+        SHQUERYRBINFO rbi{};
+        rbi.cbSize = sizeof(rbi);
+        if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
+            count = rbi.i64NumItems;
+            sizeBytes = rbi.i64Size;
+            gotRb = true;
         }
-        RegCloseKey(hVolRoot);
+
+        uint64_t totalCapBytes = 0;
+        HKEY hVolRoot = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                          L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume",
+                          0, KEY_READ, &hVolRoot) == ERROR_SUCCESS && hVolRoot) {
+            wchar_t subName[128] = {};
+            for (DWORD idx = 0; ; ++idx) {
+                DWORD nameLen = static_cast<DWORD>(std::size(subName));
+                if (RegEnumKeyExW(hVolRoot, idx, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+                    break;
+                }
+                HKEY hSub = nullptr;
+                if (RegOpenKeyExW(hVolRoot, subName, 0, KEY_READ, &hSub) == ERROR_SUCCESS && hSub) {
+                    DWORD nuke = 0;
+                    DWORD sz = sizeof(nuke);
+                    RegQueryValueExW(hSub, L"NukeOnDelete", nullptr, nullptr, reinterpret_cast<LPBYTE>(&nuke), &sz);
+                    if (nuke == 0) {
+                        DWORD maxCapMB = 0;
+                        sz = sizeof(maxCapMB);
+                        if (RegQueryValueExW(hSub, L"MaxCapacity", nullptr, nullptr,
+                                             reinterpret_cast<LPBYTE>(&maxCapMB), &sz) == ERROR_SUCCESS && maxCapMB > 0) {
+                            totalCapBytes += static_cast<uint64_t>(maxCapMB) * 1024ULL * 1024ULL;
+                        }
+                    }
+                    RegCloseKey(hSub);
+                }
+            }
+            RegCloseKey(hVolRoot);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(m_bgRecycleMutex);
+            if (gotRb) {
+                m_bgRecycleItemCount = count;
+                m_bgRecycleSizeBytes = sizeBytes;
+            }
+            m_bgRecycleMaxCapBytes = totalCapBytes;
+        }
+
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_RECYCLE_UPDATED, 0, 0);
+        }
+    }).detach();
+}
+
+void CustomTaskbar::ApplyRecycleBinStateFromBg() {
+    int64_t cnt = 0, sz = 0;
+    uint64_t cap = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_bgRecycleMutex);
+        cnt = m_bgRecycleItemCount;
+        sz = m_bgRecycleSizeBytes;
+        cap = m_bgRecycleMaxCapBytes;
     }
-    m_recycleMaxCapacityBytes = totalCapBytes;
+    bool changed = (cnt != m_recycleItemCount) || (sz != m_recycleSizeBytes) || (cap != m_recycleMaxCapacityBytes);
+    m_recycleItemCount = cnt;
+    m_recycleSizeBytes = sz;
+    m_recycleMaxCapacityBytes = cap;
+    if (changed && m_hwnd && m_active && !m_fullscreenHidden) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 void CustomTaskbar::RefreshDriveStats() {
+    RefreshDriveStatsAsync();
+}
+
+void CustomTaskbar::RefreshDriveStatsAsync() {
     if (!AppConfig::Instance().taskbarShowDrives) {
-        m_drives.clear();
+        if (!m_drives.empty()) {
+            m_drives.clear();
+            if (m_hwnd && m_active && !m_fullscreenHidden) InvalidateRect(m_hwnd, nullptr, FALSE);
+        }
         return;
     }
 
-    std::vector<DriveChip> list;
-    wchar_t buf[256] = {};
-    DWORD len = GetLogicalDriveStringsW(255, buf);
-    for (wchar_t* p = buf; p < buf + len && *p; p += wcslen(p) + 1) {
-        UINT type = GetDriveTypeW(p);
-        if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+    bool expected = false;
+    if (!m_bgDrivesInFlight.compare_exchange_strong(expected, true)) return;
 
-        ULARGE_INTEGER avail{}, total{}, freeBytes{};
-        if (!GetDiskFreeSpaceExW(p, &avail, &total, &freeBytes) || total.QuadPart == 0) continue;
+    HWND targetHwnd = m_hwnd;
+    std::wstring removableLabel = Loc(L"Removable Disk", L"Çıkarılabilir Disk");
+    std::wstring localLabel = Loc(L"Local Disk", L"Yerel Disk");
+    std::thread([this, targetHwnd, removableLabel = std::move(removableLabel), localLabel = std::move(localLabel)]() {
+        struct Guard {
+            std::atomic<bool>& flag;
+            ~Guard() { flag.store(false); }
+        } guard{m_bgDrivesInFlight};
 
-        DriveChip dc;
-        dc.letter = static_cast<wchar_t>(towupper(p[0]));
-        dc.root = p;
-        wchar_t vol[64] = {};
-        if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
-            dc.label = vol;
-        } else {
-            dc.label = (type == DRIVE_REMOVABLE)
-                           ? Loc(L"Removable Disk", L"Çıkarılabilir Disk")
-                           : Loc(L"Local Disk", L"Yerel Disk");
+        std::vector<DriveChip> list;
+        wchar_t buf[256] = {};
+        DWORD len = GetLogicalDriveStringsW(255, buf);
+        for (wchar_t* p = buf; p < buf + len && *p; p += wcslen(p) + 1) {
+            UINT type = GetDriveTypeW(p);
+            if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE) continue;
+
+            ULARGE_INTEGER avail{}, total{}, freeBytes{};
+            if (!GetDiskFreeSpaceExW(p, &avail, &total, &freeBytes) || total.QuadPart == 0) continue;
+
+            DriveChip dc;
+            dc.letter = static_cast<wchar_t>(towupper(p[0]));
+            dc.root = p;
+            wchar_t vol[64] = {};
+            if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
+                dc.label = vol;
+            } else {
+                dc.label = (type == DRIVE_REMOVABLE) ? removableLabel : localLabel;
+            }
+            dc.totalBytes = total.QuadPart;
+            dc.freeBytes = avail.QuadPart;
+            uint64_t used = (dc.totalBytes > dc.freeBytes) ? (dc.totalBytes - dc.freeBytes) : 0;
+            dc.usedPct = static_cast<int>(std::clamp((used * 100ULL) / dc.totalBytes, 0ULL, 100ULL));
+            list.push_back(std::move(dc));
         }
-        dc.totalBytes = total.QuadPart;
-        dc.freeBytes = avail.QuadPart;
-        uint64_t used = (dc.totalBytes > dc.freeBytes) ? (dc.totalBytes - dc.freeBytes) : 0;
-        dc.usedPct = static_cast<int>(std::clamp((used * 100ULL) / dc.totalBytes, 0ULL, 100ULL));
-        list.push_back(std::move(dc));
+
+        {
+            std::lock_guard<std::mutex> lk(m_bgDrivesMutex);
+            m_bgDrives = std::move(list);
+        }
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_DRIVES_UPDATED, 0, 0);
+        }
+    }).detach();
+}
+
+void CustomTaskbar::ApplyDriveStatsFromBg() {
+    std::vector<DriveChip> next;
+    {
+        std::lock_guard<std::mutex> lk(m_bgDrivesMutex);
+        next = m_bgDrives;
     }
-    m_drives = std::move(list);
+    bool changed = (next.size() != m_drives.size());
+    if (!changed) {
+        for (size_t i = 0; i < next.size(); ++i) {
+            if (next[i].letter != m_drives[i].letter ||
+                next[i].usedPct != m_drives[i].usedPct ||
+                next[i].freeBytes != m_drives[i].freeBytes ||
+                next[i].label != m_drives[i].label) {
+                changed = true;
+                break;
+            }
+        }
+    }
+    m_drives = std::move(next);
+    if (changed && m_hwnd && m_active && !m_fullscreenHidden) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
 }
 
 std::wstring CustomTaskbar::BuildRecycleBinTooltip() const {
@@ -2587,25 +2839,262 @@ static HICON CreateHIconFromPngBytes(const std::vector<BYTE>& bytes) {
     return hIcon;
 }
 
+void CustomTaskbar::RefreshSystemTrayIconsAsync() {
+    bool expected = false;
+    if (!m_bgTrayInFlight.compare_exchange_strong(expected, true)) return;
+
+    // Pass already-cached icon keys + exe mtimes so the worker skips reading large IconSnapshot blobs
+    // unnecessarily, while still detecting when an executable was rebuilt/updated.
+    std::map<std::wstring, ULONGLONG> cachedIconMtimes;
+    for (const auto& kv : m_exeIconHandles) {
+        if (kv.second) {
+            auto mtIt = m_exeIconMtimes.find(kv.first);
+            cachedIconMtimes[kv.first] = (mtIt != m_exeIconMtimes.end()) ? mtIt->second : 0ULL;
+        }
+    }
+
+    HWND targetHwnd = m_hwnd;
+    m_lastTraySnapshotTick = GetTickCount64();
+    std::thread([this, targetHwnd, cachedIconMtimes = std::move(cachedIconMtimes)]() {
+        struct Guard {
+            std::atomic<bool>& flag;
+            ~Guard() { flag.store(false); }
+        } guard{m_bgTrayInFlight};
+
+        // 1. Collect PIDs that own at least one top-level or message-only window.
+        std::set<DWORD> pidsWithWindows;
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* out = reinterpret_cast<std::set<DWORD>*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid) out->insert(pid);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&pidsWithWindows));
+        for (HWND cur = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
+             cur != nullptr;
+             cur = FindWindowExW(HWND_MESSAGE, cur, nullptr, nullptr)) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(cur, &pid);
+            if (pid) pidsWithWindows.insert(pid);
+        }
+
+        // Build map of currently running GUI/windowed process executable paths (lowercase -> {realPath, pid})
+        const DWORD currentPid = GetCurrentProcessId();
+        std::map<std::wstring, std::pair<std::wstring, DWORD>> runningExes;
+        HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (hSnap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{sizeof(pe)};
+            if (Process32FirstW(hSnap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == currentPid) continue;
+                    if (pidsWithWindows.find(pe.th32ProcessID) == pidsWithWindows.end()) continue;
+                    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                    if (!hProc) continue;
+                    wchar_t buf[MAX_PATH] = {};
+                    DWORD sz = MAX_PATH;
+                    if (QueryFullProcessImageNameW(hProc, 0, buf, &sz) && buf[0]) {
+                        std::wstring p = buf;
+                        std::wstring low = ToLowerStr(p);
+                        if (runningExes.find(low) == runningExes.end()) {
+                            runningExes[low] = {p, pe.th32ProcessID};
+                        }
+                    }
+                    CloseHandle(hProc);
+                } while (Process32NextW(hSnap, &pe));
+            }
+            CloseHandle(hSnap);
+        }
+
+        // 2. Read HKCU\Control Panel\NotifyIconSettings (check runningExes BEFORE reading large IconSnapshot blobs!)
+        BgTraySnapshot snap;
+        std::map<std::wstring, BgRegTrayEntry> regByExe;
+
+        HKEY hRoot = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hRoot) == ERROR_SUCCESS) {
+            wchar_t subName[128];
+            DWORD idx = 0;
+            DWORD nameLen = 128;
+            while (RegEnumKeyExW(hRoot, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+                nameLen = 128;
+                HKEY hSub = nullptr;
+                if (RegOpenKeyExW(hRoot, subName, 0, KEY_READ, &hSub) != ERROR_SUCCESS) continue;
+
+                wchar_t exeBuf[MAX_PATH * 2] = {};
+                DWORD exeBytes = sizeof(exeBuf);
+                DWORD type = 0;
+                bool hasExe = (RegQueryValueExW(hSub, L"ExecutablePath", nullptr, &type, reinterpret_cast<BYTE*>(exeBuf), &exeBytes) == ERROR_SUCCESS &&
+                               type == REG_SZ && exeBuf[0] != L'\0');
+                if (!hasExe) {
+                    RegCloseKey(hSub);
+                    continue;
+                }
+
+                std::wstring resolved = ResolveKnownFolderPrefix(exeBuf);
+                std::wstring low = ToLowerStr(resolved);
+                if (low.find(L"\\explorer.exe") != std::wstring::npos) {
+                    RegCloseKey(hSub);
+                    continue;
+                }
+
+                DWORD promoted = 0;
+                DWORD promBytes = sizeof(promoted);
+                RegQueryValueExW(hSub, L"IsPromoted", nullptr, nullptr, reinterpret_cast<BYTE*>(&promoted), &promBytes);
+                if (promoted != 0) snap.promotedByExe[low] = true;
+
+                auto runIt = runningExes.find(low);
+                if (runIt == runningExes.end()) {
+                    RegCloseKey(hSub);
+                    continue;
+                }
+
+                wchar_t tipBuf[256] = {};
+                DWORD tipBytes = sizeof(tipBuf);
+                RegQueryValueExW(hSub, L"InitialTooltip", nullptr, &type, reinterpret_cast<BYTE*>(tipBuf), &tipBytes);
+
+                FILETIME regLastWriteFt{};
+                bool hasRegTime = (RegQueryInfoKeyW(hSub, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                    nullptr, nullptr, nullptr, nullptr, nullptr, &regLastWriteFt) == ERROR_SUCCESS);
+                ULONGLONG regMtime = hasRegTime
+                    ? ((static_cast<ULONGLONG>(regLastWriteFt.dwHighDateTime) << 32) | regLastWriteFt.dwLowDateTime)
+                    : 0ULL;
+
+                std::wstring realExe = runIt->second.first;
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                bool hasExeMtime = (GetFileAttributesExW(realExe.c_str(), GetFileExInfoStandard, &fad) != 0);
+                ULONGLONG exeMtime = hasExeMtime
+                    ? ((static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime)
+                    : 0ULL;
+
+                // If the executable was modified after Explorer wrote NotifyIconSettings,
+                // its IconSnapshot can be stale (e.g. an older generic IDI_APPLICATION icon).
+                // Prefer extracting the fresh embedded icon directly from the exe when one exists.
+                bool snapshotStale = hasExeMtime && hasRegTime &&
+                                     (CompareFileTime(&fad.ftLastWriteTime, &regLastWriteFt) > 0);
+                bool skipSnapshot = false;
+                if (snapshotStale && ExtractIconExW(realExe.c_str(), -1, nullptr, nullptr, 0) > 0) {
+                    skipSnapshot = true;
+                }
+
+                auto cachedIt = cachedIconMtimes.find(low);
+                bool isCachedFresh = (cachedIt != cachedIconMtimes.end()) &&
+                                     (exeMtime == 0ULL || cachedIt->second == exeMtime);
+
+                std::vector<BYTE> snapBytes;
+                if (!skipSnapshot && !isCachedFresh) {
+                    DWORD snapType = 0, snapSize = 0;
+                    if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, nullptr, &snapSize) == ERROR_SUCCESS &&
+                        snapType == REG_BINARY && snapSize >= 8 && snapSize <= 512 * 1024) {
+                        snapBytes.resize(snapSize);
+                        if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, snapBytes.data(), &snapSize) != ERROR_SUCCESS) {
+                            snapBytes.clear();
+                        }
+                    }
+                }
+                RegCloseKey(hSub);
+
+                std::wstring rawTip = tipBuf;
+                std::wstring label = rawTip;
+                if (label.empty()) {
+                    label = WinUtils::GetFileName(realExe);
+                    size_t dot = label.rfind(L'.');
+                    if (dot != std::wstring::npos && dot > 0) label = label.substr(0, dot);
+                }
+
+                auto exIt = regByExe.find(low);
+                if (exIt == regByExe.end()) {
+                    regByExe[low] = {std::move(label), std::move(rawTip), std::move(realExe), low,
+                                     runIt->second.second, promoted != 0, std::move(snapBytes),
+                                     exeMtime, regMtime};
+                } else {
+                    auto& ex = exIt->second;
+                    if (promoted != 0) ex.isPromoted = true;
+                    if (ex.rawTip.empty() && !rawTip.empty()) {
+                        ex.rawTip = rawTip;
+                        ex.label = label;
+                    }
+                    if (regMtime > ex.regMtime && !snapBytes.empty()) {
+                        ex.iconSnapshot = std::move(snapBytes);
+                        ex.regMtime = regMtime;
+                    } else if (ex.iconSnapshot.empty() && !snapBytes.empty()) {
+                        ex.iconSnapshot = std::move(snapBytes);
+                        ex.regMtime = regMtime;
+                    }
+                }
+            }
+            RegCloseKey(hRoot);
+        }
+
+        snap.regFallback.reserve(regByExe.size());
+        for (auto& [k, entry] : regByExe) {
+            snap.regFallback.push_back(std::move(entry));
+        }
+        std::stable_sort(snap.regFallback.begin(), snap.regFallback.end(), [](const BgRegTrayEntry& a, const BgRegTrayEntry& b) {
+            bool aDriver = a.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
+            bool bDriver = b.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
+            if (aDriver != bDriver) return !aDriver && bDriver;
+            return a.lowExe < b.lowExe;
+        });
+
+        {
+            std::lock_guard<std::mutex> lk(m_bgTrayMutex);
+            m_bgTraySnapshot = std::move(snap);
+        }
+        if (targetHwnd && IsWindow(targetHwnd)) {
+            PostMessageW(targetHwnd, WM_APP_TRAY_SNAPSHOT_READY, 0, 0);
+        }
+    }).detach();
+}
+
+void CustomTaskbar::ApplySystemTraySnapshotFromBg() {
+    m_hasTraySnapshot = true;
+    RefreshSystemTrayIcons();
+}
+
 void CustomTaskbar::RefreshSystemTrayIcons() {
     auto getExeIcon = [this](const std::wstring& realExe, const std::wstring& low,
-                             const std::vector<BYTE>* snapshotBytes = nullptr) -> HICON {
+                             const std::vector<BYTE>* snapshotBytes = nullptr,
+                             ULONGLONG exeMtime = 0ULL) -> HICON {
         if (low.empty()) return nullptr;
         auto icIt = m_exeIconHandles.find(low);
-        if (icIt != m_exeIconHandles.end()) return icIt->second;
+        if (icIt != m_exeIconHandles.end()) {
+            auto mtIt = m_exeIconMtimes.find(low);
+            bool mtimeChanged = (exeMtime != 0ULL && mtIt != m_exeIconMtimes.end() && mtIt->second != exeMtime);
+            if (!mtimeChanged) return icIt->second;
+            if (icIt->second) {
+                m_iconCache.erase(icIt->second);
+                m_overflowIconCache.erase(icIt->second);
+                DestroyIcon(icIt->second);
+            }
+            m_exeIconHandles.erase(icIt);
+            m_exeIconMtimes.erase(low);
+        }
         if (snapshotBytes && !snapshotBytes->empty()) {
             if (HICON snapIcon = CreateHIconFromPngBytes(*snapshotBytes)) {
                 m_exeIconHandles[low] = snapIcon;
+                m_exeIconMtimes[low] = exeMtime;
                 return snapIcon;
             }
+        }
+        // Extract directly from the executable first to bypass stale Windows Shell icon cache
+        HICON hExtracted = nullptr;
+        if (ExtractIconExW(realExe.c_str(), 0, &hExtracted, nullptr, 1) > 0 && hExtracted) {
+            m_exeIconHandles[low] = hExtracted;
+            m_exeIconMtimes[low] = exeMtime;
+            return hExtracted;
         }
         SHFILEINFOW sfi{};
         if (SHGetFileInfoW(realExe.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
             m_exeIconHandles[low] = sfi.hIcon;
+            m_exeIconMtimes[low] = exeMtime;
             return sfi.hIcon;
         }
         return nullptr;
     };
+
+    // Trigger an async snapshot if we haven't taken one yet or it's stale
+    if (!m_hasTraySnapshot || (GetTickCount64() - m_lastTraySnapshotTick) >= 7500ULL) {
+        RefreshSystemTrayIconsAsync();
+    }
 
     // 0. Prune live tray icons whose owning window was destroyed
     for (auto it = m_liveTrayIcons.begin(); it != m_liveTrayIcons.end();) {
@@ -2621,157 +3110,22 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
         }
     }
 
-    // 1. Collect PIDs that own at least one top-level or message-only window.
-    // Headless worker processes (e.g. background daemons / Session 0 services) cannot own a tray icon.
-    std::set<DWORD> pidsWithWindows;
-    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
-        auto* out = reinterpret_cast<std::set<DWORD>*>(lp);
-        DWORD pid = 0;
-        GetWindowThreadProcessId(hwnd, &pid);
-        if (pid) out->insert(pid);
-        return TRUE;
-    }, reinterpret_cast<LPARAM>(&pidsWithWindows));
-    for (HWND cur = FindWindowExW(HWND_MESSAGE, nullptr, nullptr, nullptr);
-         cur != nullptr;
-         cur = FindWindowExW(HWND_MESSAGE, cur, nullptr, nullptr)) {
-        DWORD pid = 0;
-        GetWindowThreadProcessId(cur, &pid);
-        if (pid) pidsWithWindows.insert(pid);
+    BgTraySnapshot snapCopy;
+    {
+        std::lock_guard<std::mutex> lk(m_bgTrayMutex);
+        snapCopy = m_bgTraySnapshot;
     }
-
-    // Build map of currently running GUI/windowed process executable paths (lowercase -> {realPath, pid})
-    std::map<std::wstring, std::pair<std::wstring, DWORD>> runningExes;
-    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (hSnap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe{sizeof(pe)};
-        if (Process32FirstW(hSnap, &pe)) {
-            do {
-                if (pidsWithWindows.find(pe.th32ProcessID) == pidsWithWindows.end()) continue;
-                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                if (!hProc) continue;
-                wchar_t buf[MAX_PATH] = {};
-                DWORD sz = MAX_PATH;
-                if (QueryFullProcessImageNameW(hProc, 0, buf, &sz) && buf[0]) {
-                    std::wstring p = buf;
-                    std::wstring low = ToLowerStr(p);
-                    if (runningExes.find(low) == runningExes.end()) {
-                        runningExes[low] = {p, pe.th32ProcessID};
-                    }
-                }
-                CloseHandle(hProc);
-            } while (Process32NextW(hSnap, &pe));
-        }
-        CloseHandle(hSnap);
-    }
-
-    // 2. Read HKCU\Control Panel\NotifyIconSettings for promotion flags + fallback icons
-    struct RegTrayEntry {
-        std::wstring label;
-        std::wstring rawTip;
-        std::wstring realExe;
-        std::wstring lowExe;
-        DWORD pid = 0;
-        bool isPromoted = false;
-        std::vector<BYTE> iconSnapshot;
-    };
-    std::map<std::wstring, bool> promotedByExe;
-    std::map<std::wstring, RegTrayEntry> regByExe;
-
-    HKEY hRoot = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hRoot) == ERROR_SUCCESS) {
-        wchar_t subName[128];
-        DWORD idx = 0;
-        DWORD nameLen = 128;
-        while (RegEnumKeyExW(hRoot, idx++, subName, &nameLen, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
-            nameLen = 128;
-            HKEY hSub = nullptr;
-            if (RegOpenKeyExW(hRoot, subName, 0, KEY_READ, &hSub) != ERROR_SUCCESS) continue;
-
-            wchar_t exeBuf[MAX_PATH * 2] = {};
-            DWORD exeBytes = sizeof(exeBuf);
-            DWORD type = 0;
-            bool hasExe = (RegQueryValueExW(hSub, L"ExecutablePath", nullptr, &type, reinterpret_cast<BYTE*>(exeBuf), &exeBytes) == ERROR_SUCCESS &&
-                           type == REG_SZ && exeBuf[0] != L'\0');
-
-            wchar_t tipBuf[256] = {};
-            DWORD tipBytes = sizeof(tipBuf);
-            RegQueryValueExW(hSub, L"InitialTooltip", nullptr, &type, reinterpret_cast<BYTE*>(tipBuf), &tipBytes);
-
-            DWORD promoted = 0;
-            DWORD promBytes = sizeof(promoted);
-            RegQueryValueExW(hSub, L"IsPromoted", nullptr, nullptr, reinterpret_cast<BYTE*>(&promoted), &promBytes);
-
-            std::vector<BYTE> snapBytes;
-            if (hasExe) {
-                DWORD snapType = 0, snapSize = 0;
-                if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, nullptr, &snapSize) == ERROR_SUCCESS &&
-                    snapType == REG_BINARY && snapSize >= 8 && snapSize <= 512 * 1024) {
-                    snapBytes.resize(snapSize);
-                    if (RegQueryValueExW(hSub, L"IconSnapshot", nullptr, &snapType, snapBytes.data(), &snapSize) != ERROR_SUCCESS) {
-                        snapBytes.clear();
-                    }
-                }
-            }
-            RegCloseKey(hSub);
-
-            if (!hasExe) continue;
-
-            std::wstring resolved = ResolveKnownFolderPrefix(exeBuf);
-            std::wstring low = ToLowerStr(resolved);
-            if (low.find(L"\\explorer.exe") != std::wstring::npos) continue;
-
-            if (promoted != 0) promotedByExe[low] = true;
-
-            auto runIt = runningExes.find(low);
-            if (runIt == runningExes.end()) continue;
-
-            std::wstring realExe = runIt->second.first;
-            std::wstring rawTip = tipBuf;
-            std::wstring label = rawTip;
-            if (label.empty()) {
-                label = WinUtils::GetFileName(realExe);
-                size_t dot = label.rfind(L'.');
-                if (dot != std::wstring::npos && dot > 0) label = label.substr(0, dot);
-            }
-
-            auto exIt = regByExe.find(low);
-            if (exIt == regByExe.end()) {
-                regByExe[low] = {std::move(label), std::move(rawTip), std::move(realExe), low,
-                                 runIt->second.second, promoted != 0, std::move(snapBytes)};
-            } else {
-                auto& ex = exIt->second;
-                if (promoted != 0) ex.isPromoted = true;
-                if (ex.rawTip.empty() && !rawTip.empty()) {
-                    ex.rawTip = rawTip;
-                    ex.label = label;
-                }
-                if (snapBytes.size() > ex.iconSnapshot.size()) {
-                    ex.iconSnapshot = std::move(snapBytes);
-                }
-            }
-        }
-        RegCloseKey(hRoot);
-    }
-
-    std::vector<RegTrayEntry> regFallback;
-    regFallback.reserve(regByExe.size());
-    for (auto& [k, entry] : regByExe) {
-        regFallback.push_back(std::move(entry));
-    }
-    // Prefer standard installed paths over DriverStore copies when deduplicating by tooltip
-    std::stable_sort(regFallback.begin(), regFallback.end(), [](const RegTrayEntry& a, const RegTrayEntry& b) {
-        bool aDriver = a.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
-        bool bDriver = b.lowExe.find(L"\\driverstore\\") != std::wstring::npos;
-        if (aDriver != bDriver) return !aDriver && bDriver;
-        return a.lowExe < b.lowExe;
-    });
+    const auto& promotedByExe = snapCopy.promotedByExe;
+    const auto& regFallback = snapCopy.regFallback;
 
     // 3. Populate active tray list: prefer live Shell_NotifyIcon registrations (which have real HWND/callback!)
     std::vector<TrayAppIcon> activeTray;
     std::set<std::wstring> liveExes;
     std::set<std::wstring> seenTips;
 
+    const DWORD currentPid = GetCurrentProcessId();
     for (const auto& live : m_liveTrayIcons) {
+        if (live.pid == currentPid) continue;
         std::wstring low = ToLowerStr(live.exePath);
         if (low.find(L"\\explorer.exe") != std::wstring::npos) continue;
         if (live.isHidden) {
@@ -2780,12 +3134,17 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
         }
 
         const std::vector<BYTE>* snapPtr = nullptr;
+        ULONGLONG exeMtime = 0ULL;
         if (!live.ownedIcon && !low.empty()) {
             for (const auto& r : regFallback) {
-                if (r.lowExe == low && !r.iconSnapshot.empty()) { snapPtr = &r.iconSnapshot; break; }
+                if (r.lowExe == low) {
+                    exeMtime = r.exeMtime;
+                    if (!r.iconSnapshot.empty()) snapPtr = &r.iconSnapshot;
+                    break;
+                }
             }
         }
-        HICON hIcon = live.ownedIcon ? live.ownedIcon : getExeIcon(live.exePath, low, snapPtr);
+        HICON hIcon = live.ownedIcon ? live.ownedIcon : getExeIcon(live.exePath, low, snapPtr, exeMtime);
         if (!hIcon) continue;
 
         std::wstring label = live.tip;
@@ -2797,7 +3156,7 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
         }
         if (label.empty()) label = Loc(L"App", L"Uygulama");
 
-        bool isPromoted = promotedByExe[low] || (live.pid == GetCurrentProcessId());
+        bool isPromoted = (promotedByExe.count(low) > 0 && promotedByExe.at(low)) || (live.pid == GetCurrentProcessId());
         std::wstring pinKey = !low.empty() ? low : (L"name:" + ToLowerStr(label));
         if (auto ov = m_trayPinOverrides.find(pinKey); ov != m_trayPinOverrides.end()) {
             isPromoted = ov->second;
@@ -2836,6 +3195,7 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
 
     // 4. Add registry fallback entries for apps that haven't re-registered via TaskbarCreated yet
     for (const auto& reg : regFallback) {
+        if (reg.pid == currentPid) continue;
         if (liveExes.count(reg.lowExe)) continue;
         // Deduplicate companion/container executables that share the exact same tray tooltip
         // (e.g. NVDisplay.Container.exe and nvcontainer.exe both registering "NVIDIA Settings").
@@ -2843,7 +3203,7 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
             std::wstring lowTip = ToLowerStr(reg.rawTip);
             if (!seenTips.insert(lowTip).second) continue;
         }
-        HICON hIcon = getExeIcon(reg.realExe, reg.lowExe, &reg.iconSnapshot);
+        HICON hIcon = getExeIcon(reg.realExe, reg.lowExe, &reg.iconSnapshot, reg.exeMtime);
         if (!hIcon) continue;
 
         TrayAppIcon item;
@@ -2872,8 +3232,24 @@ void CustomTaskbar::RefreshSystemTrayIcons() {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
 
+    bool trayChanged = (activeTray.size() != m_trayApps.size());
+    if (!trayChanged) {
+        for (size_t i = 0; i < activeTray.size(); ++i) {
+            if (activeTray[i].name != m_trayApps[i].name ||
+                activeTray[i].hIcon != m_trayApps[i].hIcon ||
+                activeTray[i].isPromoted != m_trayApps[i].isPromoted ||
+                activeTray[i].exePath != m_trayApps[i].exePath) {
+                trayChanged = true;
+                break;
+            }
+        }
+    }
+
     m_trayApps = std::move(activeTray);
 
+    if (trayChanged && m_hwnd && m_active && !m_fullscreenHidden) {
+        InvalidateRect(m_hwnd, nullptr, FALSE);
+    }
     if (IsOverflowVisible()) {
         UpdateOverflowLayout();
         InvalidateRect(m_overflowHwnd, nullptr, FALSE);
@@ -4182,20 +4558,25 @@ void CustomTaskbar::DrawMediaWidget(float& edgeX, bool alignRight, float h) {
     if (cfg.taskbarMediaShowArt && m_mediaInfo.hasMedia) {
         EnsureMediaCoverBitmap();
         if (m_mediaCoverBmp) {
-            D2D1_SIZE_F bmpSz = m_mediaCoverBmp->GetSize();
-            if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
-                float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
-                float dw = bmpSz.width * sc;
-                float dh = bmpSz.height * sc;
-                float ox = artR.left + (artSz - dw) * 0.5f;
-                float oy = artR.top + (artSz - dh) * 0.5f;
-                ComPtr<ID2D1BitmapBrush> bmpBrush;
-                D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
-                    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                if (SUCCEEDED(rt->CreateBitmapBrush(m_mediaCoverBmp.Get(), bp, &bmpBrush)) && bmpBrush) {
-                    bmpBrush->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(ox, oy));
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(artR, 4.0f, 4.0f), bmpBrush.Get());
-                    drewCover = true;
+            if (m_mediaCoverIsAppIcon) {
+                rt->DrawBitmap(m_mediaCoverBmp.Get(), artR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                drewCover = true;
+            } else {
+                D2D1_SIZE_F bmpSz = m_mediaCoverBmp->GetSize();
+                if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
+                    float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
+                    float dw = bmpSz.width * sc;
+                    float dh = bmpSz.height * sc;
+                    float ox = artR.left + (artSz - dw) * 0.5f;
+                    float oy = artR.top + (artSz - dh) * 0.5f;
+                    ComPtr<ID2D1BitmapBrush> bmpBrush;
+                    D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
+                        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    if (SUCCEEDED(rt->CreateBitmapBrush(m_mediaCoverBmp.Get(), bp, &bmpBrush)) && bmpBrush) {
+                        bmpBrush->SetTransform(D2D1::Matrix3x2F::Scale(sc, sc) * D2D1::Matrix3x2F::Translation(ox, oy));
+                        rt->FillRoundedRectangle(D2D1::RoundedRect(artR, 4.0f, 4.0f), bmpBrush.Get());
+                        drewCover = true;
+                    }
                 }
             }
         }
@@ -4228,7 +4609,11 @@ void CustomTaskbar::DrawStatsWidget(float& edgeX, bool alignRight, float h) {
     auto fmtRate = [](double bps) -> std::wstring {
         wchar_t buf[32];
         double kbps = (bps > 0.0) ? (bps / 1024.0) : 0.0;
-        swprintf_s(buf, L"%.0f KB", kbps);
+        if (kbps > 500.0) {
+            swprintf_s(buf, L"%.1f MB", kbps / 1024.0);
+        } else {
+            swprintf_s(buf, L"%.0f KB", kbps);
+        }
         return buf;
     };
 
@@ -4865,8 +5250,8 @@ void CustomTaskbar::Paint() {
     // Drag-to-reorder visual indicator overlay (for moving taskbar items between Left / Center / Right)
     if (m_layoutDragActive && !m_layoutDragItemId.empty()) {
         auto friendlyItemName = [](const std::wstring& id) -> const wchar_t* {
-            if (id == L"start")       return Loc(L"Start", L"Başlat");
-            if (id == L"explorer")    return Loc(L"Explorer", L"Explorer");
+            if (id == L"start")       return L"Home";
+            if (id == L"explorer")    return L"File Manager";
             if (id == L"apps")        return Loc(L"Apps", L"Uygulamalar");
             if (id == L"weather")     return Loc(L"Weather", L"Hava");
             if (id == L"ai_limits")   return Loc(L"AI Limits", L"AI Limitleri");
@@ -5197,20 +5582,33 @@ void CustomTaskbar::EnsureMediaCoverBitmap() {
     if (m_mediaCoverTarget != rt) {
         m_mediaCoverBmp.Reset();
         m_mediaCoverTarget = rt;
+        m_mediaCoverAttempted = false;
     }
-    if (!m_mediaCoverBmp && !m_mediaInfo.thumbnailBytes.empty()) {
-        m_mediaCoverBmp = m_d2d.CreateBitmapFromMemory(
-            m_mediaInfo.thumbnailBytes.data(),
-            m_mediaInfo.thumbnailBytes.size());
+    if (!m_mediaCoverBmp && !m_mediaCoverAttempted) {
+        m_mediaCoverAttempted = true;
+        m_mediaCoverIsAppIcon = false;
+        if (!m_mediaInfo.thumbnailBytes.empty()) {
+            m_mediaCoverBmp = m_d2d.CreateBitmapFromMemory(
+                m_mediaInfo.thumbnailBytes.data(),
+                m_mediaInfo.thumbnailBytes.size());
+        }
+        if (!m_mediaCoverBmp && !m_mediaInfo.sourceExePath.empty()) {
+            m_mediaCoverBmp = m_d2d.CreateBitmapFromShellPath(m_mediaInfo.sourceExePath);
+            if (m_mediaCoverBmp) m_mediaCoverIsAppIcon = true;
+        }
     }
 }
 
 void CustomTaskbar::RefreshMediaWidgetState() {
     m_mediaInfo = SystemMedia::GetActiveMediaInfo();
-    if (m_mediaInfo.thumbnailVersion != m_mediaCoverVersion) {
+    if (m_mediaInfo.thumbnailVersion != m_mediaCoverVersion ||
+        m_mediaInfo.sourceExePath != m_mediaCoverExePath) {
         m_mediaCoverBmp.Reset();
         m_mediaCoverTarget = nullptr;
         m_mediaCoverVersion = m_mediaInfo.thumbnailVersion;
+        m_mediaCoverExePath = m_mediaInfo.sourceExePath;
+        m_mediaCoverIsAppIcon = false;
+        m_mediaCoverAttempted = false;
     }
 }
 
@@ -5459,6 +5857,7 @@ TaskbarZone CustomTaskbar::GetZoneForX(float x) const {
 }
 
 bool CustomTaskbar::IsPointOnTaskbarItem(float x, float y) const {
+    for (const auto& lr : m_layoutItemRects) if (PtIn(lr.rect, x, y)) return true;
     for (int i = 0; i < 3; ++i) if (PtIn(m_leftBtns[i], x, y)) return true;
     if (PtIn(m_weatherRect, x, y)) return true;
     if (PtIn(m_aiLimitsRect, x, y)) return true;
@@ -5657,7 +6056,7 @@ void CustomTaskbar::ShowEmptyAreaContextMenu(POINT screenPt) {
             return mi;
         };
         DarkMenuItem widSub;
-        widSub.label = Loc(L"Taskbar Widgets", L"Görev Çubuğu Bileşenleri");
+        widSub.label = Loc(L"Status Widgets", L"Status Bileşenleri");
         widSub.iconGlyph = L"\uE74C";
         widSub.subItems = {
             makeWidgetToggle(Loc(L"Now Playing Media", L"Aktif Medya Göstergesi"), cfg.taskbarShowMedia, []() {
@@ -5704,6 +6103,8 @@ void CustomTaskbar::ShowEmptyAreaContextMenu(POINT screenPt) {
                      []() { WinUtils::OpenWithDefaultApp(L"taskmgr.exe"); }});
     items.push_back({Loc(L"Show Desktop", L"Masaüstünü Göster"), L"Win+D", L"\uE8FC", false, false, false, true,
                      []() { ShowDesktopToggle(); }});
+    items.push_back(DarkMenuItem::Separator());
+    TrayIcon::AppendMenuItems(items);
     DarkContextMenu::Instance().Show(screenPt, std::move(items));
 }
 
@@ -6135,7 +6536,7 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     // 7. Start button, Explorer button, Notification badge, Stats
     if (PtIn(m_leftBtns[0], x, y)) {
         std::vector<DarkMenuItem> items;
-        items.push_back({Loc(L"Open Start Menu", L"Başlat Menüsünü Aç"), L"Win", L"\uE80F", false, false, false, true, m_onStart});
+        items.push_back({Loc(L"Open Home", L"Home'u Aç"), L"Win", L"\uE80F", false, false, false, true, m_onStart});
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Start); }});
@@ -6144,7 +6545,7 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     }
     if (PtIn(m_leftBtns[1], x, y)) {
         std::vector<DarkMenuItem> items;
-        items.push_back({Loc(L"Open File Explorer", L"Dosya Yöneticisini Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
+        items.push_back({Loc(L"Open File Manager", L"File Manager'ı Aç"), L"Win+E", L"\uE8B7", false, false, false, true, m_onExplorer});
         items.push_back(DarkMenuItem::Separator());
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Explorer); }});
@@ -6419,7 +6820,7 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
         items.push_back({Loc(L"Customize in Control Center...", L"Kontrol Merkezinde Özelleştir..."), L"", L"\uE70F", false, false, false, true,
                          []() { ControlCenter::Instance().ShowTab(ControlCenterTab::Taskbar); }});
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"), L"", L"\uED1A", false, false, false, true,
+        items.push_back({Loc(L"Hide from Status", L"Status'tan Gizle"), L"", L"\uED1A", false, false, false, true,
                          [this]() {
                              auto& cfg = AppConfig::Instance();
                              cfg.taskbarShowRecycleBin = false;
@@ -6460,7 +6861,7 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
                              []() { auto& c = AppConfig::Instance(); c.SetTaskbarItemZone(L"drives", 2); c.Save(); CustomTaskbar::Instance().ApplyConfig(); }});
         }
         items.push_back(DarkMenuItem::Separator());
-        items.push_back({Loc(L"Hide from Taskbar", L"Görev Çubuğundan Gizle"), L"", L"\uED1A", false, false, false, true,
+        items.push_back({Loc(L"Hide from Status", L"Status'tan Gizle"), L"", L"\uED1A", false, false, false, true,
                          [this]() {
                              auto& cfg = AppConfig::Instance();
                              cfg.taskbarShowDrives = false;
@@ -6499,8 +6900,34 @@ void CustomTaskbar::HandleRightClick(float x, float y, POINT screenPt) {
     }
 }
 
-void CustomTaskbar::HandleMouseWheel(float x, int delta, POINT screenPt) {
+void CustomTaskbar::HandleMouseWheel(float x, float y, int delta, POINT screenPt) {
     if (delta == 0) return;
+
+    auto inColumn = [](const D2D1_RECT_F& r, float px) {
+        return (r.right > r.left) && px >= r.left && px <= r.right;
+    };
+
+    // Volume icon: mouse wheel adjusts volume by 10%
+    if (inColumn(m_trayBtns[0], x)) {
+        constexpr int kStep = 10;
+        m_cachedVolPct = SystemMedia::AdjustVolume((delta > 0) ? kStep : -kStep);
+        if (delta > 0 || m_cachedVolPct > 0) m_cachedMuted = false;
+        if (m_hwnd) InvalidateRect(m_hwnd, nullptr, FALSE);
+        MediaFlyout::Instance().ShowVolume();
+        return;
+    }
+
+    // Monitor / display icon: mouse wheel adjusts brightness by 10%
+    if (inColumn(m_trayBtns[1], x)) {
+        constexpr int kStep = 10;
+        NotifyBrightnessChanged(SystemMedia::AdjustBrightness((delta > 0) ? kStep : -kStep));
+        MediaFlyout::Instance().ShowBrightness();
+        return;
+    }
+
+    // Empty-area taskbar wheel shortcuts must only trigger on empty space
+    if (IsPointOnTaskbarItem(x, y)) return;
+
     TaskbarZone zone = GetZoneForX(x);
     TaskbarGesture gesture = (delta > 0) ? TaskbarGesture::WheelUp : TaskbarGesture::WheelDown;
     const auto& binding = AppConfig::Instance().taskbarActions[static_cast<int>(zone)][static_cast<int>(gesture)];
@@ -6674,12 +7101,22 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             self->UpdateFullscreenState();
             if (self->m_fullscreenHidden) return 0;
             if (self->m_active) self->SuppressNativeTaskbar();
-            self->RefreshRunningApps();
-            if (++self->m_statsRefreshCounter >= 3) { // Refresh audio/brightness/media every ~1.2s
+            bool needRepaint = self->RefreshRunningApps();
+            if (AppConfig::Instance().taskbarShowClock) {
+                SYSTEMTIME st{};
+                GetLocalTime(&st);
+                WORD curMin = static_cast<WORD>(st.wHour * 60 + st.wMinute);
+                if (curMin != self->m_lastClockMinute) {
+                    self->m_lastClockMinute = curMin;
+                    needRepaint = true;
+                }
+            }
+            if (++self->m_statsRefreshCounter >= 8) { // Fallback audio/brightness/media sync every ~3.2s (push notifications handle instant changes)
                 self->m_statsRefreshCounter = 0;
-                self->RefreshAudioBrightnessState();
+                if (self->RefreshAudioBrightnessState()) needRepaint = true;
                 if (AppConfig::Instance().taskbarShowMedia) {
                     self->RefreshMediaWidgetState();
+                    needRepaint = true;
                 }
             }
             {
@@ -6687,22 +7124,24 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 ULONGLONG intervalMs = static_cast<ULONGLONG>(std::clamp(AppConfig::Instance().taskbarStatsIntervalSec, 1, 30)) * 1000ULL;
                 if (nowTick - self->m_lastStatsTick >= intervalMs) {
                     self->m_lastStatsTick = nowTick;
-                    self->RefreshResourceStats();
+                    self->RefreshResourceStatsAsync();
                 }
             }
-            if (++self->m_bgRefreshCounter >= 7) { // Refresh system tray icons every ~3s
+            if (++self->m_bgRefreshCounter >= 20) { // Refresh system tray snapshot off-thread every ~8s
                 self->m_bgRefreshCounter = 0;
-                self->RefreshSystemTrayIcons();
+                self->RefreshSystemTrayIconsAsync();
             }
-            if (++self->m_recycleRefreshCounter >= 5) { // Refresh Recycle Bin state every ~2s
+            if (++self->m_recycleRefreshCounter >= 15) { // Refresh Recycle Bin state off-thread every ~6s
                 self->m_recycleRefreshCounter = 0;
-                self->RefreshRecycleBinState();
+                self->RefreshRecycleBinStateAsync();
             }
-            if (++self->m_drivesRefreshCounter >= 12) { // Refresh drive free space every ~5s
+            if (++self->m_drivesRefreshCounter >= 30) { // Refresh drive free space off-thread every ~12s
                 self->m_drivesRefreshCounter = 0;
-                self->RefreshDriveStats();
+                self->RefreshDriveStatsAsync();
             }
-            InvalidateRect(hwnd, nullptr, FALSE);
+            if (needRepaint) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
     case WM_APP_APPBAR_CALLBACK:
@@ -6712,9 +7151,22 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         self->RefreshSystemTrayIcons();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
+    case WM_APP_TRAY_SNAPSHOT_READY:
+        self->ApplySystemTraySnapshotFromBg();
+        return 0;
+    case WM_APP_STATS_UPDATED:
+        self->ApplyResourceStatsFromBg();
+        return 0;
+    case WM_APP_RECYCLE_UPDATED:
+        self->ApplyRecycleBinStateFromBg();
+        return 0;
+    case WM_APP_DRIVES_UPDATED:
+        self->ApplyDriveStatsFromBg();
+        return 0;
     case WM_APP_APPS_REFRESH:
-        self->RefreshRunningApps();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (self->RefreshRunningApps()) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         return 0;
     case WM_APP_WEATHER_UPDATED:
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -6944,9 +7396,9 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (hL == 0) {
-            UiTooltip::Instance().Update(hwnd, Loc(L"Start Menu", L"Başlat Menüsü"), self->m_leftBtns[0]);
+            UiTooltip::Instance().Update(hwnd, L"Home", self->m_leftBtns[0]);
         } else if (hL == 1) {
-            UiTooltip::Instance().Update(hwnd, Loc(L"File Explorer", L"Dosya Yöneticisi"), self->m_leftBtns[1]);
+            UiTooltip::Instance().Update(hwnd, L"File Manager", self->m_leftBtns[1]);
         } else if (hT == 0) {
             std::wstring tip = self->m_cachedMuted
                 ? Loc(L"Unmute (Muted)", L"Sesi Aç (Sessiz)")
@@ -7096,8 +7548,11 @@ LRESULT CALLBACK CustomTaskbar::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         POINT screenPt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
         POINT pt = screenPt;
         ScreenToClient(hwnd, &pt);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        if (!PtInRect(&rc, pt)) return 0;
         float scale = WinUtils::GetDpiScale(hwnd);
-        self->HandleMouseWheel(pt.x / scale, GET_WHEEL_DELTA_WPARAM(wParam), screenPt);
+        self->HandleMouseWheel(pt.x / scale, pt.y / scale, GET_WHEEL_DELTA_WPARAM(wParam), screenPt);
         return 0;
     }
     case WM_MOUSEACTIVATE:

@@ -99,6 +99,7 @@ private:
     ULONGLONG m_lastScanTick = 0;
 
     std::atomic<bool> m_scanning{false};
+    std::atomic<bool> m_rescanRequested{false};
     std::atomic<bool> m_shutdown{false};
     HWND m_notifyHwnd = nullptr;
     UINT m_notifyMsg = 0;

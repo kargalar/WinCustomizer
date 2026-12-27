@@ -89,6 +89,7 @@ private:
     bool m_trackingMouse = false;
 
     // Native dark-styled EDIT controls
+    HWND m_editSearch = nullptr;
     HWND m_editLabel = nullptr;
     HWND m_editExtensions = nullptr;
     HWND m_editTarget = nullptr;
@@ -101,6 +102,12 @@ private:
     HBRUSH m_brEditFocus = nullptr;
     D2D1_RECT_F m_editFrameRects[5]{};
     int m_hoverEditIdx = -1;
+
+    std::wstring m_searchQuery;
+    D2D1_RECT_F m_searchFrameRect{};
+    D2D1_RECT_F m_searchClearRect{};
+    bool m_hoverSearch = false;
+    bool m_hoverSearchClear = false;
 
     struct RowRect {
         bool isGroupHeader = false;

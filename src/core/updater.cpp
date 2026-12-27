@@ -14,6 +14,8 @@
 #include <thread>
 #include <vector>
 
+#include "app_version.h"
+
 #ifndef APP_VERSION_WSTR
 #define APP_VERSION_WSTR L"1.0.0"
 #endif
@@ -471,7 +473,7 @@ void PaintSplash(SplashState* st) {
     st->d2d.StrokeRoundRect(frame, 10.0f, Theme::BorderSubtle, 1.0f);
 
     // Title
-    st->d2d.DrawTextStr(L"WinCustomizer",
+    st->d2d.DrawTextStr(L"doors",
                         D2D1::RectF(20.0f, 16.0f, sz.width - 140.0f, 40.0f),
                         st->d2d.FontHeading(), Theme::TextPrimary);
 
@@ -949,7 +951,7 @@ bool DownloadAndStageUpdate(const UpdateInfo& info, bool showProgressUi, std::ws
     int y = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - hPx) / 2;
 
     HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                                kSplashClass, L"WinCustomizer Update",
+                                kSplashClass, L"doors Update",
                                 WS_POPUP | WS_VISIBLE,
                                 x, y, wPx, hPx, nullptr, nullptr, wc.hInstance, nullptr);
     if (!hwnd) {

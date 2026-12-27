@@ -2,6 +2,7 @@
 #include "core/d2d_renderer.h"
 #include "core/scroll_helper.h"
 #include "modules/shortcut_manager.h"
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -42,6 +43,14 @@ public:
     bool MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT& info, bool winKeyDown) const;
 
     void OnClipboardUpdate();
+    void BeginSuppressCapture() { ++m_suppressCount; }
+    void EndSuppressCapture() {
+        int prev = m_suppressCount.fetch_sub(1);
+        if (prev <= 1) {
+            m_suppressCount.store(0);
+            m_lastSelfSeq = GetClipboardSequenceNumber();
+        }
+    }
 
     void Toggle();
     void Show();
@@ -95,6 +104,7 @@ private:
     ShortcutTrigger m_shortcutTrigger{};
     bool m_shortcutValid = false;
     DWORD m_lastSelfSeq = 0;
+    std::atomic<int> m_suppressCount{0};
     uint64_t m_nextId = 1;
 
     D2DRenderer m_d2d;

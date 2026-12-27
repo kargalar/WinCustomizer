@@ -10,6 +10,7 @@
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <thread>
+#include <winioctl.h>
 #include <wlanapi.h>
 
 #pragma comment(lib, "setupapi.lib")
@@ -26,6 +27,9 @@ static const DEVPROPKEY kPropDevClass = {
 };
 static const DEVPROPKEY kPropDevFriendlyName = {
     {0xA45C254E, 0xDF1C, 0x4EFD, {0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0}}, 14
+};
+static const DEVPROPKEY kPropDevBusReportedDesc = {
+    {0x540B947E, 0x8B40, 0x45BC, {0xA8, 0xA2, 0x6A, 0x0B, 0x89, 0x4C, 0xBD, 0xA2}}, 4
 };
 static const DEVPROPKEY kPropDevContainerId = {
     {0x8C7ED206, 0x3F8A, 0x4827, {0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C}}, 2
@@ -141,17 +145,47 @@ bool IsGenericUsbHubOrWrapper(const std::wstring& name) {
         L"generic usb hub",
         L"genel usb hub",
         L"generic superspeed usb hub",
+        L"usb xhci",
+        L"host controller",
+        L"ana bilgisayar denetleyicisi",
+        L"bluetooth",
+    });
+}
+
+bool IsGenericUsbWrapperName(const std::wstring& name) {
+    std::wstring low = ToLowerW(name);
+    if (low.empty()) return true;
+    return ContainsAny(low, {
         L"usb composite device",
         L"usb bileşik aygıt",
         L"usb input device",
         L"usb giriş aygıtı",
         L"usb mass storage",
         L"usb yığın depolama",
-        L"usb xhci",
-        L"host controller",
-        L"ana bilgisayar denetleyicisi",
-        L"bluetooth",
     });
+}
+
+bool IsUsbBusDrive(wchar_t letter) {
+    wchar_t devPath[16]{};
+    swprintf_s(devPath, L"\\\\.\\%c:", letter);
+    HANDLE h = CreateFileW(devPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+
+    BYTE buf[512]{};
+    DWORD bytesRet = 0;
+    bool isUsb = false;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                        buf, sizeof(buf), &bytesRet, nullptr) &&
+        bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf);
+        isUsb = (desc->BusType == BusTypeUsb);
+    }
+    CloseHandle(h);
+    return isUsb;
 }
 
 DeviceCategory ClassifyDevice(const std::wstring& name, uint32_t cod, bool isAudioHint, bool isMouseHint, bool isKbdHint, bool isGamepadHint) {
@@ -512,7 +546,10 @@ std::unordered_map<wchar_t, std::wstring> DeviceBatteryService::ScanRemovableDri
         if ((mask & (1u << i)) == 0) continue;
         wchar_t letter = static_cast<wchar_t>(L'A' + i);
         wchar_t root[4] = {letter, L':', L'\\', L'\0'};
-        if (GetDriveTypeW(root) == DRIVE_REMOVABLE) {
+        UINT dtype = GetDriveTypeW(root);
+        bool isUsbDrive = (dtype == DRIVE_REMOVABLE) ||
+                          (dtype == DRIVE_FIXED && IsUsbBusDrive(letter));
+        if (isUsbDrive) {
             wchar_t volName[128]{};
             GetVolumeInformationW(root, volName, 128, nullptr, nullptr, nullptr, nullptr, 0);
             std::wstring label = volName[0] ? std::wstring(volName) : std::wstring(Loc(L"USB Drive", L"USB Sürücü"));
@@ -538,9 +575,24 @@ std::unordered_map<std::wstring, std::wstring> DeviceBatteryService::ScanUsbDevi
             continue;
         }
 
+        std::wstring busDesc = TrimW(GetDevPropString(hDevInfo, &did, kPropDevBusReportedDesc));
         std::wstring friendly = TrimW(GetDevPropString(hDevInfo, &did, kPropDevFriendlyName));
         std::wstring desc = TrimW(GetDevPropString(hDevInfo, &did, kPropDevDesc));
-        std::wstring name = !friendly.empty() ? friendly : desc;
+
+        if ((!busDesc.empty() && IsGenericUsbHubOrWrapper(busDesc)) ||
+            (!friendly.empty() && IsGenericUsbHubOrWrapper(friendly)) ||
+            (!desc.empty() && IsGenericUsbHubOrWrapper(desc))) {
+            continue;
+        }
+
+        std::wstring name;
+        if (!busDesc.empty() && !IsGenericUsbWrapperName(busDesc)) name = busDesc;
+        else if (!friendly.empty() && !IsGenericUsbWrapperName(friendly)) name = friendly;
+        else if (!desc.empty() && !IsGenericUsbWrapperName(desc)) name = desc;
+        else if (!busDesc.empty()) name = busDesc;
+        else if (!friendly.empty()) name = friendly;
+        else name = desc;
+
         if (name.empty() || IsGenericUsbHubOrWrapper(name)) continue;
 
         GUID containerGuid{};
@@ -556,8 +608,11 @@ std::unordered_map<std::wstring, std::wstring> DeviceBatteryService::ScanUsbDevi
             key = L"usb_" + ToLowerW(instBuf);
         }
 
-        if (usb.find(key) == usb.end()) {
+        auto it = usb.find(key);
+        if (it == usb.end()) {
             usb[key] = name;
+        } else if (IsGenericUsbWrapperName(it->second) && !IsGenericUsbWrapperName(name)) {
+            it->second = name;
         }
     }
     SetupDiDestroyDeviceInfoList(hDevInfo);
@@ -654,7 +709,10 @@ void DeviceBatteryService::RefreshAsync(bool force) {
         if (m_lastScanTick != 0 && (now - m_lastScanTick) < 1200) return;
     }
     bool expected = false;
-    if (!m_scanning.compare_exchange_strong(expected, true)) return;
+    if (!m_scanning.compare_exchange_strong(expected, true)) {
+        if (force) m_rescanRequested = true;
+        return;
+    }
 
     std::thread([this]() {
         auto scannedBt = ScanDevices();
@@ -751,6 +809,7 @@ void DeviceBatteryService::RefreshAsync(bool force) {
                 // 3. Other USB devices (plug / unplug) — skip if a removable drive event already fired in the same scan
                 if (!driveChanged) {
                     for (const auto& [ukey, uname] : scannedUsb) {
+                        if (ukey.size() > 4 && curBtMap.find(ukey.substr(4)) != curBtMap.end()) continue;
                         if (m_prevUsbDevices.find(ukey) == m_prevUsbDevices.end()) {
                             if (canToast(L"usb_in_" + ukey, 3000ULL)) {
                                 DeviceConnectionEvent ev;
@@ -764,6 +823,7 @@ void DeviceBatteryService::RefreshAsync(bool force) {
                         }
                     }
                     for (const auto& [ukey, uname] : m_prevUsbDevices) {
+                        if (ukey.size() > 4 && m_prevBtDevices.find(ukey.substr(4)) != m_prevBtDevices.end()) continue;
                         if (scannedUsb.find(ukey) == scannedUsb.end()) {
                             if (canToast(L"usb_out_" + ukey, 3000ULL)) {
                                 DeviceConnectionEvent ev;
@@ -836,6 +896,9 @@ void DeviceBatteryService::RefreshAsync(bool force) {
         m_scanning = false;
         if (notify && !m_shutdown && m_notifyHwnd && IsWindow(m_notifyHwnd)) {
             PostMessageW(m_notifyHwnd, m_notifyMsg, 0, 0);
+        }
+        if (m_rescanRequested.exchange(false) && !m_shutdown) {
+            RefreshAsync(true);
         }
     }).detach();
 }

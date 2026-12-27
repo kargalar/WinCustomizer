@@ -15,6 +15,7 @@ public:
     void ShowVolume();
     void ShowBrightness();
     void OnBrightnessListUpdated();
+    void OnMediaStateChanged();
     void ShowMedia();
     void ShowToast(const std::wstring& title, const std::wstring& subtitle,
                    const std::wstring& iconGlyph = L"\uE7F4", DWORD durationMs = 2600);
@@ -83,6 +84,9 @@ private:
     ComPtr<ID2D1Bitmap> m_coverBmp;
     ID2D1HwndRenderTarget* m_coverTarget = nullptr;
     uint64_t m_coverVersion = 0;
+    std::wstring m_coverExePath;
+    bool m_coverIsAppIcon = false;
+    bool m_coverAttempted = false;
 
     bool m_mediaHovered = false;
     bool m_mediaTrackingMouse = false;

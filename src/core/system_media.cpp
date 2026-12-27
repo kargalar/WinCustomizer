@@ -14,6 +14,7 @@
 #include <optional>
 #include <physicalmonitorenumerationapi.h>
 #include <thread>
+#include <tlhelp32.h>
 #include <vector>
 #include <winioctl.h>
 #include <wrl/client.h>
@@ -862,6 +863,105 @@ std::wstring GetProcessExeName(DWORD pid) {
     return res;
 }
 
+std::wstring ResolveExePathFromAumid(const std::wstring& rawAumid, const std::wstring& friendlyApp) {
+    std::wstring aumid = TrimStr(rawAumid);
+    if (aumid.empty() && friendlyApp.empty()) return {};
+
+    // Direct file path
+    if (aumid.find(L'\\') != std::wstring::npos || aumid.find(L'/') != std::wstring::npos) {
+        if (GetFileAttributesW(aumid.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return aumid;
+        }
+    }
+
+    std::wstring aumidLow = ToLowerStr(aumid);
+    std::wstring aumidStem = aumidLow;
+    size_t slash = aumidStem.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) aumidStem = aumidStem.substr(slash + 1);
+    if (aumidStem.size() > 4 && aumidStem.compare(aumidStem.size() - 4, 4, L".exe") == 0) {
+        aumidStem.erase(aumidStem.size() - 4);
+    }
+    std::wstring friendlyLow = ToLowerStr(friendlyApp);
+
+    auto matchesExe = [&](const std::wstring& exeName) -> bool {
+        if (exeName.empty()) return false;
+        std::wstring lowName = ToLowerStr(exeName);
+        std::wstring stem = lowName;
+        if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, L".exe") == 0) {
+            stem.erase(stem.size() - 4);
+        }
+        if (!aumidLow.empty() && (lowName == aumidLow || stem == aumidStem)) return true;
+        if (!friendlyLow.empty() && ToLowerStr(FriendlyAppName(exeName)) == friendlyLow) return true;
+        if (stem.size() >= 4 && !aumidLow.empty() && aumidLow.find(stem) != std::wstring::npos) return true;
+        return false;
+    };
+
+    // 1. Check Core Audio render sessions first (prefer active sessions)
+    std::wstring inactiveAudioMatch;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) && enumerator) {
+        ComPtr<IMMDevice> device;
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device)) || !device) {
+            enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        }
+        if (device) {
+            ComPtr<IAudioSessionManager2> mgr;
+            if (SUCCEEDED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                           reinterpret_cast<void**>(mgr.GetAddressOf()))) && mgr) {
+                ComPtr<IAudioSessionEnumerator> sessionEnum;
+                if (SUCCEEDED(mgr->GetSessionEnumerator(&sessionEnum)) && sessionEnum) {
+                    int count = 0;
+                    if (SUCCEEDED(sessionEnum->GetCount(&count))) {
+                        for (int i = 0; i < count; ++i) {
+                            ComPtr<IAudioSessionControl> ctrl;
+                            if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+                            AudioSessionState st = AudioSessionStateInactive;
+                            ctrl->GetState(&st);
+                            if (st == AudioSessionStateExpired) continue;
+                            ComPtr<IAudioSessionControl2> ctrl2;
+                            if (FAILED(ctrl.As(&ctrl2)) || !ctrl2) continue;
+                            if (ctrl2->IsSystemSoundsSession() == S_OK) continue;
+                            DWORD pid = 0;
+                            ctrl2->GetProcessId(&pid);
+                            if (pid == 0) continue;
+                            std::wstring exePath = GetProcessExePath(pid);
+                            if (exePath.empty()) continue;
+                            size_t sl = exePath.find_last_of(L"\\/");
+                            std::wstring exeName = (sl != std::wstring::npos) ? exePath.substr(sl + 1) : exePath;
+                            if (matchesExe(exeName)) {
+                                if (st == AudioSessionStateActive) return exePath;
+                                if (inactiveAudioMatch.empty()) inactiveAudioMatch = std::move(exePath);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!inactiveAudioMatch.empty()) return inactiveAudioMatch;
+
+    // 2. Fallback: scan running processes
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (matchesExe(pe.szExeFile)) {
+                    std::wstring exePath = GetProcessExePath(pe.th32ProcessID);
+                    if (!exePath.empty()) {
+                        CloseHandle(snap);
+                        return exePath;
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    return {};
+}
+
 std::wstring FindWindowTitleForPid(DWORD targetPid) {
     struct FindCtx {
         DWORD pid;
@@ -987,9 +1087,11 @@ SystemMedia::ActiveMediaInfo QuerySmtcInfo(
                      [](const Candidate& a, const Candidate& b) { return a.priority > b.priority; });
 
     SystemMedia::ActiveMediaInfo playingAppFallback;
+    std::wstring playingAppFallbackAumid;
     for (const auto& cand : candidates) {
         try {
-            std::wstring appName = FriendlyAppName(cand.session.SourceAppUserModelId().c_str());
+            std::wstring rawAumid = cand.session.SourceAppUserModelId().c_str();
+            std::wstring appName = FriendlyAppName(rawAumid);
             auto props = cand.session.TryGetMediaPropertiesAsync().get();
             if (props) {
                 std::wstring title = CleanMediaTitle(props.Title().c_str());
@@ -1012,6 +1114,9 @@ SystemMedia::ActiveMediaInfo QuerySmtcInfo(
                         }
                         result.thumbnailVersion = thumbVersionCounter;
                     }
+                    if (result.thumbnailBytes.empty()) {
+                        result.sourceExePath = ResolveExePathFromAumid(rawAumid, appName);
+                    }
                     return result;
                 }
             }
@@ -1020,11 +1125,13 @@ SystemMedia::ActiveMediaInfo QuerySmtcInfo(
                 playingAppFallback.isPlaying = true;
                 playingAppFallback.title = appName;
                 playingAppFallback.sourceApp = appName;
+                playingAppFallbackAumid = rawAumid;
             }
         } catch (...) {}
     }
 
     if (playingAppFallback.hasMedia) {
+        playingAppFallback.sourceExePath = ResolveExePathFromAumid(playingAppFallbackAumid, playingAppFallback.sourceApp);
         if (!prevThumbBytes.empty()) ++thumbVersionCounter;
         playingAppFallback.thumbnailVersion = thumbVersionCounter;
         return playingAppFallback;
@@ -1037,9 +1144,31 @@ SystemMedia::ActiveMediaInfo QuerySmtcInfo(
 
 class SmtcWorker {
 public:
+    enum class MediaCmd : int { None = 0, PlayPause = 1, Next = 2, Prev = 3 };
+
     static SmtcWorker& Instance() {
         static SmtcWorker inst;
         return inst;
+    }
+
+    void Start(HWND hostHwnd) {
+        m_hostHwnd.store(hostHwnd);
+        EnsureStarted();
+        m_sessionsDirty.store(true);
+        m_invalidated.store(true);
+        if (m_reqEvent) SetEvent(m_reqEvent);
+    }
+
+    void SendCommand(MediaCmd cmd) {
+        EnsureStarted();
+        m_pendingCmd.store(static_cast<int>(cmd));
+        m_invalidated.store(true);
+        if (m_reqEvent) SetEvent(m_reqEvent);
+    }
+
+    SystemMedia::ActiveMediaInfo GetCachedInfo() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return m_cachedInfo;
     }
 
     SystemMedia::ActiveMediaInfo GetInfo() {
@@ -1065,6 +1194,7 @@ public:
     }
 
     void Shutdown() {
+        m_hostHwnd.store(nullptr);
         if (!m_started.exchange(false)) return;
         if (m_stopEvent) SetEvent(m_stopEvent);
         if (m_thread.joinable()) m_thread.join();
@@ -1085,9 +1215,98 @@ private:
         m_thread = std::thread([this]() { Run(); });
     }
 
+    void TriggerFromEvent(bool sessionsChanged) {
+        if (sessionsChanged) m_sessionsDirty.store(true);
+        m_eventTriggered.store(true);
+        m_invalidated.store(true);
+        if (m_reqEvent) SetEvent(m_reqEvent);
+    }
+
     void Run() {
+        using namespace winrt::Windows::Media::Control;
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager manager{nullptr};
+        GlobalSystemMediaTransportControlsSessionManager manager{nullptr};
+        winrt::event_token sessionsChangedToken{};
+        winrt::event_token currentSessionChangedToken{};
+        bool managerSubscribed = false;
+
+        struct TrackedSession {
+            GlobalSystemMediaTransportControlsSession session;
+            winrt::event_token playbackToken{};
+            winrt::event_token propsToken{};
+        };
+        std::vector<TrackedSession> trackedSessions;
+
+        auto detachSessions = [&]() {
+            for (auto& ts : trackedSessions) {
+                try { ts.session.PlaybackInfoChanged(ts.playbackToken); } catch (...) {}
+                try { ts.session.MediaPropertiesChanged(ts.propsToken); } catch (...) {}
+            }
+            trackedSessions.clear();
+        };
+
+        auto detachManager = [&]() {
+            detachSessions();
+            if (manager && managerSubscribed) {
+                try { manager.SessionsChanged(sessionsChangedToken); } catch (...) {}
+                try { manager.CurrentSessionChanged(currentSessionChangedToken); } catch (...) {}
+            }
+            managerSubscribed = false;
+            manager = nullptr;
+        };
+
+        auto syncSessions = [&]() {
+            detachSessions();
+            if (!manager) return;
+            try {
+                auto sessions = manager.GetSessions();
+                for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                    auto s = sessions.GetAt(i);
+                    if (!s) continue;
+                    try {
+                        TrackedSession ts{s};
+                        ts.playbackToken = s.PlaybackInfoChanged(
+                            [this](const GlobalSystemMediaTransportControlsSession&,
+                                   const PlaybackInfoChangedEventArgs&) {
+                                TriggerFromEvent(false);
+                            });
+                        ts.propsToken = s.MediaPropertiesChanged(
+                            [this](const GlobalSystemMediaTransportControlsSession&,
+                                   const MediaPropertiesChangedEventArgs&) {
+                                TriggerFromEvent(false);
+                            });
+                        trackedSessions.push_back(std::move(ts));
+                    } catch (...) {}
+                }
+            } catch (...) {}
+        };
+
+        auto ensureSubscribed = [&]() {
+            if (!manager) {
+                try {
+                    manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+                } catch (...) {
+                    manager = nullptr;
+                }
+            }
+            if (manager && !managerSubscribed) {
+                try {
+                    sessionsChangedToken = manager.SessionsChanged(
+                        [this](const GlobalSystemMediaTransportControlsSessionManager&,
+                               const SessionsChangedEventArgs&) {
+                            TriggerFromEvent(true);
+                        });
+                    currentSessionChangedToken = manager.CurrentSessionChanged(
+                        [this](const GlobalSystemMediaTransportControlsSessionManager&,
+                               const CurrentSessionChangedEventArgs&) {
+                            TriggerFromEvent(true);
+                        });
+                    managerSubscribed = true;
+                    syncSessions();
+                } catch (...) {}
+            }
+        };
+
         std::wstring lastTrackKey;
         std::vector<uint8_t> lastThumbBytes;
         uint64_t thumbVersion = 1;
@@ -1097,47 +1316,151 @@ private:
             DWORD r = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
             if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
             if (r == WAIT_OBJECT_0 + 1) {
+                bool fromEvent = m_eventTriggered.exchange(false);
+                bool needResub = m_sessionsDirty.exchange(false);
+                MediaCmd cmd = static_cast<MediaCmd>(m_pendingCmd.exchange(0));
+                bool fromCommand = (cmd != MediaCmd::None);
+
+                ensureSubscribed();
+                if (needResub && managerSubscribed) {
+                    syncSessions();
+                }
+
+                if (fromCommand) {
+                    bool handledBySmtc = false;
+                    if (manager) {
+                        try {
+                            auto current = manager.GetCurrentSession();
+                            std::wstring currentId;
+                            if (current) {
+                                try { currentId = current.SourceAppUserModelId().c_str(); } catch (...) {}
+                            }
+                            GlobalSystemMediaTransportControlsSession bestSession{nullptr};
+                            int bestPrio = -1;
+                            auto consider = [&](const GlobalSystemMediaTransportControlsSession& s, bool isCur) {
+                                try {
+                                    auto pinfo = s.GetPlaybackInfo();
+                                    auto st = pinfo ? pinfo.PlaybackStatus() : GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+                                    if (st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) return;
+                                    int prio = 10;
+                                    if (st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) prio = 30;
+                                    else if (st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing ||
+                                             st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused ||
+                                             st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Opened) prio = 20;
+                                    if (isCur) prio += 5;
+                                    if (prio > bestPrio) {
+                                        bestPrio = prio;
+                                        bestSession = s;
+                                    }
+                                } catch (...) {}
+                            };
+                            try {
+                                auto sessions = manager.GetSessions();
+                                for (uint32_t i = 0; i < sessions.Size(); ++i) {
+                                    auto s = sessions.GetAt(i);
+                                    bool isCur = false;
+                                    if (current) {
+                                        try { isCur = (std::wstring(s.SourceAppUserModelId().c_str()) == currentId); } catch (...) {}
+                                    }
+                                    consider(s, isCur);
+                                }
+                            } catch (...) {}
+                            if (!bestSession && current) bestSession = current;
+                            if (bestSession) {
+                                if (cmd == MediaCmd::PlayPause) {
+                                    handledBySmtc = bestSession.TryTogglePlayPauseAsync().get();
+                                } else if (cmd == MediaCmd::Next) {
+                                    handledBySmtc = bestSession.TrySkipNextAsync().get();
+                                } else if (cmd == MediaCmd::Prev) {
+                                    handledBySmtc = bestSession.TrySkipPreviousAsync().get();
+                                }
+                            }
+                        } catch (...) {
+                            handledBySmtc = false;
+                        }
+                    }
+                    if (!handledBySmtc) {
+                        if (cmd == MediaCmd::PlayPause) SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+                        else if (cmd == MediaCmd::Next) SendMediaKey(VK_MEDIA_NEXT_TRACK);
+                        else if (cmd == MediaCmd::Prev) SendMediaKey(VK_MEDIA_PREV_TRACK);
+                    }
+                }
+
                 SystemMedia::ActiveMediaInfo info;
                 std::wstring newTrackKey;
                 try {
                     info = QuerySmtcInfo(manager, lastTrackKey, lastThumbBytes, thumbVersion, newTrackKey);
                 } catch (...) {
-                    manager = nullptr;
+                    detachManager();
+                    ensureSubscribed();
                     try {
                         info = QuerySmtcInfo(manager, lastTrackKey, lastThumbBytes, thumbVersion, newTrackKey);
                     } catch (...) {
-                        manager = nullptr;
+                        detachManager();
                     }
                 }
                 lastTrackKey = std::move(newTrackKey);
                 lastThumbBytes = info.thumbnailBytes;
+
+                bool changed = false;
                 {
                     std::lock_guard<std::mutex> lock(m_mtx);
+                    changed = (m_cachedInfo.hasMedia != info.hasMedia) ||
+                              (m_cachedInfo.isPlaying != info.isPlaying) ||
+                              (m_cachedInfo.title != info.title) ||
+                              (m_cachedInfo.artist != info.artist) ||
+                              (m_cachedInfo.sourceApp != info.sourceApp) ||
+                              (m_cachedInfo.sourceExePath != info.sourceExePath) ||
+                              (m_cachedInfo.thumbnailVersion != info.thumbnailVersion);
                     m_cachedInfo = std::move(info);
                     m_lastTick = GetTickCount64();
                     m_invalidated.store(false);
                 }
                 SetEvent(m_doneEvent);
+
+                if ((fromEvent || fromCommand) && changed) {
+                    if (m_onSmtcChanged) {
+                        m_onSmtcChanged();
+                    }
+                    if (HWND hwnd = m_hostHwnd.load()) {
+                        PostMessageW(hwnd, WM_APP_MEDIA_CHANGED, 0, 0);
+                    }
+                }
             }
         }
 
-        manager = nullptr;
+        detachManager();
         winrt::uninit_apartment();
     }
 
+public:
+    void SetOnSmtcChanged(void (*cb)()) { m_onSmtcChanged = cb; }
+
+private:
     std::mutex m_initMtx;
     std::mutex m_mtx;
     SystemMedia::ActiveMediaInfo m_cachedInfo;
     ULONGLONG m_lastTick = 0;
+    std::atomic<HWND> m_hostHwnd{nullptr};
     std::atomic<bool> m_invalidated{true};
+    std::atomic<bool> m_eventTriggered{false};
+    std::atomic<bool> m_sessionsDirty{true};
+    std::atomic<int> m_pendingCmd{0};
     std::atomic<bool> m_started{false};
+    void (*m_onSmtcChanged)() = nullptr;
     HANDLE m_reqEvent = nullptr;
     HANDLE m_doneEvent = nullptr;
     HANDLE m_stopEvent = nullptr;
     std::thread m_thread;
 };
 
-std::wstring TryGetCoreAudioActiveMediaTitle() {
+struct FallbackMediaMatch {
+    std::wstring title;
+    std::wstring sourceApp;
+    std::wstring exePath;
+};
+
+FallbackMediaMatch TryGetCoreAudioActiveMedia() {
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator))) || !enumerator) {
         return {};
@@ -1161,7 +1484,7 @@ std::wstring TryGetCoreAudioActiveMediaTitle() {
         return {};
     }
 
-    std::wstring fallbackApp;
+    FallbackMediaMatch fallback;
     for (int i = 0; i < count; ++i) {
         ComPtr<IAudioSessionControl> ctrl;
         if (FAILED(sessionEnum->GetSession(i, &ctrl)) || !ctrl) continue;
@@ -1176,29 +1499,35 @@ std::wstring TryGetCoreAudioActiveMediaTitle() {
         DWORD pid = 0;
         ctrl2->GetProcessId(&pid);
         if (pid != 0) {
+            std::wstring exePath = GetProcessExePath(pid);
+            std::wstring appName = !exePath.empty() ? FriendlyAppName(exePath) : L"";
             std::wstring winTitle = CleanMediaTitle(FindWindowTitleForPid(pid));
             if (!winTitle.empty() && winTitle != L"Spotify Free" && winTitle != L"Spotify Premium") {
-                return winTitle;
+                return {std::move(winTitle), std::move(appName), std::move(exePath)};
             }
-            if (fallbackApp.empty()) {
-                std::wstring exe = GetProcessExeName(pid);
-                fallbackApp = FriendlyAppName(exe);
+            if (fallback.title.empty() && !appName.empty()) {
+                fallback.title = appName;
+                fallback.sourceApp = std::move(appName);
+                fallback.exePath = std::move(exePath);
             }
         }
-        if (fallbackApp.empty()) {
+        if (fallback.title.empty()) {
             LPWSTR disp = nullptr;
             if (SUCCEEDED(ctrl->GetDisplayName(&disp)) && disp) {
                 std::wstring d = TrimStr(disp);
                 CoTaskMemFree(disp);
-                if (!d.empty() && d[0] != L'@') fallbackApp = d;
+                if (!d.empty() && d[0] != L'@') {
+                    fallback.title = d;
+                    fallback.sourceApp = std::move(d);
+                }
             }
         }
     }
-    return fallbackApp;
+    return fallback;
 }
 
-std::wstring TryGetWindowFallbackMediaTitle() {
-    struct Ctx { std::wstring best; };
+FallbackMediaMatch TryGetWindowFallbackMedia() {
+    struct Ctx { FallbackMediaMatch best; };
     Ctx ctx;
     EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
         auto* c = reinterpret_cast<Ctx*>(lp);
@@ -1209,7 +1538,10 @@ std::wstring TryGetWindowFallbackMediaTitle() {
 
         DWORD pid = 0;
         GetWindowThreadProcessId(hwnd, &pid);
-        std::wstring exeLow = ToLowerStr(GetProcessExeName(pid));
+        std::wstring exePath = GetProcessExePath(pid);
+        size_t sl = exePath.find_last_of(L"\\/");
+        std::wstring exeName = (sl != std::wstring::npos) ? exePath.substr(sl + 1) : exePath;
+        std::wstring exeLow = ToLowerStr(exeName);
         bool isKnownPlayerExe = (exeLow == L"spotify.exe" || exeLow == L"vlc.exe" ||
                                  exeLow == L"foobar2000.exe" || exeLow == L"musicbee.exe" ||
                                  exeLow == L"aimp.exe" || exeLow == L"mpv.exe" ||
@@ -1222,8 +1554,13 @@ std::wstring TryGetWindowFallbackMediaTitle() {
                 t == L"Default IME" || t == L"MSCTFIME UI") {
                 return TRUE;
             }
-            c->best = CleanMediaTitle(std::move(t));
-            if (!c->best.empty()) return FALSE;
+            std::wstring cleaned = CleanMediaTitle(std::move(t));
+            if (!cleaned.empty()) {
+                c->best.title = std::move(cleaned);
+                c->best.sourceApp = !exePath.empty() ? FriendlyAppName(exePath) : L"";
+                c->best.exePath = std::move(exePath);
+                return FALSE;
+            }
         }
         return TRUE;
     }, reinterpret_cast<LPARAM>(&ctx));
@@ -1757,38 +2094,87 @@ static std::mutex g_activeMediaCacheMtx;
 static ActiveMediaInfo g_activeMediaCache;
 static ULONGLONG g_activeMediaCacheTick = 0;
 
-void MediaPlayPause() {
+struct OptimisticPlayState {
+    bool active = false;
+    bool expectedPlaying = false;
+    ULONGLONG expireTick = 0;
+};
+static OptimisticPlayState g_optimisticPlay;
+
+static void OnSmtcBackgroundChanged() {
+    ActiveMediaInfo smtcInfo = SmtcWorker::Instance().GetCachedInfo();
+    std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+    g_activeMediaCacheTick = 0;
+    if (g_optimisticPlay.active) {
+        if ((smtcInfo.hasMedia && smtcInfo.isPlaying == g_optimisticPlay.expectedPlaying) ||
+            !smtcInfo.hasMedia ||
+            GetTickCount64() >= g_optimisticPlay.expireTick) {
+            g_optimisticPlay.active = false;
+        }
+    }
+}
+
+void StartMediaMonitor(HWND hostHwnd) {
+    SmtcWorker::Instance().SetOnSmtcChanged(&OnSmtcBackgroundChanged);
+    SmtcWorker::Instance().Start(hostHwnd);
+}
+
+void NotifyPlayPauseRequested() {
+    ActiveMediaInfo smtcSnap = SmtcWorker::Instance().GetCachedInfo();
+    ULONGLONG now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        bool hasMedia = g_activeMediaCache.hasMedia || smtcSnap.hasMedia;
+        if (hasMedia) {
+            bool curPlaying = g_activeMediaCache.hasMedia ? g_activeMediaCache.isPlaying : smtcSnap.isPlaying;
+            if (g_optimisticPlay.active && now < g_optimisticPlay.expireTick) {
+                curPlaying = g_optimisticPlay.expectedPlaying;
+            }
+            g_optimisticPlay.active = true;
+            g_optimisticPlay.expectedPlaying = !curPlaying;
+            g_optimisticPlay.expireTick = now + 900;
+            if (g_activeMediaCache.hasMedia) {
+                g_activeMediaCache.isPlaying = g_optimisticPlay.expectedPlaying;
+            }
+        }
         g_activeMediaCacheTick = 0;
     }
     SmtcWorker::Instance().Invalidate();
-    SendMediaKey(VK_MEDIA_PLAY_PAUSE);
+}
+
+void MediaPlayPause() {
+    NotifyPlayPauseRequested();
+    SmtcWorker::Instance().SendCommand(SmtcWorker::MediaCmd::PlayPause);
 }
 
 void MediaNextTrack() {
     {
         std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_optimisticPlay.active = false;
         g_activeMediaCacheTick = 0;
     }
-    SmtcWorker::Instance().Invalidate();
-    SendMediaKey(VK_MEDIA_NEXT_TRACK);
+    SmtcWorker::Instance().SendCommand(SmtcWorker::MediaCmd::Next);
 }
 
 void MediaPrevTrack() {
     {
         std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
+        g_optimisticPlay.active = false;
         g_activeMediaCacheTick = 0;
     }
-    SmtcWorker::Instance().Invalidate();
-    SendMediaKey(VK_MEDIA_PREV_TRACK);
+    SmtcWorker::Instance().SendCommand(SmtcWorker::MediaCmd::Prev);
 }
 
 ActiveMediaInfo GetActiveMediaInfo() {
+    ULONGLONG now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
-        if (g_activeMediaCacheTick != 0 && (GetTickCount64() - g_activeMediaCacheTick) < 250) {
-            return g_activeMediaCache;
+        if (g_activeMediaCacheTick != 0 && (now - g_activeMediaCacheTick) < 250) {
+            ActiveMediaInfo cached = g_activeMediaCache;
+            if (cached.hasMedia && g_optimisticPlay.active && now < g_optimisticPlay.expireTick) {
+                cached.isPlaying = g_optimisticPlay.expectedPlaying;
+            }
+            return cached;
         }
     }
 
@@ -1796,18 +2182,22 @@ ActiveMediaInfo GetActiveMediaInfo() {
     ActiveMediaInfo info = SmtcWorker::Instance().GetInfo();
     if (!info.hasMedia) {
         // 2. Core Audio active render session fallback (apps playing audio without SMTC)
-        std::wstring title = TryGetCoreAudioActiveMediaTitle();
-        if (!title.empty()) {
+        FallbackMediaMatch match = TryGetCoreAudioActiveMedia();
+        if (!match.title.empty()) {
             info.hasMedia = true;
             info.isPlaying = true;
-            info.title = std::move(title);
+            info.title = std::move(match.title);
+            info.sourceApp = std::move(match.sourceApp);
+            info.sourceExePath = std::move(match.exePath);
         } else {
             // 3. Window title fallback (including minimized known players)
-            title = TryGetWindowFallbackMediaTitle();
-            if (!title.empty()) {
+            match = TryGetWindowFallbackMedia();
+            if (!match.title.empty()) {
                 info.hasMedia = true;
                 info.isPlaying = false;
-                info.title = std::move(title);
+                info.title = std::move(match.title);
+                info.sourceApp = std::move(match.sourceApp);
+                info.sourceExePath = std::move(match.exePath);
             } else {
                 info.hasMedia = false;
                 info.title = Loc(L"No Active Media", L"Aktif Medya Yok");
@@ -1815,10 +2205,18 @@ ActiveMediaInfo GetActiveMediaInfo() {
         }
     }
 
+    now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(g_activeMediaCacheMtx);
         g_activeMediaCache = info;
-        g_activeMediaCacheTick = GetTickCount64();
+        g_activeMediaCacheTick = now;
+        if (g_optimisticPlay.active) {
+            if (!info.hasMedia || info.isPlaying == g_optimisticPlay.expectedPlaying || now >= g_optimisticPlay.expireTick) {
+                g_optimisticPlay.active = false;
+            } else {
+                info.isPlaying = g_optimisticPlay.expectedPlaying;
+            }
+        }
     }
     return info;
 }

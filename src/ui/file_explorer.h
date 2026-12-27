@@ -2,12 +2,14 @@
 #include "core/d2d_renderer.h"
 #include "core/explorer_store.h"
 #include "core/scroll_helper.h"
+#include "core/win_utils.h"
 #include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <windows.h>
 #include <shellapi.h>
@@ -50,6 +52,9 @@ struct DriveInfo {
     std::wstring label;
     uint64_t totalBytes = 0;
     uint64_t freeBytes = 0;
+    UINT driveType = DRIVE_UNKNOWN;
+    bool isEjectable = false;
+    FolderIconStyle customIcon;
 };
 
 struct ExplorerTab {
@@ -86,22 +91,35 @@ public:
                             ExplorerPickerOptions pickerOptions = {});
     ~ExplorerWindow();
 
-    bool CreateAndOpen(const std::wstring& path, int cascadeIndex);
+    bool CreateAndOpen(const std::wstring& path, int cascadeIndex, const std::wstring& selectPath = L"");
+    void SelectItem(const std::wstring& itemPath);
     void RefreshActiveTab();
     void ReloadQuickAccess();
+    void ReloadDrives();
+    void ReleaseDriveHandle(wchar_t driveLetter);
+    void InvalidateFileIcons();
     void Invalidate();
     HWND Hwnd() const { return m_hwnd; }
 
 private:
     void LoadDrivesAndQuickAccess();
     bool IsRecycleBin() const;
+    bool IsZipArchive() const;
     void LoadRecycleBinEntries();
+    void LoadZipEntries();
+    std::wstring ExtractZipItemToTemp(const std::wstring& zipEntryPath);
+    void ExtractZipItemsToFolder(const std::vector<std::wstring>& zipEntryPaths, bool extractAll);
     bool InvokeRecycleBinVerb(const std::vector<std::wstring>& parsingPaths, const char* verb);
     void DeleteRecycleBinItems(const std::vector<std::wstring>& parsingPaths);
     void RestoreAllRecycleBinItems();
     void EmptyRecycleBin();
     void Navigate(const std::wstring& path, bool pushHistory = true);
-    void ReloadEntries(bool showErrorDialog = false);
+    void ReloadEntries(bool showErrorDialog = false, bool preserveState = false);
+    void StartDirWatcher(const std::wstring& path);
+    void StopDirWatcher();
+    void OnDirWatchNotification(uint64_t gen);
+    void FlushPendingDirRefresh();
+    void CheckRecycleBinChange();
     void StartAsyncFolderSizes();
     void ApplyPendingFolderSizes();
     void UpdateSizeSpinnerTimer();
@@ -126,7 +144,10 @@ private:
     void BeginInlineEdit(bool isSearch);
     void BeginRenameItem(int visibleIdx);
     void EndInlineEdit(bool commit);
+    void CancelPendingSlowClickRename();
     void CreateNewFolderAndRename();
+    void SyncClipboardState();
+    WinUtils::ClipboardFileOp GetEntryClipboardState(const FileEntry& fe) const;
 
     void Paint();
     int HitTestItemIndex(float x, float y) const;
@@ -170,6 +191,12 @@ private:
     std::wstring m_renameTargetPath;
     int m_renameVisibleIdx = -1;
     D2D1_RECT_F m_renameEditRect{};
+    int m_slowClickRenameCandidate = -1;
+    int m_pendingRenameIdx = -1;
+
+    // Clipboard Cut/Copy visual state
+    WinUtils::ClipboardFileOp m_clipboardOp = WinUtils::ClipboardFileOp::None;
+    std::unordered_set<std::wstring> m_clipboardPaths;
 
     D2DRenderer m_d2d;
     std::map<std::wstring, ComPtr<ID2D1Bitmap>> m_iconCache;
@@ -233,6 +260,22 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> m_thumbGen;
     std::shared_ptr<std::mutex> m_thumbMutex;
     std::shared_ptr<std::vector<ThumbnailResult>> m_thumbResults;
+
+    // Live filesystem change watcher state
+    struct DirWatchState {
+        std::atomic<bool> stop{false};
+        std::atomic<bool> notified{false};
+        std::atomic<bool> exited{false};
+        HANDLE stopEvent = nullptr;
+        ~DirWatchState() {
+            if (stopEvent) CloseHandle(stopEvent);
+        }
+    };
+    std::shared_ptr<DirWatchState> m_dirWatch;
+    uint64_t m_dirWatchGen = 0;
+    bool m_dirChangePending = false;
+    bool m_dirWatchTimerArmed = false;
+    ULONGLONG m_lastDirRefreshTick = 0;
 
     float m_sidebarW = 212.0f;
     bool m_resizingSidebar = false;
@@ -319,10 +362,15 @@ public:
     void SetOnOpenControlCenter(std::function<void()> cb) { m_onOpenControlCenter = std::move(cb); }
     // Opens a brand new File Explorer window (just like Windows Explorer!)
     void OpenPath(const std::wstring& path = L"", bool /*newTab*/ = false);
+    // Opens the parent folder of itemPath in a new File Explorer window and selects itemPath
+    void OpenAndSelect(const std::wstring& itemPath);
     // Opens File Explorer in "Open Folder" picker mode and returns its HWND
     HWND OpenFolderPicker(const std::wstring& initialPath, const ExplorerPickerOptions& options);
     void RefreshActiveTab();
     void ReloadQuickAccess();
+    void ReloadDrives();
+    void ReleaseDriveHandles(wchar_t driveLetter);
+    void InvalidateFileIcons();
     void RefreshTheme();
     bool IsVisible() const { return !m_windows.empty(); }
 

@@ -2,33 +2,51 @@
 #include "ui/file_op_progress.h"
 #include "ui/context_menu.h"
 #include "ui/control_center.h"
+#include "ui/folder_icon_picker.h"
 #include "ui/input_dialog.h"
+#include "ui/media_flyout.h"
 #include "core/config.h"
 #include "core/i18n.h"
 #include "core/theme.h"
 #include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include <algorithm>
+#include <cfgmgr32.h>
 #include <cmath>
 #include <commctrl.h>
 #include <commoncontrols.h>
 #include <condition_variable>
 #include <cwctype>
+#include <dbt.h>
 #include <deque>
 #include <propsys.h>
 #include <propkey.h>
+#include <setupapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <thread>
+#include <unordered_map>
+#include <winioctl.h>
 
 namespace {
 constexpr UINT WM_APP_FOLDER_SIZE_READY = WM_APP + 210;
 constexpr UINT WM_APP_MEDIA_META_READY  = WM_APP + 211;
 constexpr UINT WM_APP_THUMBNAIL_READY   = WM_APP + 212;
-constexpr UINT_PTR kMarqueeScrollTimerId = 101;
-constexpr UINT_PTR kSizeSpinnerTimerId   = 102;
-constexpr UINT_PTR kPickerWatchTimerId   = 103;
+constexpr UINT WM_APP_DIR_CHANGED       = WM_APP + 213;
+constexpr UINT WM_APP_DRIVE_EJECT_DONE  = WM_APP + 214;
+constexpr UINT_PTR kMarqueeScrollTimerId    = 101;
+constexpr UINT_PTR kSizeSpinnerTimerId      = 102;
+constexpr UINT_PTR kPickerWatchTimerId      = 103;
+constexpr UINT_PTR kDirWatchDebounceTimerId = 104;
+constexpr UINT_PTR kRecycleWatchTimerId      = 105;
+constexpr UINT_PTR kSlowClickRenameTimerId   = 106;
+constexpr UINT_PTR kDriveWatchDebounceTimerId = 107;
+
+constexpr UINT kDirWatchInitialDelayMs  = 45;
+constexpr UINT kDirWatchBurstIntervalMs = 180;
+constexpr UINT kDirWatchBusyRetryMs     = 220;
+constexpr UINT kRecycleWatchIntervalMs  = 1000;
 
 constexpr float kToolBarH      = 44.0f;
 constexpr float kHeaderH       = 30.0f;
@@ -41,6 +59,152 @@ constexpr float kGridGap    = 10.0f;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+}
+
+bool IsUsbBusDriveLetter(wchar_t letter) {
+    wchar_t devPath[16]{};
+    swprintf_s(devPath, L"\\\\.\\%c:", static_cast<wchar_t>(towupper(letter)));
+    HANDLE h = CreateFileW(devPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    BYTE buf[512]{};
+    DWORD bytesRet = 0;
+    bool isUsb = false;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                        buf, sizeof(buf), &bytesRet, nullptr) &&
+        bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        auto* desc = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf);
+        isUsb = (desc->BusType == BusTypeUsb);
+    }
+    CloseHandle(h);
+    return isUsb;
+}
+
+bool IsSystemDriveLetter(wchar_t letter) {
+    wchar_t winDir[MAX_PATH]{};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) >= 2 && winDir[1] == L':') {
+        return towupper(winDir[0]) == towupper(letter);
+    }
+    return towupper(letter) == L'C';
+}
+
+struct DriveEjectResult {
+    std::wstring label;
+    bool success = false;
+    std::wstring errorText;
+};
+
+bool EjectDriveVolume(wchar_t letter, std::wstring& outError) {
+    wchar_t up = static_cast<wchar_t>(towupper(letter));
+    wchar_t volPath[16]{};
+    swprintf_s(volPath, L"\\\\.\\%c:", up);
+
+    DWORD devNumber = static_cast<DWORD>(-1);
+    DEVICE_TYPE devType = FILE_DEVICE_DISK;
+    bool ioctlEjected = false;
+
+    HANDLE hVol = CreateFileW(volPath, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) {
+        hVol = CreateFileW(volPath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    if (hVol != INVALID_HANDLE_VALUE) {
+        STORAGE_DEVICE_NUMBER sdn{};
+        DWORD bytesRet = 0;
+        if (DeviceIoControl(hVol, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                            &sdn, sizeof(sdn), &bytesRet, nullptr)) {
+            devNumber = sdn.DeviceNumber;
+            devType = sdn.DeviceType;
+        }
+
+        // Try locking, dismounting, and ejecting media via IOCTLs
+        DWORD dummy = 0;
+        bool locked = false;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                locked = true;
+                break;
+            }
+            Sleep(120);
+        }
+        if (locked) {
+            DeviceIoControl(hVol, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &dummy, nullptr);
+            PREVENT_MEDIA_REMOVAL pmr{};
+            pmr.PreventMediaRemoval = FALSE;
+            DeviceIoControl(hVol, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), nullptr, 0, &dummy, nullptr);
+            if (DeviceIoControl(hVol, IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0, nullptr, 0, &dummy, nullptr)) {
+                ioctlEjected = true;
+            }
+        }
+        CloseHandle(hVol);
+    }
+
+    // Also request PnP device ejection on the parent USB/removable device node
+    bool pnpEjected = false;
+    if (devNumber != static_cast<DWORD>(-1)) {
+        const GUID* ifaceGuid = (devType == FILE_DEVICE_CD_ROM) ? &GUID_DEVINTERFACE_CDROM : &GUID_DEVINTERFACE_DISK;
+        HDEVINFO hDevInfo = SetupDiGetClassDevsW(ifaceGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (hDevInfo != INVALID_HANDLE_VALUE) {
+            SP_DEVICE_INTERFACE_DATA ifData{};
+            ifData.cbSize = sizeof(ifData);
+            DEVINST matchedDevInst = 0;
+            for (DWORD i = 0; SetupDiEnumDeviceInterfaces(hDevInfo, nullptr, ifaceGuid, i, &ifData); ++i) {
+                DWORD reqSize = 0;
+                SetupDiGetDeviceInterfaceDetailW(hDevInfo, &ifData, nullptr, 0, &reqSize, nullptr);
+                if (reqSize == 0) continue;
+                std::vector<BYTE> detailBuf(reqSize);
+                auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
+                detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+                SP_DEVINFO_DATA devInfo{};
+                devInfo.cbSize = sizeof(devInfo);
+                if (!SetupDiGetDeviceInterfaceDetailW(hDevInfo, &ifData, detail, reqSize, nullptr, &devInfo)) continue;
+
+                HANDLE hDisk = CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                           nullptr, OPEN_EXISTING, 0, nullptr);
+                if (hDisk == INVALID_HANDLE_VALUE) continue;
+                STORAGE_DEVICE_NUMBER sdn{};
+                DWORD bytesRet = 0;
+                bool match = DeviceIoControl(hDisk, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                                             &sdn, sizeof(sdn), &bytesRet, nullptr) &&
+                             sdn.DeviceNumber == devNumber && sdn.DeviceType == devType;
+                CloseHandle(hDisk);
+                if (match) {
+                    matchedDevInst = devInfo.DevInst;
+                    break;
+                }
+            }
+            SetupDiDestroyDeviceInfoList(hDevInfo);
+
+            if (matchedDevInst != 0) {
+                DEVINST devParent = 0;
+                if (CM_Get_Parent(&devParent, matchedDevInst, 0) == CR_SUCCESS && devParent != 0) {
+                    PNP_VETO_TYPE vetoType = PNP_VetoTypeUnknown;
+                    wchar_t vetoName[MAX_PATH]{};
+                    for (int attempt = 0; attempt < 3; ++attempt) {
+                        vetoType = PNP_VetoTypeUnknown;
+                        vetoName[0] = L'\0';
+                        CONFIGRET cr = CM_Request_Device_EjectW(devParent, &vetoType, vetoName, MAX_PATH, 0);
+                        if (cr == CR_SUCCESS && vetoType == PNP_VetoTypeUnknown) {
+                            pnpEjected = true;
+                            break;
+                        }
+                        Sleep(250);
+                    }
+                    if (!pnpEjected && vetoName[0]) {
+                        outError = vetoName;
+                    }
+                }
+            }
+        }
+    }
+
+    if (pnpEjected || ioctlEjected) return true;
+    if (outError.empty()) {
+        outError = Loc(L"Drive is currently in use", L"Sürücü şu anda kullanımda");
+    }
+    return false;
 }
 
 bool StartsWithIgnoreCase(const std::wstring& text, const std::wstring& prefix) {
@@ -442,6 +606,35 @@ void CustomFileExplorer::OpenPath(const std::wstring& path, bool) {
     }
 }
 
+void CustomFileExplorer::OpenAndSelect(const std::wstring& itemPath) {
+    if (itemPath.empty()) {
+        OpenPath();
+        return;
+    }
+    std::wstring clean = CleanPath(itemPath);
+    std::wstring parent = WinUtils::GetParentDir(clean);
+    std::wstring dirToOpen;
+    std::wstring selectTarget;
+    if (!parent.empty() && ToLower(CleanPath(parent)) != ToLower(clean) && WinUtils::IsDirectory(parent)) {
+        dirToOpen = parent;
+        selectTarget = clean;
+    } else if (WinUtils::IsDirectory(clean)) {
+        dirToOpen = clean;
+    } else {
+        OpenPath();
+        return;
+    }
+
+    auto win = std::make_unique<ExplorerWindow>(
+        m_onOpenControlCenter,
+        [this](ExplorerWindow* w) { OnWindowDestroyed(w); });
+
+    int cascade = static_cast<int>(m_windows.size()) % 7;
+    if (win->CreateAndOpen(dirToOpen, cascade, selectTarget)) {
+        m_windows.push_back(std::move(win));
+    }
+}
+
 HWND CustomFileExplorer::OpenFolderPicker(const std::wstring& initialPath, const ExplorerPickerOptions& options) {
     ExplorerPickerOptions opts = options;
     opts.enabled = true;
@@ -464,6 +657,18 @@ void CustomFileExplorer::RefreshActiveTab() {
 
 void CustomFileExplorer::ReloadQuickAccess() {
     for (auto& w : m_windows) w->ReloadQuickAccess();
+}
+
+void CustomFileExplorer::ReloadDrives() {
+    for (auto& w : m_windows) w->ReloadDrives();
+}
+
+void CustomFileExplorer::ReleaseDriveHandles(wchar_t driveLetter) {
+    for (auto& w : m_windows) w->ReleaseDriveHandle(driveLetter);
+}
+
+void CustomFileExplorer::InvalidateFileIcons() {
+    for (auto& w : m_windows) w->InvalidateFileIcons();
 }
 
 void CustomFileExplorer::RefreshTheme() {
@@ -500,6 +705,7 @@ ExplorerWindow::ExplorerWindow(std::function<void()> onOpenControlCenter,
       m_picker(std::move(pickerOptions)) {}
 
 ExplorerWindow::~ExplorerWindow() {
+    StopDirWatcher();
     ++(*m_sizeGen);
     ++(*m_metaGen);
     ++(*m_thumbGen);
@@ -511,7 +717,7 @@ ExplorerWindow::~ExplorerWindow() {
     if (m_editBgBrush) { DeleteObject(m_editBgBrush); m_editBgBrush = nullptr; }
 }
 
-bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
+bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex, const std::wstring& selectPath) {
     static bool classRegistered = false;
     if (!classRegistered) {
         WNDCLASSEXW wc{};
@@ -573,8 +779,8 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     }
 
     std::wstring windowTitle = m_picker.enabled
-        ? (!m_picker.title.empty() ? m_picker.title : std::wstring(Loc(L"Open Folder — Custom Explorer", L"Klasör Aç — Özel Explorer")))
-        : std::wstring(Loc(L"WinCustomizer — File Explorer", L"WinCustomizer — Dosya Yöneticisi"));
+        ? (!m_picker.title.empty() ? m_picker.title : std::wstring(Loc(L"Open Folder — File Manager", L"Klasör Aç — File Manager")))
+        : std::wstring(L"doors — File Manager");
 
     m_hwnd = CreateWindowExW(
         0, L"WinCustomizer_FileExplorer", windowTitle.c_str(),
@@ -598,9 +804,12 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     ChangeWindowMessageFilterEx(m_hwnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(m_hwnd, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     ChangeWindowMessageFilterEx(m_hwnd, 0x0049 /*WM_COPYGLOBALDATA*/, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(m_hwnd, WM_DEVICECHANGE, MSGFLT_ALLOW, nullptr);
     m_d2d.Attach(m_hwnd);
     m_editBgBrush = CreateSolidBrush(Theme::ColorRefInputFocus);
     m_sidebarW = static_cast<float>(std::clamp(AppConfig::Instance().explorerSidebarWidth, 140, 420));
+    AddClipboardFormatListener(m_hwnd);
+    SyncClipboardState();
 
     LoadDrivesAndQuickAccess();
 
@@ -616,6 +825,9 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     }
 
     Navigate(target, true);
+    if (!selectPath.empty()) {
+        SelectItem(selectPath);
+    }
     ShowWindow(m_hwnd, SW_SHOW);
     if (m_picker.enabled) {
         // Reliably bring the folder picker above the calling app
@@ -628,12 +840,134 @@ bool ExplorerWindow::CreateAndOpen(const std::wstring& path, int cascadeIndex) {
     return true;
 }
 
+void ExplorerWindow::SelectItem(const std::wstring& itemPath) {
+    if (itemPath.empty()) return;
+    auto& tab = m_tab;
+    for (auto& fe : tab.allEntries) fe.selected = false;
+    tab.lastClickedIdx = -1;
+    m_pendingEnsureVisibleIdx = -1;
+
+    std::wstring targetLow = ToLower(CleanPath(itemPath));
+    for (int i = 0; i < static_cast<int>(tab.visibleIndices.size()); ++i) {
+        auto& fe = tab.allEntries[tab.visibleIndices[i]];
+        if (ToLower(CleanPath(fe.fullPath)) == targetLow) {
+            fe.selected = true;
+            tab.lastClickedIdx = i;
+            m_pendingEnsureVisibleIdx = i;
+            EnsureItemVisible(i, true);
+            break;
+        }
+    }
+    Invalidate();
+}
+
 void ExplorerWindow::Invalidate() {
     if (m_hwnd && IsWindow(m_hwnd)) InvalidateRect(m_hwnd, nullptr, FALSE);
 }
 
+void ExplorerWindow::InvalidateFileIcons() {
+    m_iconCache.clear();
+    m_sysIconCache.clear();
+    for (auto& fe : m_tab.allEntries) {
+        fe.sysIconIndex = -2;
+    }
+    Invalidate();
+}
+
 ID2D1Bitmap* ExplorerWindow::GetFileIconBitmap(const FileEntry& fe) {
     if (!m_d2d.Target()) return nullptr;
+
+    // If user configured a WinCustomizer default app ("Always") for this extension, display its icon
+    if (!fe.isDir && !fe.extLower.empty() && !HasPerFileIcon(fe.extLower)) {
+        DefaultAppAssociation assoc = ExplorerStore::GetDefaultApp(fe.extLower);
+        if (assoc.IsValid()) {
+            std::wstring cacheKey = L"__defapp__:" + fe.extLower;
+            auto itDef = m_iconCache.find(cacheKey);
+            if (itDef != m_iconCache.end()) {
+                if (itDef->second) return itDef->second.Get();
+            } else {
+                if (m_iconCache.size() > 256) m_iconCache.clear();
+
+                std::wstring iconPath = assoc.iconPath;
+                int iconIndex = assoc.iconIndex;
+
+                // Resolve icon location from IAssocHandler if not yet stored (e.g. older default_apps.ini entries)
+                if (iconPath.empty()) {
+                    ComPtr<IEnumAssocHandlers> enumAll;
+                    if (SUCCEEDED(SHAssocEnumHandlers(fe.extLower.c_str(), ASSOC_FILTER_NONE, &enumAll)) && enumAll) {
+                        ComPtr<IAssocHandler> exactMatch;
+                        ComPtr<IAssocHandler> nameMatch;
+                        IAssocHandler* h = nullptr;
+                        ULONG fetched = 0;
+                        while (enumAll->Next(1, &h, &fetched) == S_OK && fetched == 1 && h) {
+                            ComPtr<IAssocHandler> cur;
+                            cur.Attach(h);
+                            PWSTR hNameRaw = nullptr;
+                            std::wstring hName;
+                            if (SUCCEEDED(cur->GetName(&hNameRaw)) && hNameRaw) {
+                                hName = hNameRaw;
+                                CoTaskMemFree(hNameRaw);
+                            }
+                            if (!assoc.handlerName.empty() && !hName.empty() &&
+                                _wcsicmp(hName.c_str(), assoc.handlerName.c_str()) == 0) {
+                                exactMatch = cur;
+                                break;
+                            }
+                            if (!nameMatch && !assoc.displayName.empty()) {
+                                PWSTR uiNameRaw = nullptr;
+                                if (SUCCEEDED(cur->GetUIName(&uiNameRaw)) && uiNameRaw) {
+                                    if (_wcsicmp(uiNameRaw, assoc.displayName.c_str()) == 0) {
+                                        nameMatch = cur;
+                                    }
+                                    CoTaskMemFree(uiNameRaw);
+                                }
+                            }
+                        }
+                        auto matched = exactMatch ? exactMatch : nameMatch;
+                        if (matched) {
+                            PWSTR ipRaw = nullptr;
+                            int idx = 0;
+                            if (SUCCEEDED(matched->GetIconLocation(&ipRaw, &idx)) && ipRaw) {
+                                iconPath = ipRaw;
+                                iconIndex = idx;
+                                CoTaskMemFree(ipRaw);
+                                assoc.iconPath = iconPath;
+                                assoc.iconIndex = iconIndex;
+                                ExplorerStore::SetDefaultApp(fe.extLower, assoc);
+                            }
+                        }
+                    }
+                }
+
+                ComPtr<ID2D1Bitmap> defBmp;
+                if (!iconPath.empty()) {
+                    std::wstring pathClean = iconPath;
+                    if (pathClean[0] == L'@') {
+                        wchar_t resolved[MAX_PATH * 2] = {};
+                        if (SUCCEEDED(SHLoadIndirectString(pathClean.c_str(), resolved, MAX_PATH * 2, nullptr)) && resolved[0]) {
+                            pathClean = resolved;
+                        }
+                    }
+                    std::wstring low = ToLower(pathClean);
+                    if (low.size() >= 4 &&
+                        (low.rfind(L".png") == low.size() - 4 || low.rfind(L".jpg") == low.size() - 4 ||
+                         low.rfind(L".bmp") == low.size() - 4 || low.rfind(L".ico") == low.size() - 4)) {
+                        defBmp = m_d2d.CreateBitmapFromFile(pathClean);
+                    }
+                    if (!defBmp) {
+                        defBmp = m_d2d.CreateBitmapFromIconSpec(pathClean + L"," + std::to_wstring(iconIndex));
+                    }
+                }
+                if (!defBmp && !assoc.exePath.empty() &&
+                    GetFileAttributesW(assoc.exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                    defBmp = m_d2d.CreateBitmapFromShellPath(assoc.exePath);
+                }
+
+                m_iconCache[cacheKey] = defBmp;
+                if (defBmp) return defBmp.Get();
+            }
+        }
+    }
 
     if (fe.sysIconIndex == -2) {
         SHFILEINFOW sfi{};
@@ -733,7 +1067,10 @@ ID2D1Bitmap* ExplorerWindow::GetCustomIconBitmap(const std::wstring& iconPath) {
 
 void ExplorerWindow::LoadDrivesAndQuickAccess() {
     ReloadQuickAccess();
+    ReloadDrives();
+}
 
+void ExplorerWindow::ReloadDrives() {
     m_drives.clear();
     wchar_t buf[256] = {};
     DWORD len = GetLogicalDriveStringsW(255, buf);
@@ -742,9 +1079,14 @@ void ExplorerWindow::LoadDrivesAndQuickAccess() {
         if (type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) continue;
         DriveInfo di;
         di.root = p;
+        di.driveType = type;
+        bool isUsb = (type == DRIVE_REMOVABLE) || (type == DRIVE_FIXED && IsUsbBusDriveLetter(p[0]));
+        di.isEjectable = isUsb || (type == DRIVE_CDROM);
         wchar_t vol[64] = {};
         if (GetVolumeInformationW(p, vol, 64, nullptr, nullptr, nullptr, nullptr, 0) && vol[0]) {
             di.label = std::wstring(vol) + L" (" + std::wstring(p, 2) + L")";
+        } else if (isUsb) {
+            di.label = std::wstring(Loc(L"USB Drive (", L"USB Sürücü (")) + std::wstring(p, 2) + L")";
         } else {
             di.label = std::wstring(Loc(L"Local Disk (", L"Yerel Disk (")) + std::wstring(p, 2) + L")";
         }
@@ -753,7 +1095,22 @@ void ExplorerWindow::LoadDrivesAndQuickAccess() {
             di.totalBytes = total.QuadPart;
             di.freeBytes = avail.QuadPart;
         }
+        di.customIcon = ExplorerStore::GetFolderIcon(di.root);
         m_drives.push_back(std::move(di));
+    }
+    if (m_hoverDrive >= static_cast<int>(m_drives.size())) {
+        m_hoverDrive = -1;
+    }
+    Invalidate();
+}
+
+void ExplorerWindow::ReleaseDriveHandle(wchar_t driveLetter) {
+    if (!IsRecycleBin() && m_tab.path.size() >= 2 && m_tab.path[1] == L':' &&
+        static_cast<wchar_t>(towupper(m_tab.path[0])) == static_cast<wchar_t>(towupper(driveLetter))) {
+        StopDirWatcher();
+        std::wstring fallback = WinUtils::GetUserProfilePath();
+        if (fallback.empty() || !WinUtils::IsDirectory(fallback)) fallback = L"C:\\";
+        Navigate(fallback, true);
     }
 }
 
@@ -838,6 +1195,378 @@ void ExplorerWindow::ReloadQuickAccess() {
 
 bool ExplorerWindow::IsRecycleBin() const {
     return WinUtils::IsRecycleBinPath(m_tab.path);
+}
+
+bool ExplorerWindow::IsZipArchive() const {
+    return WinUtils::IsZipPath(m_tab.path);
+}
+
+namespace {
+
+bool FindZipChildPidl(IShellFolder* folder, const std::wstring& childName, bool foldersOnly, PITEMID_CHILD* outPidl) {
+    if (!folder || childName.empty() || !outPidl) return false;
+    *outPidl = nullptr;
+
+    PIDLIST_RELATIVE rel = nullptr;
+    if (SUCCEEDED(folder->ParseDisplayName(nullptr, nullptr, const_cast<LPWSTR>(childName.c_str()), nullptr, &rel, nullptr)) && rel) {
+        *outPidl = rel;
+        return true;
+    }
+
+    // Fallback: enumerate children and match display name case-insensitively
+    SHCONTF flags = SHCONTF_INCLUDEHIDDEN | SHCONTF_FOLDERS | (foldersOnly ? 0 : SHCONTF_NONFOLDERS);
+    ComPtr<IEnumIDList> enumList;
+    if (SUCCEEDED(folder->EnumObjects(nullptr, flags, &enumList)) && enumList) {
+        PITEMID_CHILD item = nullptr;
+        ULONG fetched = 0;
+        while (enumList->Next(1, &item, &fetched) == S_OK && fetched == 1 && item) {
+            STRRET sr{};
+            wchar_t buf[MAX_PATH] = {};
+            if (SUCCEEDED(folder->GetDisplayNameOf(item, SHGDN_NORMAL, &sr)) &&
+                SUCCEEDED(StrRetToBufW(&sr, item, buf, MAX_PATH)) &&
+                _wcsicmp(buf, childName.c_str()) == 0) {
+                *outPidl = item;
+                return true;
+            }
+            CoTaskMemFree(item);
+        }
+    }
+    return false;
+}
+
+bool BindZipShellFolder(const std::wstring& zipFile, const std::wstring& innerPath,
+                        ComPtr<IShellFolder2>& outFolder, PIDLIST_ABSOLUTE* outAbsPidl = nullptr) {
+    outFolder.Reset();
+    if (outAbsPidl) *outAbsPidl = nullptr;
+
+    PIDLIST_ABSOLUTE curPidl = nullptr;
+    if (FAILED(SHParseDisplayName(zipFile.c_str(), nullptr, &curPidl, 0, nullptr)) || !curPidl) {
+        return false;
+    }
+
+    ComPtr<IShellFolder2> curFolder;
+    if (FAILED(SHBindToObject(nullptr, curPidl, nullptr, IID_PPV_ARGS(&curFolder))) || !curFolder) {
+        CoTaskMemFree(curPidl);
+        return false;
+    }
+
+    size_t pos = 0;
+    while (pos < innerPath.size()) {
+        size_t sep = innerPath.find(L'\\', pos);
+        std::wstring seg = (sep == std::wstring::npos) ? innerPath.substr(pos) : innerPath.substr(pos, sep - pos);
+        if (!seg.empty()) {
+            PITEMID_CHILD childRel = nullptr;
+            if (!FindZipChildPidl(curFolder.Get(), seg, true, &childRel) || !childRel) {
+                CoTaskMemFree(curPidl);
+                return false;
+            }
+            ComPtr<IShellFolder2> nextFolder;
+            HRESULT hr = curFolder->BindToObject(childRel, nullptr, IID_PPV_ARGS(&nextFolder));
+            PIDLIST_ABSOLUTE nextAbs = ILCombine(curPidl, childRel);
+            CoTaskMemFree(childRel);
+            CoTaskMemFree(curPidl);
+            curPidl = nextAbs;
+            if (FAILED(hr) || !nextFolder || !curPidl) {
+                if (curPidl) CoTaskMemFree(curPidl);
+                return false;
+            }
+            curFolder = std::move(nextFolder);
+        }
+        if (sep == std::wstring::npos) break;
+        pos = sep + 1;
+    }
+
+    outFolder = std::move(curFolder);
+    if (outAbsPidl) *outAbsPidl = curPidl;
+    else CoTaskMemFree(curPidl);
+    return true;
+}
+
+bool CreateZipShellItem(const std::wstring& zipEntryFullPath, ComPtr<IShellItem>& outItem) {
+    outItem.Reset();
+    std::wstring zipFile, innerPath;
+    if (!WinUtils::SplitZipPath(zipEntryFullPath, zipFile, innerPath) || innerPath.empty()) {
+        return false;
+    }
+
+    std::wstring parentInner;
+    std::wstring leafName = innerPath;
+    size_t slash = innerPath.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+        parentInner = innerPath.substr(0, slash);
+        leafName = innerPath.substr(slash + 1);
+    }
+    if (leafName.empty()) return false;
+
+    ComPtr<IShellFolder2> parentFolder;
+    if (!BindZipShellFolder(zipFile, parentInner, parentFolder) || !parentFolder) {
+        return false;
+    }
+
+    PITEMID_CHILD childRel = nullptr;
+    if (!FindZipChildPidl(parentFolder.Get(), leafName, false, &childRel) || !childRel) {
+        return false;
+    }
+
+    HRESULT hr = SHCreateItemWithParent(nullptr, parentFolder.Get(), childRel, IID_PPV_ARGS(&outItem));
+    CoTaskMemFree(childRel);
+    return SUCCEEDED(hr) && outItem != nullptr;
+}
+
+uint64_t HashWideStringFnv1a(const std::wstring& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t c : s) {
+        h ^= static_cast<uint64_t>(std::towlower(c));
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+} // namespace
+
+void ExplorerWindow::LoadZipEntries() {
+    auto& tab = m_tab;
+    tab.allEntries.clear();
+    tab.lastLoadError = ERROR_SUCCESS;
+    tab.lastLoadErrorText.clear();
+
+    std::wstring zipFile, innerPath;
+    if (!WinUtils::SplitZipPath(tab.path, zipFile, innerPath)) {
+        ApplyFilterAndSort();
+        UpdateSizeSpinnerTimer();
+        return;
+    }
+
+    ComPtr<IShellFolder2> zipFolder;
+    if (!BindZipShellFolder(zipFile, innerPath, zipFolder) || !zipFolder) {
+        tab.lastLoadError = ERROR_BAD_FORMAT;
+        tab.lastLoadErrorText = Loc(L"Could not open ZIP archive.", L"ZIP arşivi açılamadı.");
+        ApplyFilterAndSort();
+        UpdateSizeSpinnerTimer();
+        return;
+    }
+
+    std::wstring base = tab.path;
+    if (!base.empty() && base.back() != L'\\') base += L'\\';
+
+    ComPtr<IEnumIDList> enumList;
+    if (SUCCEEDED(zipFolder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumList)) && enumList) {
+        PITEMID_CHILD childPidl = nullptr;
+        ULONG fetched = 0;
+        while (enumList->Next(1, &childPidl, &fetched) == S_OK && fetched == 1 && childPidl) {
+            FileEntry fe;
+
+            STRRET srName{};
+            if (SUCCEEDED(zipFolder->GetDisplayNameOf(childPidl, SHGDN_NORMAL, &srName))) {
+                wchar_t buf[MAX_PATH] = {};
+                if (SUCCEEDED(StrRetToBufW(&srName, childPidl, buf, MAX_PATH))) fe.name = buf;
+            }
+
+            if (fe.name.empty()) {
+                CoTaskMemFree(childPidl);
+                continue;
+            }
+
+            fe.fullPath = base + fe.name;
+
+            SFGAOF attrs = SFGAO_FOLDER | SFGAO_STREAM;
+            if (SUCCEEDED(zipFolder->GetAttributesOf(1, const_cast<PCUITEMID_CHILD*>(&childPidl), &attrs))) {
+                fe.isDir = ((attrs & SFGAO_FOLDER) != 0) && ((attrs & SFGAO_STREAM) == 0);
+            }
+
+            ComPtr<IShellItem2> item2;
+            if (SUCCEEDED(SHCreateItemWithParent(nullptr, zipFolder.Get(), childPidl, IID_PPV_ARGS(&item2))) && item2) {
+                FILETIME ft{};
+                if (SUCCEEDED(item2->GetFileTime(PKEY_DateModified, &ft))) {
+                    fe.dateStr = WinUtils::FormatFileTime(ft);
+                    ULARGE_INTEGER uli{};
+                    uli.LowPart = ft.dwLowDateTime;
+                    uli.HighPart = ft.dwHighDateTime;
+                    fe.modTime64 = uli.QuadPart;
+                }
+                if (!fe.isDir) {
+                    ULONGLONG sz = 0;
+                    if (SUCCEEDED(item2->GetUInt64(PKEY_Size, &sz))) {
+                        fe.sizeBytes = sz;
+                        fe.sizeStr = WinUtils::FormatFileSize(sz);
+                    }
+                }
+                PWSTR pwsz = nullptr;
+                if (SUCCEEDED(item2->GetString(PKEY_ItemTypeText, &pwsz)) && pwsz) {
+                    fe.typeLabel = pwsz;
+                    CoTaskMemFree(pwsz);
+                }
+            }
+
+            fe.sizeCalculated = true;
+            if (!fe.isDir) {
+                fe.extLower = WinUtils::GetFileExtensionLower(fe.name);
+                if (!fe.extLower.empty()) {
+                    std::wstring up = fe.extLower.substr(1);
+                    std::transform(up.begin(), up.end(), up.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+                    fe.extUpper = up;
+                }
+                if (fe.typeLabel.empty()) {
+                    fe.typeLabel = fe.extUpper.empty() ? std::wstring(Loc(L"File", L"Dosya"))
+                                                       : (fe.extUpper + Loc(L" File", L" Dosyası"));
+                }
+                if (fe.sizeStr.empty()) fe.sizeStr = WinUtils::FormatFileSize(fe.sizeBytes);
+            } else {
+                if (fe.typeLabel.empty()) fe.typeLabel = Loc(L"Folder", L"Klasör");
+            }
+
+            SHFILEINFOW sfi{};
+            DWORD fileAttr = fe.isDir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+            if (SHGetFileInfoW(fe.name.c_str(), fileAttr, &sfi, sizeof(sfi),
+                               SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX)) {
+                fe.sysIconIndex = sfi.iIcon;
+            }
+
+            tab.allEntries.push_back(std::move(fe));
+            CoTaskMemFree(childPidl);
+        }
+    }
+
+    ApplyFilterAndSort();
+    UpdateSizeSpinnerTimer();
+}
+
+std::wstring ExplorerWindow::ExtractZipItemToTemp(const std::wstring& zipEntryPath) {
+    std::wstring zipFile, innerPath;
+    if (!WinUtils::SplitZipPath(zipEntryPath, zipFile, innerPath) || innerPath.empty()) {
+        return L"";
+    }
+
+    std::wstring parentInner;
+    std::wstring leafName = innerPath;
+    size_t slash = innerPath.find_last_of(L'\\');
+    if (slash != std::wstring::npos) {
+        parentInner = innerPath.substr(0, slash);
+        leafName = innerPath.substr(slash + 1);
+    }
+    if (leafName.empty()) return L"";
+
+    // Build deterministic cache key from zip path + last write time so stale files aren't reused
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    uint64_t stamp = 0;
+    if (GetFileAttributesExW(zipFile.c_str(), GetFileExInfoStandard, &fad)) {
+        stamp = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        stamp ^= (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    }
+    uint64_t hash = HashWideStringFnv1a(zipFile) ^ stamp;
+    wchar_t hexBuf[24] = {};
+    swprintf_s(hexBuf, L"%016llx", static_cast<unsigned long long>(hash));
+
+    wchar_t tmpRoot[MAX_PATH] = {};
+    if (GetTempPathW(MAX_PATH, tmpRoot) == 0) return L"";
+    std::wstring destDir = std::wstring(tmpRoot) + L"doors_zip\\" + hexBuf;
+    if (!parentInner.empty()) destDir += L"\\" + parentInner;
+
+    std::wstring targetFile = destDir + L"\\" + leafName;
+    DWORD existingAttr = GetFileAttributesW(targetFile.c_str());
+    if (existingAttr != INVALID_FILE_ATTRIBUTES && (existingAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return targetFile;
+    }
+
+    SHCreateDirectoryExW(nullptr, destDir.c_str(), nullptr);
+
+    ComPtr<IShellItem> srcItem;
+    if (!CreateZipShellItem(zipEntryPath, srcItem) || !srcItem) return L"";
+
+    ComPtr<IShellItem> dstFolderItem;
+    if (FAILED(SHCreateItemFromParsingName(destDir.c_str(), nullptr, IID_PPV_ARGS(&dstFolderItem))) || !dstFolderItem) {
+        return L"";
+    }
+
+    ComPtr<IFileOperation> fileOp;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fileOp))) || !fileOp) {
+        return L"";
+    }
+    fileOp->SetOperationFlags(FOF_NO_UI | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR);
+    if (FAILED(fileOp->CopyItem(srcItem.Get(), dstFolderItem.Get(), nullptr, nullptr))) {
+        return L"";
+    }
+    if (FAILED(fileOp->PerformOperations())) {
+        return L"";
+    }
+
+    existingAttr = GetFileAttributesW(targetFile.c_str());
+    if (existingAttr != INVALID_FILE_ATTRIBUTES && (existingAttr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return targetFile;
+    }
+    return L"";
+}
+
+void ExplorerWindow::ExtractZipItemsToFolder(const std::vector<std::wstring>& zipEntryPaths, bool extractAll) {
+    std::wstring zipFile, innerPath;
+    if (!WinUtils::SplitZipPath(m_tab.path, zipFile, innerPath)) return;
+
+    std::wstring destDir;
+    if (!WinUtils::BrowseForFolder(m_hwnd, destDir, Loc(L"Extract to Folder", L"Klasöre Çıkar")) || destDir.empty()) {
+        return;
+    }
+
+    if (extractAll) {
+        // Default subfolder named after the zip file stem when extracting all
+        std::wstring stem = WinUtils::GetFileName(zipFile);
+        size_t dot = stem.rfind(L'.');
+        if (dot != std::wstring::npos && dot > 0) stem = stem.substr(0, dot);
+        if (!stem.empty()) {
+            if (destDir.back() != L'\\') destDir += L'\\';
+            destDir += stem;
+        }
+    }
+
+    SHCreateDirectoryExW(nullptr, destDir.c_str(), nullptr);
+
+    ComPtr<IShellItem> dstFolderItem;
+    if (FAILED(SHCreateItemFromParsingName(destDir.c_str(), nullptr, IID_PPV_ARGS(&dstFolderItem))) || !dstFolderItem) {
+        return;
+    }
+
+    ComPtr<IFileOperation> fileOp;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&fileOp))) || !fileOp) {
+        return;
+    }
+    fileOp->SetOwnerWindow(m_hwnd);
+    fileOp->SetOperationFlags(FOF_NOCONFIRMMKDIR);
+
+    int queued = 0;
+    if (extractAll) {
+        ComPtr<IShellFolder2> rootFolder;
+        if (BindZipShellFolder(zipFile, L"", rootFolder) && rootFolder) {
+            ComPtr<IEnumIDList> enumList;
+            if (SUCCEEDED(rootFolder->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &enumList)) && enumList) {
+                PITEMID_CHILD childPidl = nullptr;
+                ULONG fetched = 0;
+                while (enumList->Next(1, &childPidl, &fetched) == S_OK && fetched == 1 && childPidl) {
+                    ComPtr<IShellItem> item;
+                    if (SUCCEEDED(SHCreateItemWithParent(nullptr, rootFolder.Get(), childPidl, IID_PPV_ARGS(&item))) && item) {
+                        if (SUCCEEDED(fileOp->CopyItem(item.Get(), dstFolderItem.Get(), nullptr, nullptr))) {
+                            ++queued;
+                        }
+                    }
+                    CoTaskMemFree(childPidl);
+                }
+            }
+        }
+    } else {
+        for (const auto& entryPath : zipEntryPaths) {
+            ComPtr<IShellItem> item;
+            if (CreateZipShellItem(entryPath, item) && item) {
+                if (SUCCEEDED(fileOp->CopyItem(item.Get(), dstFolderItem.Get(), nullptr, nullptr))) {
+                    ++queued;
+                }
+            }
+        }
+    }
+
+    if (queued > 0 && SUCCEEDED(fileOp->PerformOperations())) {
+        BOOL aborted = FALSE;
+        if (SUCCEEDED(fileOp->GetAnyOperationsAborted(&aborted)) && !aborted) {
+            Navigate(destDir, true);
+        }
+    }
 }
 
 void ExplorerWindow::LoadRecycleBinEntries() {
@@ -1144,7 +1873,8 @@ void ExplorerWindow::EmptyRecycleBin() {
 void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     bool isRb = WinUtils::IsRecycleBinPath(path);
     std::wstring clean = isRb ? std::wstring(WinUtils::kRecycleBinPath) : CleanPath(path);
-    if (!isRb) {
+    bool isZip = !isRb && WinUtils::IsZipPath(clean);
+    if (!isRb && !isZip) {
         DWORD attr = GetFileAttributesW(clean.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
             DWORD err = (attr == INVALID_FILE_ATTRIBUTES) ? GetLastError() : ERROR_DIRECTORY;
@@ -1157,6 +1887,7 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
         }
     }
 
+    CancelPendingSlowClickRename();
     m_typeAheadQuery.clear();
     m_typeAheadLastTick = 0;
     m_pendingEnsureVisibleIdx = -1;
@@ -1206,13 +1937,14 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
         }
     }
 
-    if (!isRb) {
+    if (!isRb && !isZip) {
         AppConfig::Instance().lastExplorerPath = clean;
         AppConfig::Instance().Save();
     }
 
     bool visible = (m_hwnd != nullptr && IsWindowVisible(m_hwnd));
-    ReloadEntries(visible);
+    ReloadEntries(visible, false);
+    StartDirWatcher(clean);
     if (!focusChildPath.empty()) {
         std::wstring targetLow = ToLower(CleanPath(focusChildPath));
         for (int i = 0; i < static_cast<int>(tab.visibleIndices.size()); ++i) {
@@ -1235,12 +1967,64 @@ void ExplorerWindow::Navigate(const std::wstring& path, bool pushHistory) {
     }
 }
 
-void ExplorerWindow::ReloadEntries(bool showErrorDialog) {
+void ExplorerWindow::ReloadEntries(bool showErrorDialog, bool preserveState) {
     if (IsRecycleBin()) {
         LoadRecycleBinEntries();
         return;
     }
+    if (IsZipArchive()) {
+        LoadZipEntries();
+        return;
+    }
     auto& tab = m_tab;
+
+    struct PreservedEntryState {
+        bool selected = false;
+        bool isDir = false;
+        uint64_t modTime64 = 0;
+        uint64_t sizeBytes = 0;
+        int sysIconIndex = -2;
+        bool metaLoaded = false;
+        uint64_t duration100ns = 0;
+        std::wstring durationStr;
+        uint32_t widthPx = 0;
+        uint32_t heightPx = 0;
+        std::wstring dimensionsStr;
+        uint32_t frameRateMilli = 0;
+        std::wstring frameRateStr;
+        uint32_t bitrateBps = 0;
+        std::wstring bitrateStr;
+        std::wstring artistStr;
+    };
+    std::unordered_map<std::wstring, PreservedEntryState> prevState;
+    std::wstring prevLastClickedPath;
+    if (preserveState && !tab.allEntries.empty()) {
+        prevState.reserve(tab.allEntries.size());
+        if (tab.lastClickedIdx >= 0 && tab.lastClickedIdx < static_cast<int>(tab.visibleIndices.size())) {
+            prevLastClickedPath = ToLower(CleanPath(tab.allEntries[tab.visibleIndices[tab.lastClickedIdx]].fullPath));
+        }
+        for (const auto& old : tab.allEntries) {
+            PreservedEntryState ps;
+            ps.selected = old.selected;
+            ps.isDir = old.isDir;
+            ps.modTime64 = old.modTime64;
+            ps.sizeBytes = old.sizeBytes;
+            ps.sysIconIndex = old.sysIconIndex;
+            ps.metaLoaded = old.metaLoaded;
+            ps.duration100ns = old.duration100ns;
+            ps.durationStr = old.durationStr;
+            ps.widthPx = old.widthPx;
+            ps.heightPx = old.heightPx;
+            ps.dimensionsStr = old.dimensionsStr;
+            ps.frameRateMilli = old.frameRateMilli;
+            ps.frameRateStr = old.frameRateStr;
+            ps.bitrateBps = old.bitrateBps;
+            ps.bitrateStr = old.bitrateStr;
+            ps.artistStr = old.artistStr;
+            prevState.emplace(ToLower(CleanPath(old.fullPath)), std::move(ps));
+        }
+    }
+
     tab.allEntries.clear();
     tab.lastLoadError = ERROR_SUCCESS;
     tab.lastLoadErrorText.clear();
@@ -1324,14 +2108,193 @@ void ExplorerWindow::ReloadEntries(bool showErrorDialog) {
                 fe.typeLabel = Loc(L"File", L"Dosya");
             }
         }
+        if (!prevState.empty()) {
+            std::wstring key = ToLower(CleanPath(fe.fullPath));
+            auto it = prevState.find(key);
+            if (it != prevState.end()) {
+                const auto& ps = it->second;
+                fe.selected = ps.selected;
+                if (ps.isDir == fe.isDir) {
+                    if (ps.modTime64 == fe.modTime64 && ps.sizeBytes == fe.sizeBytes) {
+                        fe.sysIconIndex = ps.sysIconIndex;
+                        if (ps.metaLoaded) {
+                            fe.metaLoaded = true;
+                            fe.duration100ns = ps.duration100ns;
+                            fe.durationStr = ps.durationStr;
+                            fe.widthPx = ps.widthPx;
+                            fe.heightPx = ps.heightPx;
+                            fe.dimensionsStr = ps.dimensionsStr;
+                            fe.frameRateMilli = ps.frameRateMilli;
+                            fe.frameRateStr = ps.frameRateStr;
+                            fe.bitrateBps = ps.bitrateBps;
+                            fe.bitrateStr = ps.bitrateStr;
+                            fe.artistStr = ps.artistStr;
+                        }
+                    } else if (!fe.isDir) {
+                        // File content/timestamp changed: drop cached thumbnail so it refreshes
+                        m_thumbCache.erase(key);
+                    }
+                }
+            }
+        }
         tab.allEntries.push_back(std::move(fe));
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
     ApplyFilterAndSort();
+    if (preserveState) {
+        int restoredLastClicked = -1;
+        if (!prevLastClickedPath.empty()) {
+            for (int i = 0; i < static_cast<int>(tab.visibleIndices.size()); ++i) {
+                if (ToLower(CleanPath(tab.allEntries[tab.visibleIndices[i]].fullPath)) == prevLastClickedPath) {
+                    restoredLastClicked = i;
+                    break;
+                }
+            }
+        }
+        tab.lastClickedIdx = restoredLastClicked;
+    }
+    m_lastDirRefreshTick = GetTickCount64();
     StartAsyncFolderSizes();
     StartAsyncMediaMeta();
     StartAsyncThumbnails();
+}
+
+void ExplorerWindow::StopDirWatcher() {
+    ++m_dirWatchGen;
+    m_dirChangePending = false;
+    m_dirWatchTimerArmed = false;
+    if (m_hwnd) {
+        KillTimer(m_hwnd, kDirWatchDebounceTimerId);
+        KillTimer(m_hwnd, kRecycleWatchTimerId);
+    }
+    if (m_dirWatch) {
+        m_dirWatch->stop.store(true, std::memory_order_release);
+        if (m_dirWatch->stopEvent) SetEvent(m_dirWatch->stopEvent);
+        m_dirWatch.reset();
+    }
+}
+
+void ExplorerWindow::StartDirWatcher(const std::wstring& path) {
+    StopDirWatcher();
+    if (!m_hwnd || path.empty()) return;
+
+    if (WinUtils::IsRecycleBinPath(path)) {
+        SetTimer(m_hwnd, kRecycleWatchTimerId, kRecycleWatchIntervalMs, nullptr);
+        return;
+    }
+    if (WinUtils::IsZipPath(path)) {
+        return;
+    }
+
+    auto state = std::make_shared<DirWatchState>();
+    state->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!state->stopEvent) return;
+
+    m_dirWatch = state;
+    uint64_t gen = m_dirWatchGen;
+    HWND hwnd = m_hwnd;
+    std::wstring watchPath = path;
+
+    std::thread([hwnd, gen, watchPath, state]() {
+        constexpr DWORD kNotifyFilter =
+            FILE_NOTIFY_CHANGE_FILE_NAME |
+            FILE_NOTIFY_CHANGE_DIR_NAME |
+            FILE_NOTIFY_CHANGE_ATTRIBUTES |
+            FILE_NOTIFY_CHANGE_SIZE |
+            FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+        HANDLE hChange = FindFirstChangeNotificationW(watchPath.c_str(), FALSE, kNotifyFilter);
+        if (hChange == INVALID_HANDLE_VALUE) {
+            state->exited.store(true, std::memory_order_release);
+            return;
+        }
+
+        HANDLE handles[2] = { state->stopEvent, hChange };
+        while (!state->stop.load(std::memory_order_acquire)) {
+            DWORD waitRes = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            if (waitRes == WAIT_OBJECT_0 || state->stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            if (waitRes == WAIT_OBJECT_0 + 1) {
+                BOOL nextOk = FindNextChangeNotification(hChange);
+                bool alreadyNotified = state->notified.exchange(true, std::memory_order_acq_rel);
+                if (!alreadyNotified) {
+                    PostMessageW(hwnd, WM_APP_DIR_CHANGED, static_cast<WPARAM>(gen), 0);
+                }
+                if (!nextOk) {
+                    break;
+                }
+                if (alreadyNotified) {
+                    // Coalesce massive burst writes without spinning CPU
+                    if (WaitForSingleObject(state->stopEvent, 30) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        FindCloseChangeNotification(hChange);
+        state->exited.store(true, std::memory_order_release);
+    }).detach();
+}
+
+void ExplorerWindow::OnDirWatchNotification(uint64_t gen) {
+    if (gen != m_dirWatchGen || !m_hwnd) return;
+    if (m_dirWatch) {
+        m_dirWatch->notified.store(false, std::memory_order_release);
+    }
+
+    m_dirChangePending = true;
+    if (IsIconic(m_hwnd)) {
+        // Defer reload while minimized; WM_SIZE will flush on restore
+        return;
+    }
+
+    if (!m_dirWatchTimerArmed) {
+        ULONGLONG elapsed = GetTickCount64() - m_lastDirRefreshTick;
+        UINT delayMs = (elapsed >= kDirWatchBurstIntervalMs)
+                           ? kDirWatchInitialDelayMs
+                           : static_cast<UINT>(kDirWatchBurstIntervalMs - elapsed);
+        if (delayMs < kDirWatchInitialDelayMs) delayMs = kDirWatchInitialDelayMs;
+        SetTimer(m_hwnd, kDirWatchDebounceTimerId, delayMs, nullptr);
+        m_dirWatchTimerArmed = true;
+    }
+}
+
+void ExplorerWindow::FlushPendingDirRefresh() {
+    if (!m_hwnd) return;
+    KillTimer(m_hwnd, kDirWatchDebounceTimerId);
+    m_dirWatchTimerArmed = false;
+
+    if (!m_dirChangePending) return;
+    if (IsIconic(m_hwnd)) return;
+
+    // Don't interrupt active inline rename, drag-and-drop, or rubber-band selection
+    if ((m_inlineEditActive && m_inlineEditMode == InlineEditMode::Rename) ||
+        m_isDragging || m_isMarquee) {
+        SetTimer(m_hwnd, kDirWatchDebounceTimerId, kDirWatchBusyRetryMs, nullptr);
+        m_dirWatchTimerArmed = true;
+        return;
+    }
+
+    m_dirChangePending = false;
+    ReloadEntries(false, true);
+    Invalidate();
+}
+
+void ExplorerWindow::CheckRecycleBinChange() {
+    if (!m_hwnd || !IsRecycleBin() || IsIconic(m_hwnd)) return;
+    SHQUERYRBINFO rbi{};
+    rbi.cbSize = sizeof(rbi);
+    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &rbi))) {
+        if (rbi.i64NumItems != m_recycleItemCount || rbi.i64Size != m_recycleSizeBytes) {
+            LoadRecycleBinEntries();
+            Invalidate();
+        }
+    }
 }
 
 void ExplorerWindow::StartAsyncFolderSizes() {
@@ -1900,17 +2863,12 @@ void ExplorerWindow::ApplyFilterAndSort() {
 void ExplorerWindow::RefreshActiveTab() {
     m_sidebarW = static_cast<float>(std::clamp(AppConfig::Instance().explorerSidebarWidth, 140, 420));
     ReloadQuickAccess();
-    for (auto& d : m_drives) {
-        UINT dtype = GetDriveTypeW(d.root.c_str());
-        if (dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE) {
-            ULARGE_INTEGER avail{}, total{}, freeBytes{};
-            if (GetDiskFreeSpaceExW(d.root.c_str(), &avail, &total, &freeBytes)) {
-                d.totalBytes = total.QuadPart;
-                d.freeBytes = avail.QuadPart;
-            }
-        }
+    ReloadDrives();
+    m_dirChangePending = false;
+    ReloadEntries(false, true);
+    if (!IsRecycleBin() && (!m_dirWatch || m_dirWatch->exited.load(std::memory_order_acquire))) {
+        StartDirWatcher(m_tab.path);
     }
-    ReloadEntries();
     Invalidate();
 }
 
@@ -2037,6 +2995,7 @@ void ExplorerWindow::BeginInlineEdit(bool isSearch) {
 void ExplorerWindow::BeginRenameItem(int visibleIdx) {
     if (!m_hwnd) return;
     if (visibleIdx < 0 || visibleIdx >= static_cast<int>(m_tab.visibleIndices.size())) return;
+    CancelPendingSlowClickRename();
     EndInlineEdit(false);
 
     auto& tab = m_tab;
@@ -2115,6 +3074,41 @@ void ExplorerWindow::BeginRenameItem(int visibleIdx) {
     }
     SendMessageW(m_inlineEdit, EM_SETSEL, 0, selEnd);
     Invalidate();
+}
+
+void ExplorerWindow::CancelPendingSlowClickRename() {
+    m_slowClickRenameCandidate = -1;
+    m_pendingRenameIdx = -1;
+    if (m_hwnd && IsWindow(m_hwnd)) {
+        KillTimer(m_hwnd, kSlowClickRenameTimerId);
+    }
+}
+
+void ExplorerWindow::SyncClipboardState() {
+    WinUtils::ClipboardFileOp op = WinUtils::ClipboardFileOp::None;
+    std::vector<std::wstring> paths;
+    if (!WinUtils::GetClipboardFiles(op, paths)) {
+        // Clipboard temporarily locked by another process; keep last known state
+        return;
+    }
+    m_clipboardOp = op;
+    m_clipboardPaths.clear();
+    if (op != WinUtils::ClipboardFileOp::None) {
+        m_clipboardPaths.reserve(paths.size());
+        for (const auto& p : paths) {
+            m_clipboardPaths.insert(ToLower(CleanPath(p)));
+        }
+    }
+}
+
+WinUtils::ClipboardFileOp ExplorerWindow::GetEntryClipboardState(const FileEntry& fe) const {
+    if (m_clipboardOp == WinUtils::ClipboardFileOp::None || m_clipboardPaths.empty() || IsRecycleBin()) {
+        return WinUtils::ClipboardFileOp::None;
+    }
+    if (m_clipboardPaths.find(ToLower(CleanPath(fe.fullPath))) != m_clipboardPaths.end()) {
+        return m_clipboardOp;
+    }
+    return WinUtils::ClipboardFileOp::None;
 }
 
 void ExplorerWindow::CreateNewFolderAndRename() {
@@ -2301,12 +3295,40 @@ void ExplorerWindow::OpenSelectedItems() {
         InvokeRecycleBinVerb(sel, "properties");
         return;
     }
-    if (sel.size() == 1 && WinUtils::IsDirectory(sel[0])) {
+    if (IsZipArchive()) {
+        // Find selected FileEntry objects to distinguish folders inside ZIP from files
+        std::vector<const FileEntry*> selectedEntries;
+        for (size_t idx : m_tab.visibleIndices) {
+            if (m_tab.allEntries[idx].selected) {
+                selectedEntries.push_back(&m_tab.allEntries[idx]);
+            }
+        }
+        if (selectedEntries.size() == 1 && selectedEntries[0]->isDir) {
+            Navigate(selectedEntries[0]->fullPath, true);
+            return;
+        }
+        for (const auto* fe : selectedEntries) {
+            if (fe->isDir) {
+                CustomFileExplorer::Instance().OpenPath(fe->fullPath);
+            } else {
+                std::wstring extracted = ExtractZipItemToTemp(fe->fullPath);
+                if (!extracted.empty()) {
+                    if (WinUtils::IsZipFile(extracted)) {
+                        Navigate(extracted, true);
+                    } else {
+                        WinUtils::OpenWithDefaultApp(extracted, true, m_hwnd);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (sel.size() == 1 && (WinUtils::IsDirectory(sel[0]) || WinUtils::IsZipFile(sel[0]))) {
         Navigate(sel[0], true);
         return;
     }
     for (const auto& p : sel) {
-        if (WinUtils::IsDirectory(p)) CustomFileExplorer::Instance().OpenPath(p);
+        if (WinUtils::IsDirectory(p) || WinUtils::IsZipFile(p)) CustomFileExplorer::Instance().OpenPath(p);
         else WinUtils::OpenWithDefaultApp(p, true, m_hwnd);
     }
 }
@@ -2772,8 +3794,41 @@ void ExplorerWindow::Paint() {
             m_d2d.FillRoundRect(r, 6.0f, Theme::BgHover);
         }
 
-        m_d2d.DrawTextStr(L"\uEDA2", D2D1::RectF(r.left + 8.0f, r.top + 3.0f, r.left + 28.0f, r.top + 25.0f),
-                          m_d2d.FontIcon(), isActive ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        bool driveIconDrawn = false;
+        if (d.customIcon.isCustom) {
+            const auto& fi = d.customIcon;
+            switch (fi.kind) {
+            case FolderIconKind::Emoji:
+                m_d2d.DrawEmojiStr(fi.glyph, D2D1::RectF(r.left + 6.0f, r.top + 1.0f, r.left + 30.0f, r.top + 27.0f), false);
+                driveIconDrawn = true;
+                break;
+            case FolderIconKind::ImageOrExe:
+                if (ID2D1Bitmap* bmp = GetCustomIconBitmap(fi.iconPath)) {
+                    rt->DrawBitmap(bmp, D2D1::RectF(r.left + 9.0f, r.top + 5.0f, r.left + 27.0f, r.top + 23.0f),
+                                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    driveIconDrawn = true;
+                }
+                break;
+            case FolderIconKind::FluentGlyph:
+                if (!fi.glyph.empty()) {
+                    m_d2d.DrawTextStr(fi.glyph, D2D1::RectF(r.left + 8.0f, r.top + 3.0f, r.left + 28.0f, r.top + 25.0f),
+                                      m_d2d.FontIcon(), fi.color, DWRITE_TEXT_ALIGNMENT_CENTER);
+                    driveIconDrawn = true;
+                }
+                break;
+            case FolderIconKind::DefaultFolder:
+                m_d2d.DrawFolderGlyph(r.left + 10.0f, r.top + 6.0f, 16.0f, fi.color);
+                driveIconDrawn = true;
+                break;
+            }
+        }
+        if (!driveIconDrawn) {
+            const wchar_t* drvGlyph = (d.driveType == DRIVE_CDROM) ? L"\uE958"
+                                    : d.isEjectable                ? L"\uE88E"
+                                                                   : L"\uEDA2";
+            m_d2d.DrawTextStr(drvGlyph, D2D1::RectF(r.left + 8.0f, r.top + 3.0f, r.left + 28.0f, r.top + 25.0f),
+                              m_d2d.FontIcon(), isActive ? Theme::AccentHover : Theme::TextSecondary, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
         m_d2d.DrawTextStr(d.label, D2D1::RectF(r.left + 32.0f, r.top + 2.0f, r.right - 8.0f, r.top + 23.0f),
                           m_d2d.FontSmall(), Theme::TextPrimary);
 
@@ -2895,15 +3950,27 @@ void ExplorerWindow::Paint() {
                 D2D1_RECT_F rowR = D2D1::RectF(m_listRect.left + 6.0f, ry + 1.0f, m_listRect.right - 14.0f, ry + kRowH - 1.0f);
 
                 bool isDropRow = (m_isDragging && m_dropKind == DropTargetKind::FolderItem && m_dropTargetIndex == r);
+                auto clipOp = GetEntryClipboardState(fe);
                 if (isDropRow) {
                     m_d2d.FillRoundRect(rowR, 5.0f, Theme::AccentSoft);
                     m_d2d.StrokeRoundRect(rowR, 5.0f, Theme::BorderAccent, 1.4f);
+                } else if (clipOp == WinUtils::ClipboardFileOp::Cut) {
+                    float bgAlpha = fe.selected ? 0.30f : (r == m_hoverItem ? 0.24f : 0.18f);
+                    float bdAlpha = fe.selected ? 0.90f : 0.65f;
+                    m_d2d.FillRoundRect(rowR, 5.0f, {0.961f, 0.545f, 0.086f, bgAlpha});
+                    m_d2d.StrokeRoundRect(rowR, 5.0f, {0.961f, 0.545f, 0.086f, bdAlpha}, fe.selected ? 1.4f : 1.1f);
+                } else if (clipOp == WinUtils::ClipboardFileOp::Copy) {
+                    float bgAlpha = fe.selected ? 0.30f : (r == m_hoverItem ? 0.24f : 0.18f);
+                    float bdAlpha = fe.selected ? 0.90f : 0.65f;
+                    m_d2d.FillRoundRect(rowR, 5.0f, {0.231f, 0.510f, 0.965f, bgAlpha});
+                    m_d2d.StrokeRoundRect(rowR, 5.0f, {0.231f, 0.510f, 0.965f, bdAlpha}, fe.selected ? 1.4f : 1.1f);
                 } else if (fe.selected) {
                     m_d2d.FillRoundRect(rowR, 5.0f, Theme::BgSelected);
                 } else if (r == m_hoverItem) {
                     m_d2d.FillRoundRect(rowR, 5.0f, Theme::BgHover);
                 }
 
+                float iconOpacity = (clipOp == WinUtils::ClipboardFileOp::Cut) ? 0.62f : 1.0f;
                 float iconBaseX = m_colRects[0].left - 6.0f;
                 if (fe.isDir) {
                     if (fe.folderIcon.isCustom) {
@@ -2915,7 +3982,7 @@ void ExplorerWindow::Paint() {
                         case FolderIconKind::ImageOrExe:
                             if (ID2D1Bitmap* bmp = GetCustomIconBitmap(fe.folderIcon.iconPath)) {
                                 rt->DrawBitmap(bmp, D2D1::RectF(iconBaseX + 7.0f, ry + 6.0f, iconBaseX + 25.0f, ry + 24.0f),
-                                               1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                               iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                             } else {
                                 m_d2d.DrawFolderGlyph(iconBaseX + 8.0f, ry + 7.0f, 16.0f, fe.folderIcon.color);
                             }
@@ -2936,7 +4003,7 @@ void ExplorerWindow::Paint() {
                         }
                     } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                         rt->DrawBitmap(bmp, D2D1::RectF(iconBaseX + 7.0f, ry + 6.0f, iconBaseX + 25.0f, ry + 24.0f),
-                                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                       iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     } else {
                         m_d2d.DrawFolderGlyph(iconBaseX + 8.0f, ry + 7.0f, 16.0f, fe.folderIcon.color);
                     }
@@ -2947,7 +4014,7 @@ void ExplorerWindow::Paint() {
                                             4.0f, false);
                     } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                         rt->DrawBitmap(bmp, D2D1::RectF(iconBaseX + 7.0f, ry + 6.0f, iconBaseX + 25.0f, ry + 24.0f),
-                                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                       iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                     } else {
                         m_d2d.DrawFileGlyph(iconBaseX + 8.0f, ry + 7.0f, 16.0f, FileColorForExt(fe.extLower));
                     }
@@ -3033,9 +4100,20 @@ void ExplorerWindow::Paint() {
                     D2D1_RECT_F card = D2D1::RectF(gx, gy, gx + kGridCellW, gy + kGridCellH);
 
                     bool isDropCard = (m_isDragging && m_dropKind == DropTargetKind::FolderItem && m_dropTargetIndex == idx);
+                    auto clipOp = GetEntryClipboardState(fe);
                     if (isDropCard) {
                         m_d2d.FillRoundRect(card, 9.0f, Theme::AccentSoft);
                         m_d2d.StrokeRoundRect(card, 9.0f, Theme::Accent, 1.6f);
+                    } else if (clipOp == WinUtils::ClipboardFileOp::Cut) {
+                        float bgAlpha = fe.selected ? 0.30f : (idx == m_hoverItem ? 0.24f : 0.18f);
+                        float bdAlpha = fe.selected ? 0.90f : 0.65f;
+                        m_d2d.FillRoundRect(card, 9.0f, {0.961f, 0.545f, 0.086f, bgAlpha});
+                        m_d2d.StrokeRoundRect(card, 9.0f, {0.961f, 0.545f, 0.086f, bdAlpha}, fe.selected ? 1.4f : 1.1f);
+                    } else if (clipOp == WinUtils::ClipboardFileOp::Copy) {
+                        float bgAlpha = fe.selected ? 0.30f : (idx == m_hoverItem ? 0.24f : 0.18f);
+                        float bdAlpha = fe.selected ? 0.90f : 0.65f;
+                        m_d2d.FillRoundRect(card, 9.0f, {0.231f, 0.510f, 0.965f, bgAlpha});
+                        m_d2d.StrokeRoundRect(card, 9.0f, {0.231f, 0.510f, 0.965f, bdAlpha}, fe.selected ? 1.4f : 1.1f);
                     } else if (fe.selected) {
                         m_d2d.FillRoundRect(card, 9.0f, Theme::BgSelected);
                         m_d2d.StrokeRoundRect(card, 9.0f, Theme::BorderAccent, 1.2f);
@@ -3045,6 +4123,7 @@ void ExplorerWindow::Paint() {
                         m_d2d.FillRoundRect(card, 9.0f, gridCardBg);
                     }
 
+                    float iconOpacity = (clipOp == WinUtils::ClipboardFileOp::Cut) ? 0.62f : 1.0f;
                     float icX = gx + kGridCellW * 0.5f - 18.0f;
                     float icY = gy + 20.0f;
                     if (fe.isDir) {
@@ -3057,7 +4136,7 @@ void ExplorerWindow::Paint() {
                             case FolderIconKind::ImageOrExe:
                                 if (ID2D1Bitmap* bmp = GetCustomIconBitmap(fe.folderIcon.iconPath)) {
                                     rt->DrawBitmap(bmp, D2D1::RectF(icX, icY, icX + 36.0f, icY + 36.0f),
-                                                   1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                                   iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                                 } else {
                                     m_d2d.DrawFolderGlyph(icX, icY, 36.0f, fe.folderIcon.color);
                                 }
@@ -3077,7 +4156,7 @@ void ExplorerWindow::Paint() {
                             }
                         } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                             rt->DrawBitmap(bmp, D2D1::RectF(icX, icY, icX + 36.0f, icY + 36.0f),
-                                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                           iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                         } else {
                             m_d2d.DrawFolderGlyph(icX, icY, 36.0f, fe.folderIcon.color);
                         }
@@ -3087,7 +4166,7 @@ void ExplorerWindow::Paint() {
                             DrawThumbnailInRect(rt, m_d2d, thumb, thumbBox, 7.0f, IsVideoExt(fe.extLower));
                         } else if (ID2D1Bitmap* bmp = GetFileIconBitmap(fe)) {
                             rt->DrawBitmap(bmp, D2D1::RectF(icX, icY, icX + 36.0f, icY + 36.0f),
-                                           1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                                           iconOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                         } else {
                             m_d2d.DrawFileGlyph(icX, icY, 36.0f, FileColorForExt(fe.extLower));
                         }
@@ -3360,6 +4439,7 @@ void ExplorerWindow::Paint() {
 }
 
 void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, bool shift) {
+    CancelPendingSlowClickRename();
     m_typeAheadQuery.clear();
     if (m_inlineEditActive && m_inlineEditMode == InlineEditMode::Rename) {
         EndInlineEdit(true);
@@ -3398,13 +4478,20 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
     if (PtIn(m_toolbarBtns[5], x, y)) {
         if (IsRecycleBin()) {
             if (!tab.allEntries.empty()) EmptyRecycleBin();
-        } else {
+        } else if (!IsZipArchive()) {
             CreateNewFolderAndRename();
         }
         return;
     }
     if (PtIn(m_toolbarBtns[6], x, y)) {
-        if (!IsRecycleBin()) WinUtils::OpenTerminalAt(tab.path);
+        if (!IsRecycleBin()) {
+            std::wstring zipFile, inner;
+            if (WinUtils::SplitZipPath(tab.path, zipFile, inner)) {
+                WinUtils::OpenTerminalAt(WinUtils::GetParentDir(zipFile));
+            } else {
+                WinUtils::OpenTerminalAt(tab.path);
+            }
+        }
         return;
     }
     if (PtIn(m_toolbarBtns[7], x, y)) { if (m_onOpenControlCenter) m_onOpenControlCenter(); return; }
@@ -3498,6 +4585,16 @@ void ExplorerWindow::HandleClick(float x, float y, bool isDouble, bool ctrl, boo
                 if (clickedFe.selected) {
                     // Keep multi-selection intact in case user is starting a drag of multiple items
                     m_deferSingleSelectIdx = idx;
+                    if (!IsRecycleBin()) {
+                        int selCount = 0;
+                        for (size_t vi : tab.visibleIndices) {
+                            if (tab.allEntries[vi].selected) ++selCount;
+                            if (selCount > 1) break;
+                        }
+                        if (selCount == 1) {
+                            m_slowClickRenameCandidate = idx;
+                        }
+                    }
                 } else {
                     for (auto& e : tab.allEntries) e.selected = false;
                     clickedFe.selected = true;
@@ -3887,8 +4984,72 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
     }
 
     if (x >= 0.0f && x < m_sidebarW && y >= kToolBarH && y <= m_listRect.bottom) {
-        for (const auto& dr : m_driveRects) {
-            if (PtIn(dr, x, y)) return;
+        for (int i = 0; i < static_cast<int>(m_driveRects.size()) && i < static_cast<int>(m_drives.size()); ++i) {
+            if (!PtIn(m_driveRects[i], x, y)) continue;
+            const DriveInfo drv = m_drives[i];
+            wchar_t driveLetter = drv.root.empty() ? L'\0' : static_cast<wchar_t>(towupper(drv.root[0]));
+            bool canFormat = (driveLetter >= L'A' && driveLetter <= L'Z') &&
+                             !IsSystemDriveLetter(driveLetter) &&
+                             drv.driveType != DRIVE_CDROM && drv.driveType != DRIVE_REMOTE;
+
+            std::vector<DarkMenuItem> items;
+            items.push_back({Loc(L"Open", L"Aç"), L"", L"\uE8E5", false, true, false, true, [this, root = drv.root]() {
+                                 Navigate(root, true);
+                             }});
+            items.push_back({Loc(L"Open in New Window", L"Yeni Pencerede Aç"), L"", L"\uE8A7", false, false, false, true, [root = drv.root]() {
+                                 CustomFileExplorer::Instance().OpenPath(root);
+                             }});
+            items.push_back(DarkMenuItem::Separator());
+            items.push_back({Loc(L"Change Drive Icon...", L"Sürücü İkonunu Değiştir..."), L"", L"\uE790", false, false, false, true,
+                             [screenPt, root = drv.root]() {
+                                 FolderIconPicker::Instance().Show(screenPt, root, []() {
+                                     CustomFileExplorer::Instance().ReloadDrives();
+                                 });
+                             }});
+            if (drv.customIcon.isCustom) {
+                items.push_back({Loc(L"Reset Drive Icon", L"Sürücü İkonunu Sıfırla"), L"", L"\uE7A7", false, false, false, true,
+                                 [root = drv.root]() {
+                                     ExplorerStore::ClearFolderIcon(root);
+                                     CustomFileExplorer::Instance().ReloadDrives();
+                                 }});
+            }
+            items.push_back(DarkMenuItem::Separator());
+            items.push_back({Loc(L"Format...", L"Biçimlendir..."), L"", L"\uE777", false, false, false, canFormat,
+                             [driveLetter, hwnd = m_hwnd]() {
+                                 if (driveLetter < L'A' || driveLetter > L'Z') return;
+                                 UINT driveIdx = static_cast<UINT>(driveLetter - L'A');
+                                 std::thread([driveIdx, hwnd]() {
+                                     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                                     SHFormatDrive(nullptr, driveIdx, SHFMT_ID_DEFAULT, 0);
+                                     if (SUCCEEDED(hr)) CoUninitialize();
+                                     if (hwnd && IsWindow(hwnd)) {
+                                         PostMessageW(hwnd, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
+                                     }
+                                 }).detach();
+                             }});
+            if (drv.isEjectable) {
+                items.push_back({Loc(L"Eject", L"Çıkar"), L"", L"\uF847", false, false, false, true,
+                                 [driveLetter, label = drv.label, notifyHwnd = m_hwnd]() {
+                                     // Release directory watchers in all open Explorer windows currently inside this drive
+                                     CustomFileExplorer::Instance().ReleaseDriveHandles(driveLetter);
+                                     std::thread([driveLetter, label, notifyHwnd]() {
+                                         auto* res = new DriveEjectResult();
+                                         res->label = label;
+                                         res->success = EjectDriveVolume(driveLetter, res->errorText);
+                                         if (!notifyHwnd || !IsWindow(notifyHwnd) ||
+                                             !PostMessageW(notifyHwnd, WM_APP_DRIVE_EJECT_DONE, 0, reinterpret_cast<LPARAM>(res))) {
+                                             delete res;
+                                         }
+                                     }).detach();
+                                 }});
+            }
+            items.push_back(DarkMenuItem::Separator());
+            items.push_back({Loc(L"Properties", L"Özellikler"), L"", L"\uE946", false, false, false, true,
+                             [this, root = drv.root]() {
+                                 WinUtils::ShowFileProperties(root, m_hwnd);
+                             }});
+            DarkContextMenu::Instance().Show(screenPt, std::move(items));
+            return;
         }
         std::vector<DarkMenuItem> items;
         items.push_back({Loc(L"Customize", L"Özelleştir"), L"", L"\uE70F", false, true, false, true,
@@ -3959,6 +5120,44 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
         return;
     }
 
+    if (IsZipArchive()) {
+        std::vector<DarkMenuItem> items;
+        if (!sel.empty()) {
+            items.push_back({Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true, [this]() {
+                                 OpenSelectedItems();
+                             }});
+            items.push_back({Loc(L"Extract Selected...", L"Seçilenleri Çıkar..."), L"", L"\uE8B7", false, false, false, true, [this, sel]() {
+                                 ExtractZipItemsToFolder(sel, false);
+                             }});
+            items.push_back(DarkMenuItem::Separator());
+        }
+        items.push_back({Loc(L"Extract All...", L"Tümünü Çıkar..."), L"", L"\uE8B7", false, sel.empty(), false, !tab.allEntries.empty(), [this]() {
+                             ExtractZipItemsToFolder({}, true);
+                         }});
+        items.push_back({Loc(L"Open ZIP Location", L"ZIP Konumuna Git"), L"", L"\uE838", false, false, false, true, [this]() {
+                             std::wstring zipFile, inner;
+                             if (WinUtils::SplitZipPath(m_tab.path, zipFile, inner)) {
+                                 std::wstring parent = WinUtils::GetParentDir(zipFile);
+                                 if (!parent.empty()) {
+                                     Navigate(parent, true);
+                                     SelectItem(zipFile);
+                                 }
+                             }
+                         }});
+        items.push_back(DarkMenuItem::Separator());
+        items.push_back({Loc(L"Refresh", L"Yenile"), L"F5", L"\uE72C", false, false, false, true, [this]() {
+                             RefreshActiveTab();
+                         }});
+        items.push_back({tab.view.isGrid ? Loc(L"List View", L"Liste Görünümü") : Loc(L"Grid View", L"Izgara Görünümü"),
+                         L"", tab.view.isGrid ? L"\uE8FD" : L"\uF0E2", false, false, false, true, [this]() {
+                             m_tab.view.isGrid = !m_tab.view.isGrid;
+                             m_tab.scrollY = 0.0f;
+                             Invalidate();
+                         }});
+        DarkContextMenu::Instance().Show(screenPt, std::move(items));
+        return;
+    }
+
     FileMenuExtras extras;
     extras.isGridView = tab.view.isGrid;
     extras.onToggleViewMode = [this]() {
@@ -3975,6 +5174,16 @@ void ExplorerWindow::HandleRightClick(float x, float y, POINT screenPt) {
             Navigate(targetDir, true);
         }
         CreateNewFolderAndRename();
+    };
+    extras.onRename = [this](const std::wstring& targetPath) {
+        std::wstring targetLow = ToLower(CleanPath(targetPath));
+        for (int i = 0; i < static_cast<int>(m_tab.visibleIndices.size()); ++i) {
+            const auto& fe = m_tab.allEntries[m_tab.visibleIndices[i]];
+            if (ToLower(CleanPath(fe.fullPath)) == targetLow) {
+                BeginRenameItem(i);
+                break;
+            }
+        }
     };
 
     bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -4031,13 +5240,13 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         return;
     }
     if (ctrl && shift && vk == 'N') {
-        if (!IsRecycleBin()) CreateNewFolderAndRename();
+        if (!IsRecycleBin() && !IsZipArchive()) CreateNewFolderAndRename();
         return;
     }
-    if (ctrl && vk == 'C') { if (!IsRecycleBin()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), false, m_hwnd); return; }
-    if (ctrl && vk == 'X') { if (!IsRecycleBin()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), true, m_hwnd); return; }
+    if (ctrl && vk == 'C') { if (!IsRecycleBin() && !IsZipArchive()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), false, m_hwnd); return; }
+    if (ctrl && vk == 'X') { if (!IsRecycleBin() && !IsZipArchive()) WinUtils::CopyFilesToClipboard(GetSelectedPaths(), true, m_hwnd); return; }
     if (ctrl && vk == 'V') {
-        if (!IsRecycleBin()) {
+        if (!IsRecycleBin() && !IsZipArchive()) {
             WinUtils::PasteFilesFromClipboard(tab.path, m_hwnd, [](bool ok) {
                 if (ok) CustomFileExplorer::Instance().RefreshActiveTab();
             });
@@ -4045,6 +5254,7 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         return;
     }
     if (vk == VK_DELETE) {
+        if (IsZipArchive()) return;
         auto sel = GetSelectedPaths();
         if (sel.empty()) return;
         if (IsRecycleBin()) {
@@ -4080,18 +5290,18 @@ void ExplorerWindow::HandleKeyDown(WPARAM vk) {
         return;
     }
     if (vk == VK_F2) {
-        if (IsRecycleBin()) return;
-        auto sel = GetSelectedPaths();
-        if (sel.size() == 1) {
-            std::wstring curName = WinUtils::GetFileName(sel[0]);
-            std::wstring newName;
-            if (DarkInputDialog::Show(m_hwnd, Loc(L"Rename", L"Yeniden Adlandır"),
-                                      Loc(L"New name:", L"Yeni ad:"), curName, newName) &&
-                !newName.empty() && newName != curName) {
-                if (WinUtils::RenameFileOrFolder(sel[0], newName, nullptr, m_hwnd)) {
-                    RefreshActiveTab();
-                }
+        if (IsRecycleBin() || IsZipArchive()) return;
+        int selectedVisIdx = -1;
+        int selectedCount = 0;
+        for (int i = 0; i < static_cast<int>(tab.visibleIndices.size()); ++i) {
+            if (tab.allEntries[tab.visibleIndices[i]].selected) {
+                selectedVisIdx = i;
+                ++selectedCount;
+                if (selectedCount > 1) break;
             }
+        }
+        if (selectedCount == 1 && selectedVisIdx >= 0) {
+            BeginRenameItem(selectedVisIdx);
         }
         return;
     }
@@ -4295,6 +5505,52 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
                 DestroyWindow(hwnd);
             }
             return 0;
+        } else if (wParam == kDirWatchDebounceTimerId) {
+            self->FlushPendingDirRefresh();
+            return 0;
+        } else if (wParam == kRecycleWatchTimerId) {
+            self->CheckRecycleBinChange();
+            return 0;
+        } else if (wParam == kDriveWatchDebounceTimerId) {
+            KillTimer(hwnd, kDriveWatchDebounceTimerId);
+            self->ReloadDrives();
+            if (!self->IsRecycleBin() && self->m_tab.path.size() >= 2 && self->m_tab.path[1] == L':') {
+                wchar_t curDrive = static_cast<wchar_t>(towupper(self->m_tab.path[0]));
+                bool driveStillPresent = false;
+                for (const auto& d : self->m_drives) {
+                    if (!d.root.empty() && static_cast<wchar_t>(towupper(d.root[0])) == curDrive) {
+                        driveStillPresent = true;
+                        break;
+                    }
+                }
+                if (!driveStillPresent) {
+                    std::wstring fallback = WinUtils::GetUserProfilePath();
+                    if (fallback.empty() || !WinUtils::IsDirectory(fallback)) fallback = L"C:\\";
+                    self->Navigate(fallback, true);
+                }
+            }
+            return 0;
+        } else if (wParam == kSlowClickRenameTimerId) {
+            KillTimer(hwnd, kSlowClickRenameTimerId);
+            int idx = self->m_pendingRenameIdx;
+            self->m_pendingRenameIdx = -1;
+            self->m_slowClickRenameCandidate = -1;
+            if (idx >= 0 && idx < static_cast<int>(self->m_tab.visibleIndices.size()) &&
+                !self->m_inlineEditActive && !self->m_isDragging && !self->m_isMarquee &&
+                !self->IsRecycleBin() && GetForegroundWindow() == hwnd) {
+                int selCount = 0;
+                bool targetSel = false;
+                for (int i = 0; i < static_cast<int>(self->m_tab.visibleIndices.size()); ++i) {
+                    if (self->m_tab.allEntries[self->m_tab.visibleIndices[i]].selected) {
+                        ++selCount;
+                        if (i == idx) targetSel = true;
+                    }
+                }
+                if (selCount == 1 && targetSel) {
+                    self->BeginRenameItem(idx);
+                }
+            }
+            return 0;
         } else if (wParam == ScrollUI::Controller::kDefaultTimerId) {
             float dx = 0.0f, dy = 0.0f;
             if (self->m_scroll.TickAutoScroll(dx, dy)) {
@@ -4317,6 +5573,15 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         break;
     }
+    case WM_CLIPBOARDUPDATE:
+        self->SyncClipboardState();
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_DEVICECHANGE:
+        if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVNODES_CHANGED) {
+            SetTimer(hwnd, kDriveWatchDebounceTimerId, 250, nullptr);
+        }
+        return TRUE;
     case WM_APP_FOLDER_SIZE_READY:
         self->ApplyPendingFolderSizes();
         return 0;
@@ -4326,9 +5591,32 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
     case WM_APP_THUMBNAIL_READY:
         self->ApplyPendingThumbnails();
         return 0;
+    case WM_APP_DIR_CHANGED:
+        self->OnDirWatchNotification(static_cast<uint64_t>(wParam));
+        return 0;
+    case WM_APP_DRIVE_EJECT_DONE: {
+        std::unique_ptr<DriveEjectResult> res(reinterpret_cast<DriveEjectResult*>(lParam));
+        if (res) {
+            if (res->success) {
+                MediaFlyout::Instance().ShowToast(
+                    Loc(L"Safe to remove hardware", L"Donanımı kaldırmak güvenli"),
+                    res->label, L"\uF847");
+            } else {
+                MediaFlyout::Instance().ShowToast(
+                    Loc(L"Could not eject drive", L"Sürücü çıkarılamadı"),
+                    res->errorText.empty() ? res->label : res->errorText, L"\uE7BA");
+            }
+            CustomFileExplorer::Instance().ReloadDrives();
+        }
+        return 0;
+    }
     case WM_SIZE:
         self->EndInlineEdit(false);
         self->m_d2d.Resize(LOWORD(lParam), HIWORD(lParam));
+        if (wParam != SIZE_MINIMIZED && self->m_dirChangePending && !self->m_dirWatchTimerArmed) {
+            SetTimer(hwnd, kDirWatchDebounceTimerId, kDirWatchInitialDelayMs, nullptr);
+            self->m_dirWatchTimerArmed = true;
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     case WM_PAINT: {
@@ -4454,12 +5742,13 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
 
-        if (self->m_dragPending && !self->m_isDragging && !self->IsRecycleBin() && (wParam & MK_LBUTTON)) {
+        if (self->m_dragPending && !self->m_isDragging && !self->IsRecycleBin() && !self->IsZipArchive() && (wParam & MK_LBUTTON)) {
             float dx = x - self->m_dragStartX;
             float dy = y - self->m_dragStartY;
             if (dx * dx + dy * dy >= 36.0f) {
                 auto paths = self->GetSelectedPaths();
                 if (!paths.empty()) {
+                    self->CancelPendingSlowClickRename();
                     self->m_dragPending = false;
                     self->m_deferSingleSelectIdx = -1;
                     self->m_isDragging = true;
@@ -4611,7 +5900,8 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         float y = static_cast<short>(HIWORD(lParam)) / scale;
         if (self->m_inlineEditActive) {
             if ((self->m_inlineEditMode == InlineEditMode::Address && PtIn(self->m_addressRect, x, y)) ||
-                (self->m_inlineEditMode == InlineEditMode::Search && PtIn(self->m_searchRect, x, y))) {
+                (self->m_inlineEditMode == InlineEditMode::Search && PtIn(self->m_searchRect, x, y)) ||
+                (self->m_inlineEditMode == InlineEditMode::Rename && PtIn(self->m_renameEditRect, x, y))) {
                 return 0;
             }
             bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
@@ -4684,13 +5974,21 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         }
         if (self->m_dragPending) {
             self->m_dragPending = false;
+            int renameCandidate = self->m_slowClickRenameCandidate;
+            self->m_slowClickRenameCandidate = -1;
             if (self->m_deferSingleSelectIdx >= 0) {
                 auto& tab = self->m_tab;
                 if (self->m_deferSingleSelectIdx < static_cast<int>(tab.visibleIndices.size())) {
-                    for (auto& e : tab.allEntries) e.selected = false;
-                    tab.allEntries[tab.visibleIndices[self->m_deferSingleSelectIdx]].selected = true;
-                    tab.lastClickedIdx = self->m_deferSingleSelectIdx;
-                    InvalidateRect(hwnd, nullptr, FALSE);
+                    if (renameCandidate == self->m_deferSingleSelectIdx && !self->IsRecycleBin() && !self->IsZipArchive()) {
+                        self->m_pendingRenameIdx = renameCandidate;
+                        UINT delayMs = std::clamp(GetDoubleClickTime() + 50u, 350u, 800u);
+                        SetTimer(hwnd, kSlowClickRenameTimerId, delayMs, nullptr);
+                    } else {
+                        for (auto& e : tab.allEntries) e.selected = false;
+                        tab.allEntries[tab.visibleIndices[self->m_deferSingleSelectIdx]].selected = true;
+                        tab.lastClickedIdx = self->m_deferSingleSelectIdx;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
                 }
             }
             self->m_deferSingleSelectIdx = -1;
@@ -4747,6 +6045,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_RBUTTONDOWN:
+        self->CancelPendingSlowClickRename();
         if (self->m_inlineEditActive) {
             bool shouldCommit = (self->m_inlineEditMode == InlineEditMode::Search ||
                                  self->m_inlineEditMode == InlineEditMode::Rename);
@@ -4762,6 +6061,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_MOUSEWHEEL: {
+        self->CancelPendingSlowClickRename();
         if (self->m_inlineEditActive && self->m_inlineEditMode == InlineEditMode::Rename) {
             self->EndInlineEdit(true);
         }
@@ -4787,6 +6087,7 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         return 0;
     }
     case WM_KEYDOWN:
+        self->CancelPendingSlowClickRename();
         if (wParam == VK_ESCAPE && self->m_scroll.StopAutoScroll(hwnd)) {
             return 0;
         }
@@ -4822,6 +6123,9 @@ LRESULT CALLBACK ExplorerWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
         DestroyWindow(hwnd);
         return 0;
     case WM_NCDESTROY: {
+        KillTimer(hwnd, kDriveWatchDebounceTimerId);
+        RemoveClipboardFormatListener(hwnd);
+        self->StopDirWatcher();
         std::function<void()> cancelCb;
         if (self->m_picker.enabled && !self->m_pickerResolved) {
             self->m_pickerResolved = true;

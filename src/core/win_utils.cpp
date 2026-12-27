@@ -1,8 +1,11 @@
 #include "core/win_utils.h"
 #include "core/config.h"
+#include "core/explorer_store.h"
 #include "core/i18n.h"
+#include "core/logger.h"
 #include "modules/file_locksmith.h"
 #include "ui/file_dialog.h"
+#include "ui/file_explorer.h"
 #include "ui/file_op_progress.h"
 #include "ui/input_dialog.h"
 #include "ui/open_with_dialog.h"
@@ -163,6 +166,9 @@ bool SetDefaultFolderHandler(bool enable) {
     const wchar_t* rbCmdKey    = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open\\command";
     const wchar_t* rbVerbKey   = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell";
     const wchar_t* rbOpenKey   = L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}\\shell\\open";
+    const wchar_t* zipCmdKey   = L"Software\\Classes\\CompressedFolder\\shell\\open\\command";
+    const wchar_t* zipVerbKey  = L"Software\\Classes\\CompressedFolder\\shell";
+    const wchar_t* zipOpenKey  = L"Software\\Classes\\CompressedFolder\\shell\\open";
     if (enable) {
         std::wstring exe = GetExePath();
 
@@ -201,6 +207,25 @@ bool SetDefaultFolderHandler(bool enable) {
             RegCloseKey(hRbVerb);
         }
 
+        // 3. Compressed (zipped) folders (CompressedFolder) -> open in File Manager instead of Windows Explorer
+        HKEY hZipCmd = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, zipCmdKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hZipCmd, nullptr) == ERROR_SUCCESS) {
+            RegSetValueExW(hZipCmd, nullptr, 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(cmd.c_str()),
+                           static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+            // Clear DelegateExecute so HKLM's zipfldr.dll DelegateExecute does not hijack to explorer.exe
+            const wchar_t* emptyVal = L"";
+            RegSetValueExW(hZipCmd, L"DelegateExecute", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(emptyVal), sizeof(wchar_t));
+            RegCloseKey(hZipCmd);
+        }
+        HKEY hZipVerb = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, zipVerbKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hZipVerb, nullptr) == ERROR_SUCCESS) {
+            const wchar_t* defVerb = L"open";
+            RegSetValueExW(hZipVerb, nullptr, 0, REG_SZ, reinterpret_cast<const BYTE*>(defVerb), sizeof(L"open"));
+            RegCloseKey(hZipVerb);
+        }
+
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return st == ERROR_SUCCESS;
     } else {
@@ -214,6 +239,16 @@ bool SetDefaultFolderHandler(bool enable) {
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, rbVerbKey);
         RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{645FF040-5081-101B-9F08-00AA002F954E}");
+
+        RegDeleteTreeW(HKEY_CURRENT_USER, zipOpenKey);
+        HKEY hZipVerb = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, zipVerbKey, 0, KEY_SET_VALUE, &hZipVerb) == ERROR_SUCCESS) {
+            RegDeleteValueW(hZipVerb, nullptr);
+            RegCloseKey(hZipVerb);
+        }
+        RegDeleteKeyW(HKEY_CURRENT_USER, zipVerbKey);
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Classes\\CompressedFolder");
+
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         return true;
     }
@@ -381,6 +416,41 @@ bool ClipboardHasFiles() {
     return IsClipboardFormatAvailable(CF_HDROP) != FALSE;
 }
 
+bool GetClipboardFiles(ClipboardFileOp& outOp, std::vector<std::wstring>& outPaths) {
+    outOp = ClipboardFileOp::None;
+    outPaths.clear();
+    if (!IsClipboardFormatAvailable(CF_HDROP)) return true;
+    if (!OpenClipboard(nullptr)) return false;
+
+    HANDLE hData = GetClipboardData(CF_HDROP);
+    if (hData) {
+        auto* hDrop = static_cast<HDROP>(hData);
+        UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+        outPaths.reserve(count);
+        for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+            std::wstring path(len, L'\0');
+            DragQueryFileW(hDrop, i, path.data(), len + 1);
+            outPaths.push_back(std::move(path));
+        }
+    }
+
+    bool isCut = false;
+    UINT dropEffectFmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+    HANDLE hEff = GetClipboardData(dropEffectFmt);
+    if (hEff) {
+        auto* eff = static_cast<DWORD*>(GlobalLock(hEff));
+        if (eff && (*eff & DROPEFFECT_MOVE)) isCut = true;
+        GlobalUnlock(hEff);
+    }
+    CloseClipboard();
+
+    if (!outPaths.empty()) {
+        outOp = isCut ? ClipboardFileOp::Cut : ClipboardFileOp::Copy;
+    }
+    return true;
+}
+
 bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner,
                              std::function<void(bool)> onComplete) {
     if (!ClipboardHasFiles()) return false;
@@ -429,7 +499,112 @@ bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner,
     return true;
 }
 
+namespace {
+bool TryLaunchWithSavedDefault(const std::wstring& path) {
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+
+    std::wstring name = GetFileName(path);
+    size_t dot = name.rfind(L'.');
+    if (dot == std::wstring::npos || dot == 0 || dot + 1 >= name.size()) return false;
+
+    std::wstring ext = name.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
+
+    if (ext == L".exe" || ext == L".lnk" || ext == L".bat" || ext == L".cmd" ||
+        ext == L".com" || ext == L".msc" || ext == L".scr" || ext == L".pif") {
+        return false;
+    }
+
+    DefaultAppAssociation assoc = ExplorerStore::GetDefaultApp(ext);
+    if (!assoc.IsValid()) return false;
+
+    // 1. Try matching a registered IAssocHandler (supports both UWP/MSIX and Win32 apps)
+    Microsoft::WRL::ComPtr<IEnumAssocHandlers> enumAll;
+    if (SUCCEEDED(SHAssocEnumHandlers(ext.c_str(), ASSOC_FILTER_NONE, &enumAll)) && enumAll) {
+        Microsoft::WRL::ComPtr<IAssocHandler> exactMatch;
+        Microsoft::WRL::ComPtr<IAssocHandler> nameMatch;
+        IAssocHandler* h = nullptr;
+        ULONG fetched = 0;
+        while (enumAll->Next(1, &h, &fetched) == S_OK && fetched == 1 && h) {
+            Microsoft::WRL::ComPtr<IAssocHandler> cur;
+            cur.Attach(h);
+
+            PWSTR hNameRaw = nullptr;
+            std::wstring hName;
+            if (SUCCEEDED(cur->GetName(&hNameRaw)) && hNameRaw) {
+                hName = hNameRaw;
+                CoTaskMemFree(hNameRaw);
+            }
+
+            if (!assoc.handlerName.empty() && !hName.empty() &&
+                _wcsicmp(hName.c_str(), assoc.handlerName.c_str()) == 0) {
+                exactMatch = cur;
+                break;
+            }
+
+            if (!nameMatch && !assoc.displayName.empty()) {
+                PWSTR uiNameRaw = nullptr;
+                if (SUCCEEDED(cur->GetUIName(&uiNameRaw)) && uiNameRaw) {
+                    if (_wcsicmp(uiNameRaw, assoc.displayName.c_str()) == 0) {
+                        nameMatch = cur;
+                    }
+                    CoTaskMemFree(uiNameRaw);
+                }
+            }
+        }
+
+        auto matched = exactMatch ? exactMatch : nameMatch;
+        if (matched) {
+            bool launched = false;
+            PIDLIST_ABSOLUTE pidl = nullptr;
+            if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
+                IShellFolder* parentFolder = nullptr;
+                PCUITEMID_CHILD childPidl = nullptr;
+                if (SUCCEEDED(SHBindToParent(pidl, IID_PPV_ARGS(&parentFolder), &childPidl)) && parentFolder) {
+                    IDataObject* dataObj = nullptr;
+                    if (SUCCEEDED(parentFolder->GetUIObjectOf(nullptr, 1, &childPidl, IID_IDataObject,
+                                                              nullptr, reinterpret_cast<void**>(&dataObj))) && dataObj) {
+                        if (SUCCEEDED(matched->Invoke(dataObj))) {
+                            launched = true;
+                        }
+                        dataObj->Release();
+                    }
+                    parentFolder->Release();
+                }
+                CoTaskMemFree(pidl);
+            }
+            if (launched) return true;
+        }
+    }
+
+    // 2. Fallback: launch custom exe directly if present on disk
+    if (!assoc.exePath.empty() && GetFileAttributesW(assoc.exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring params = L"\"" + path + L"\"";
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.lpVerb = L"open";
+        sei.lpFile = assoc.exePath.c_str();
+        sei.lpParameters = params.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (ShellExecuteExW(&sei)) return true;
+    }
+
+    return false;
+}
+} // namespace
+
 bool OpenWithDefaultApp(const std::wstring& path, bool showErrorDialog, HWND owner) {
+    if (AppConfig::Instance().explorerEnabled && IsZipFile(path)) {
+        CustomFileExplorer::Instance().OpenPath(path);
+        return true;
+    }
+    if (TryLaunchWithSavedDefault(path)) return true;
+
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.hwnd = owner;
@@ -775,6 +950,17 @@ std::wstring FormatShellFileOpError(int opCode) {
 void ShowFileErrorDialog(HWND owner, const std::wstring& title, const std::wstring& summary,
                          DWORD errCode, const std::vector<std::wstring>& relatedPaths,
                          bool isShellOpCode) {
+    std::wstring logMsg = L"FileError [" + title + L"] " + summary +
+                          L" | code=" + std::to_wstring(errCode) +
+                          (isShellOpCode ? L" (shell)" : L" (win32)");
+    if (!relatedPaths.empty()) {
+        logMsg += L" | path=" + relatedPaths[0];
+        if (relatedPaths.size() > 1) {
+            logMsg += L" (+" + std::to_wstring(relatedPaths.size() - 1) + L" more)";
+        }
+    }
+    LOG_ERROR(logMsg);
+
     std::wstring reason = isShellOpCode ? FormatShellFileOpError(static_cast<int>(errCode))
                                         : FormatWin32Error(errCode);
 
@@ -810,6 +996,54 @@ void ShowFileErrorDialog(HWND owner, const std::wstring& title, const std::wstri
 bool IsDirectory(const std::wstring& path) {
     DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool IsZipFile(const std::wstring& path) {
+    if (path.size() < 5) return false;
+    if (GetFileExtensionLower(path) != L".zip") return false;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool SplitZipPath(const std::wstring& path, std::wstring& outZipFile, std::wstring& outInnerPath) {
+    outZipFile.clear();
+    outInnerPath.clear();
+    if (path.size() < 5 || IsRecycleBinPath(path)) return false;
+
+    std::wstring norm = path;
+    for (wchar_t& c : norm) {
+        if (c == L'/') c = L'\\';
+    }
+    while (norm.size() > 3 && norm.back() == L'\\') norm.pop_back();
+
+    // Scan each path segment boundary for a real .zip file on disk
+    size_t pos = 0;
+    while (pos < norm.size()) {
+        size_t sep = norm.find(L'\\', pos);
+        size_t end = (sep == std::wstring::npos) ? norm.size() : sep;
+        if (end >= 4) {
+            std::wstring segEnd = norm.substr(end - 4, 4);
+            if (_wcsicmp(segEnd.c_str(), L".zip") == 0) {
+                std::wstring candidate = norm.substr(0, end);
+                DWORD attr = GetFileAttributesW(candidate.c_str());
+                if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    outZipFile = std::move(candidate);
+                    if (sep != std::wstring::npos && sep + 1 < norm.size()) {
+                        outInnerPath = norm.substr(sep + 1);
+                    }
+                    return true;
+                }
+            }
+        }
+        if (sep == std::wstring::npos) break;
+        pos = sep + 1;
+    }
+    return false;
+}
+
+bool IsZipPath(const std::wstring& path) {
+    std::wstring zipFile, inner;
+    return SplitZipPath(path, zipFile, inner);
 }
 
 std::wstring GetParentDir(const std::wstring& path) {
@@ -1173,7 +1407,7 @@ bool BrowseForAppFile(HWND owner, std::wstring& outPath) {
         {Loc(L"Applications (.exe, .lnk)", L"Uygulamalar (.exe, .lnk)"), {L".exe", L".lnk"}},
         {Loc(L"All Files (*.*)", L"Tüm Dosyalar (*.*)"), {}}
     };
-    return CustomFileDialog::OpenFile(owner, Loc(L"Select Application — WinCustomizer", L"Uygulama Seç — WinCustomizer"), filters, outPath);
+    return CustomFileDialog::OpenFile(owner, Loc(L"Select Application — doors", L"Uygulama Seç — doors"), filters, outPath);
 }
 
 bool BrowseForIconFile(HWND owner, std::wstring& outPath) {
@@ -1181,7 +1415,7 @@ bool BrowseForIconFile(HWND owner, std::wstring& outPath) {
         {Loc(L"Icons & Images", L"İkon & Görseller"), {L".exe", L".lnk", L".ico", L".png", L".jpg", L".jpeg", L".bmp", L".webp"}},
         {Loc(L"All Files (*.*)", L"Tüm Dosyalar (*.*)"), {}}
     };
-    return CustomFileDialog::OpenFile(owner, Loc(L"Select Icon or Image — WinCustomizer", L"İkon veya Görsel Seç — WinCustomizer"), filters, outPath);
+    return CustomFileDialog::OpenFile(owner, Loc(L"Select Icon or Image — doors", L"İkon veya Görsel Seç — doors"), filters, outPath);
 }
 
 bool BrowseForFolder(HWND owner, std::wstring& outPath, const std::wstring& title) {

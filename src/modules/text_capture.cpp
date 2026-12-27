@@ -869,7 +869,7 @@ void TextCapture::CreateOverlayWindow() {
 
         m_overlayHwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            kOverlayClassName, L"WinCustomizer Text Capture",
+            kOverlayClassName, L"doors Text Capture",
             WS_POPUP,
             m_vLeft, m_vTop, m_vWidth, m_vHeight,
             nullptr, nullptr, GetModuleHandleW(nullptr), this);

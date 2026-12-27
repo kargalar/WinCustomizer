@@ -94,6 +94,9 @@ public:
     bool DeleteImportedPack(const std::wstring& packId);
 
     // Live system cursor properties
+    static constexpr int kMinCursorSize = 16;
+    static constexpr int kMaxCursorSize = 128;
+
     int  GetCursorBaseSize() const;
     bool SetCursorBaseSize(int sizePx);
     bool GetCursorShadow() const;
@@ -111,12 +114,14 @@ private:
     void InitBuiltInThemes();
 
     bool GenerateThemeFiles(const std::wstring& outDir, COLORREF fillColor, COLORREF outlineColor,
-                            COLORREF accentColor, CursorStyle style, bool neonGlow);
+                            COLORREF accentColor, CursorStyle style, bool neonGlow, float glyphScale = 1.0f);
     bool WriteMultiSizeCurFile(const std::wstring& filePath, CursorRole role,
                                COLORREF fillColor, COLORREF outlineColor,
-                               COLORREF accentColor, CursorStyle style, bool neonGlow);
+                               COLORREF accentColor, CursorStyle style, bool neonGlow, float glyphScale = 1.0f);
     bool ApplyRolePathsToRegistry(const std::array<std::wstring, static_cast<size_t>(CursorRole::Count)>& paths,
-                                  const std::wstring& schemeName, DWORD schemeSource);
+                                  const std::wstring& schemeName, DWORD schemeSource, bool bakedSub32 = false);
+    bool IsGeneratedThemeActive(std::wstring* outThemeId = nullptr) const;
+    bool RegenerateActiveGeneratedTheme(int targetSizePx);
 
     std::vector<BuiltInCursorTheme> m_builtInThemes;
 };

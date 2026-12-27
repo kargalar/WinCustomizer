@@ -197,7 +197,7 @@ void OpenWithInterceptor::PruneStalePids() {
         else ++it;
     }
     for (auto it = m_bypassedPids.begin(); it != m_bypassedPids.end(); ) {
-        if (now - it->second > 15000) it = m_bypassedPids.erase(it);
+        if (now - it->second > 120000) it = m_bypassedPids.erase(it);
         else ++it;
     }
 }
@@ -210,7 +210,10 @@ void OpenWithInterceptor::HandleCandidate(HWND hwnd, DWORD pid, bool isRundll) {
     PruneStalePids();
     ULONGLONG now = GetTickCount64();
 
-    if (m_bypassedPids.count(pid) > 0) return;
+    if (m_bypassedPids.count(pid) > 0) {
+        m_bypassedPids[pid] = now;
+        return;
+    }
     if (now < m_bypassUntilTick) {
         m_bypassedPids[pid] = now;
         return;

@@ -363,8 +363,16 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         if (id == L"open") {
             if (!hasSelection) return false;
             out = {Loc(L"Open", L"Aç"), L"Enter", L"\uE8E5", false, true, false, true,
-                   [selectedPaths]() {
-                       for (const auto& p : selectedPaths) WinUtils::OpenWithDefaultApp(p, true);
+                   [selectedPaths, onOpenInCustomExplorer]() {
+                       bool useCustomExp = AppConfig::Instance().explorerEnabled;
+                       for (const auto& p : selectedPaths) {
+                           if (useCustomExp && WinUtils::IsZipFile(p)) {
+                               if (onOpenInCustomExplorer) onOpenInCustomExplorer(p);
+                               else CustomFileExplorer::Instance().OpenPath(p);
+                           } else {
+                               WinUtils::OpenWithDefaultApp(p, true);
+                           }
+                       }
                    }};
             applyOverrides(out);
             return true;
@@ -382,15 +390,15 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
         }
         if (id == L"open_explorer") {
             if (hasSelection) {
-                if (singleIsDir) {
+                if (singleIsDir || (singleSelection && WinUtils::IsZipFile(selectedPaths[0]))) {
                     std::wstring targetDir = selectedPaths[0];
-                    out = {Loc(L"Open in Custom Explorer", L"Özel Explorer'da Aç"), L"Enter", L"\uE8B7", false, true, false, true,
+                    out = {Loc(L"Open in File Manager", L"File Manager'da Aç"), L"Enter", L"\uE8B7", false, true, false, true,
                            [onOpenInCustomExplorer, targetDir]() {
                                if (onOpenInCustomExplorer) onOpenInCustomExplorer(targetDir);
                            }};
                 } else if (singleSelection) {
                     std::wstring parent = WinUtils::GetParentDir(selectedPaths[0]);
-                    out = {Loc(L"Open Folder in Custom Explorer", L"Klasörünü Özel Explorer'da Aç"), L"", L"\uE8B7", false, false, false, true,
+                    out = {Loc(L"Open Folder in File Manager", L"Klasörünü File Manager'da Aç"), L"", L"\uE8B7", false, false, false, true,
                            [onOpenInCustomExplorer, parent]() {
                                if (onOpenInCustomExplorer) onOpenInCustomExplorer(parent);
                            }};
@@ -398,11 +406,48 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
                     return false;
                 }
             } else {
-                out = {Loc(L"Open Custom Explorer", L"Özel Explorer'ı Aç"), L"Win+E", L"\uE8B7", false, true, false, true,
+                out = {Loc(L"Open File Manager", L"File Manager'ı Aç"), L"Win+E", L"\uE8B7", false, true, false, true,
                        [onOpenInCustomExplorer, effectiveDir]() {
                            if (onOpenInCustomExplorer) onOpenInCustomExplorer(effectiveDir);
                        }};
             }
+            applyOverrides(out);
+            return true;
+        }
+        if (id == L"open_file_location") {
+            if (!singleSelection) return false;
+            std::wstring target = selectedPaths[0];
+            out = {Loc(L"Open File Location", L"Dosya Konumunu Aç"), L"", L"\uE838", false, false, false, true,
+                   [target]() {
+                       std::wstring resolved = target;
+                       if (WinUtils::GetFileExtensionLower(target) == L".lnk") {
+                           IShellLinkW* link = nullptr;
+                           if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link)))) {
+                               IPersistFile* pf = nullptr;
+                               if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf)))) {
+                                   if (SUCCEEDED(pf->Load(target.c_str(), STGM_READ))) {
+                                       wchar_t buf[MAX_PATH] = {};
+                                       if (SUCCEEDED(link->GetPath(buf, MAX_PATH, nullptr, SLGP_RAWPATH)) && buf[0]) {
+                                           wchar_t expanded[MAX_PATH] = {};
+                                           DWORD n = ExpandEnvironmentStringsW(buf, expanded, MAX_PATH);
+                                           std::wstring candidate = (n > 0 && n <= MAX_PATH) ? expanded : buf;
+                                           if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                               resolved = candidate;
+                                           }
+                                       }
+                                   }
+                                   pf->Release();
+                               }
+                               link->Release();
+                           }
+                       }
+                       if (AppConfig::Instance().explorerEnabled) {
+                           CustomFileExplorer::Instance().OpenAndSelect(resolved);
+                       } else {
+                           std::wstring args = L"/select,\"" + resolved + L"\"";
+                           ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                       }
+                   }};
             applyOverrides(out);
             return true;
         }
@@ -450,7 +495,7 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             }
             if (displayName.empty()) displayName = target;
             std::wstring glyph = singleIsDir ? L"\uE8B7" : L"\uE8A5";
-            out = {pinnedToStart ? Loc(L"Unpin from Start", L"Başlat Menüsünden Kaldır") : Loc(L"Pin to Start", L"Başlat Menüsüne Ekle"), L"",
+            out = {pinnedToStart ? Loc(L"Unpin from Home", L"Home'dan Kaldır") : Loc(L"Pin to Home", L"Home'a Ekle"), L"",
                    pinnedToStart ? L"\uE77A" : L"\uE718", false, false, false, true,
                    [target, displayName, glyph, pinnedToStart]() {
                        if (pinnedToStart) CustomStartMenu::Instance().UnpinApp(target);
@@ -621,7 +666,11 @@ void DarkContextMenu::ShowForFiles(POINT screenPt,
             if (!singleSelection) return false;
             std::wstring target = selectedPaths[0];
             out = {Loc(L"Rename", L"Yeniden Adlandır"), L"F2", L"\uE8AC", false, false, false, true,
-                   [target, onRefresh]() {
+                   [target, onRefresh, onRename = extras.onRename]() {
+                       if (onRename) {
+                           onRename(target);
+                           return;
+                       }
                        std::wstring newName;
                        std::wstring curName = WinUtils::GetFileName(target);
                        if (DarkInputDialog::Show(nullptr, Loc(L"Rename", L"Yeniden Adlandır"),

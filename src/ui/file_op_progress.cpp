@@ -1240,7 +1240,7 @@ void FileOpProgressManager::StartOperation(FileOpKind kind,
     HWND hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         kProgressClassName,
-        L"WinCustomizer File Operation",
+        L"doors File Operation",
         WS_POPUP,
         -2000, -2000, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), session.get());

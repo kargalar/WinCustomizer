@@ -42,11 +42,19 @@ public:
                                 const std::wstring& appId = L"");
 
     std::vector<NotificationItem> GetHistory() const;
+    std::vector<NotificationItem> GetActiveNotifications() const;
+    std::vector<NotificationItem> GetArchiveHistory() const;
     int GetUnreadCount() const;
     void MarkAllRead();
     void MarkRead(uint64_t uid);
     void DismissItem(uint64_t uid);
+    void DismissGroup(const std::wstring& groupKey);
     void ClearAll();
+    void RemoveArchiveItem(uint64_t uid);
+    void RemoveArchiveGroup(const std::wstring& groupKey);
+    void ClearArchive();
+
+    static std::wstring NormalizeGroupKey(const NotificationItem& item);
 
     bool IsDoNotDisturb() const;
     void ToggleDoNotDisturb();
@@ -74,12 +82,17 @@ private:
     static bool IsWindowsDefenderNotification(const std::wstring& appId,
                                               const std::wstring& appName,
                                               const std::wstring& title);
+    static bool IsUsbOrDeviceSystemNotification(const std::wstring& appId,
+                                                const std::wstring& appName,
+                                                const std::wstring& title,
+                                                const std::wstring& body);
     static void ParseToastXml(const std::wstring& xml, std::wstring& outTitle,
                               std::wstring& outBody, std::wstring& outImage);
 
     HWND m_hostHwnd = nullptr;
     mutable std::mutex m_mutex;
-    std::vector<NotificationItem> m_history;
+    std::vector<NotificationItem> m_active;
+    std::vector<NotificationItem> m_archive;
     std::unordered_set<int64_t> m_seenWpnIds;
     uint64_t m_nextUid = 1;
 

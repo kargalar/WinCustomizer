@@ -17,6 +17,8 @@ struct StartAppEntry {
     bool isSetting = false;
     int gridCol = -1;      // Free layout grid column (-1 = unassigned)
     int gridRow = -1;      // Free layout grid row (-1 = unassigned)
+    bool isCommand = false; // system tool / Run command (shown in search, hidden in All Apps)
+    std::wstring args;     // optional command-line arguments for Run commands
 };
 
 class CustomStartMenu {
@@ -24,9 +26,10 @@ public:
     static CustomStartMenu& Instance();
 
     void SetCallbacks(std::function<void()> onOpenExplorer, std::function<void()> onOpenControlCenter);
-    void Toggle();
+    void Toggle(bool fromKeyboard = false);
     void Show();
     void Hide();
+    void NotifyGlobalMouseDown(POINT screenPt);
     void ApplyConfig();
     void RefreshTheme();
     bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
@@ -86,13 +89,15 @@ private:
     std::vector<StartAppEntry> m_pins;
     bool m_pinsLoaded = false;
     std::vector<StartAppEntry> m_allApps;
-    std::vector<size_t> m_filteredIndices;
+    std::optional<StartAppEntry> m_dynamicCommand;
+    std::vector<const StartAppEntry*> m_filteredEntries;
     bool m_appsIndexed = false;
 
     std::wstring m_searchQuery;
     std::optional<MathEvalResult> m_mathResult;
     bool m_showAllApps = false;
     bool m_suppressDeactivate = false;
+    ULONGLONG m_lastOutsideHideTick = 0;
     float m_scrollY = 0.0f;
     ScrollUI::Controller m_scroll;
     int m_selectedListIdx = 0;

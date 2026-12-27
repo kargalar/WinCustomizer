@@ -313,16 +313,25 @@ void NotificationManager::Initialize(HWND hostHwnd) {
 void NotificationManager::ApplyConfig() {
     const auto& cfg = AppConfig::Instance();
     if (cfg.notificationsEnabled) {
-        if (cfg.notificationsHideDefender) {
+        if (cfg.notificationsHideDefender || cfg.taskbarDeviceConnectToast) {
             bool removed = false;
+            bool hideDef = cfg.notificationsHideDefender;
+            bool hideUsb = cfg.taskbarDeviceConnectToast;
             {
                 std::lock_guard<std::mutex> lk(m_mutex);
-                auto it = std::remove_if(m_history.begin(), m_history.end(),
-                                         [](const NotificationItem& n) {
-                                             return IsWindowsDefenderNotification(n.appId, n.appName, n.title);
-                                         });
-                if (it != m_history.end()) {
-                    m_history.erase(it, m_history.end());
+                auto pred = [hideDef, hideUsb](const NotificationItem& n) {
+                    if (hideDef && IsWindowsDefenderNotification(n.appId, n.appName, n.title)) return true;
+                    if (hideUsb && IsUsbOrDeviceSystemNotification(n.appId, n.appName, n.title, n.body)) return true;
+                    return false;
+                };
+                auto itA = std::remove_if(m_active.begin(), m_active.end(), pred);
+                if (itA != m_active.end()) {
+                    m_active.erase(itA, m_active.end());
+                    removed = true;
+                }
+                auto itH = std::remove_if(m_archive.begin(), m_archive.end(), pred);
+                if (itH != m_archive.end()) {
+                    m_archive.erase(itH, m_archive.end());
                     removed = true;
                 }
             }
@@ -569,8 +578,10 @@ void NotificationManager::PollWpnDatabase(bool initialSeed) {
     std::reverse(fetched.begin(), fetched.end());
 
     std::vector<uint64_t> newlyAddedUids;
-    int maxHistory = std::clamp(AppConfig::Instance().notificationsMaxHistory, 20, 300);
+    int maxActive = std::clamp(AppConfig::Instance().notificationsMaxHistory, 20, 300);
+    constexpr size_t kMaxArchiveHistory = 100;
     bool hideDefender = AppConfig::Instance().notificationsHideDefender;
+    bool hideUsbDeviceToasts = AppConfig::Instance().taskbarDeviceConnectToast;
 
     {
         std::lock_guard<std::mutex> lk(m_mutex);
@@ -580,14 +591,23 @@ void NotificationManager::PollWpnDatabase(bool initialSeed) {
             if (hideDefender && IsWindowsDefenderNotification(item.appId, item.appName, item.title)) {
                 continue;
             }
+            if (hideUsbDeviceToasts && IsUsbOrDeviceSystemNotification(item.appId, item.appName, item.title, item.body)) {
+                continue;
+            }
             item.uid = m_nextUid++;
-            m_history.insert(m_history.begin(), std::move(item));
+            // Always record in History archive (last 100 notifications)
+            m_archive.insert(m_archive.begin(), item);
             if (!initialSeed) {
-                newlyAddedUids.push_back(m_history.front().uid);
+                // Only live notifications enter Active panel; clicked toasts will be dismissed from Active
+                m_active.insert(m_active.begin(), std::move(item));
+                newlyAddedUids.push_back(m_active.front().uid);
             }
         }
-        if (static_cast<int>(m_history.size()) > maxHistory) {
-            m_history.resize(static_cast<size_t>(maxHistory));
+        if (static_cast<int>(m_active.size()) > maxActive) {
+            m_active.resize(static_cast<size_t>(maxActive));
+        }
+        if (m_archive.size() > kMaxArchiveHistory) {
+            m_archive.resize(kMaxArchiveHistory);
         }
     }
 
@@ -609,11 +629,20 @@ void NotificationManager::HandleNewNotificationMessage(uint64_t uid) {
     bool hasItem = false;
     if (uid != 0) {
         std::lock_guard<std::mutex> lk(m_mutex);
-        for (const auto& it : m_history) {
+        for (const auto& it : m_active) {
             if (it.uid == uid) {
                 found = it;
                 hasItem = true;
                 break;
+            }
+        }
+        if (!hasItem) {
+            for (const auto& it : m_archive) {
+                if (it.uid == uid) {
+                    found = it;
+                    hasItem = true;
+                    break;
+                }
             }
         }
     }
@@ -635,6 +664,10 @@ void NotificationManager::PushCustomNotification(const std::wstring& appName,
         IsWindowsDefenderNotification(appId, appName, title)) {
         return;
     }
+    if (AppConfig::Instance().taskbarDeviceConnectToast &&
+        IsUsbOrDeviceSystemNotification(appId, appName, title, body)) {
+        return;
+    }
 
     NotificationItem item;
     item.appId = appId;
@@ -645,14 +678,19 @@ void NotificationManager::PushCustomNotification(const std::wstring& appName,
     item.read = false;
 
     uint64_t uid = 0;
-    int maxHistory = std::clamp(AppConfig::Instance().notificationsMaxHistory, 20, 300);
+    int maxActive = std::clamp(AppConfig::Instance().notificationsMaxHistory, 20, 300);
+    constexpr size_t kMaxArchiveHistory = 100;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
         item.uid = m_nextUid++;
         uid = item.uid;
-        m_history.insert(m_history.begin(), std::move(item));
-        if (static_cast<int>(m_history.size()) > maxHistory) {
-            m_history.resize(static_cast<size_t>(maxHistory));
+        m_archive.insert(m_archive.begin(), item);
+        if (m_archive.size() > kMaxArchiveHistory) {
+            m_archive.resize(kMaxArchiveHistory);
+        }
+        m_active.insert(m_active.begin(), std::move(item));
+        if (static_cast<int>(m_active.size()) > maxActive) {
+            m_active.resize(static_cast<size_t>(maxActive));
         }
     }
 
@@ -661,33 +699,55 @@ void NotificationManager::PushCustomNotification(const std::wstring& appName,
     }
 }
 
+std::wstring NotificationManager::NormalizeGroupKey(const NotificationItem& item) {
+    std::wstring key = TrimWhitespace(item.appName);
+    if (key.empty()) key = TrimWhitespace(item.appId);
+    if (key.empty()) key = L"windows";
+    return ToLower(key);
+}
+
 std::vector<NotificationItem> NotificationManager::GetHistory() const {
+    return GetActiveNotifications();
+}
+
+std::vector<NotificationItem> NotificationManager::GetActiveNotifications() const {
     std::lock_guard<std::mutex> lk(m_mutex);
-    return m_history;
+    return m_active;
+}
+
+std::vector<NotificationItem> NotificationManager::GetArchiveHistory() const {
+    std::lock_guard<std::mutex> lk(m_mutex);
+    return m_archive;
 }
 
 int NotificationManager::GetUnreadCount() const {
     std::lock_guard<std::mutex> lk(m_mutex);
     int c = 0;
-    for (const auto& it : m_history) {
+    for (const auto& it : m_active) {
         if (!it.read) ++c;
     }
     return c;
 }
 
 void NotificationManager::MarkAllRead() {
+    bool changed = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        for (auto& it : m_history) it.read = true;
+        for (auto& it : m_active) {
+            if (!it.read) {
+                it.read = true;
+                changed = true;
+            }
+        }
     }
-    if (m_onHistoryChanged) m_onHistoryChanged();
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
 }
 
 void NotificationManager::MarkRead(uint64_t uid) {
     bool changed = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        for (auto& it : m_history) {
+        for (auto& it : m_active) {
             if (it.uid == uid && !it.read) {
                 it.read = true;
                 changed = true;
@@ -702,10 +762,26 @@ void NotificationManager::DismissItem(uint64_t uid) {
     bool changed = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        auto it = std::remove_if(m_history.begin(), m_history.end(),
+        auto it = std::remove_if(m_active.begin(), m_active.end(),
                                  [uid](const NotificationItem& n) { return n.uid == uid; });
-        if (it != m_history.end()) {
-            m_history.erase(it, m_history.end());
+        if (it != m_active.end()) {
+            m_active.erase(it, m_active.end());
+            changed = true;
+        }
+    }
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
+}
+
+void NotificationManager::DismissGroup(const std::wstring& groupKey) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = std::remove_if(m_active.begin(), m_active.end(),
+                                 [&groupKey](const NotificationItem& n) {
+                                     return NormalizeGroupKey(n) == groupKey;
+                                 });
+        if (it != m_active.end()) {
+            m_active.erase(it, m_active.end());
             changed = true;
         }
     }
@@ -713,11 +789,57 @@ void NotificationManager::DismissItem(uint64_t uid) {
 }
 
 void NotificationManager::ClearAll() {
+    bool changed = false;
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_history.clear();
+        if (!m_active.empty()) {
+            m_active.clear();
+            changed = true;
+        }
     }
-    if (m_onHistoryChanged) m_onHistoryChanged();
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
+}
+
+void NotificationManager::RemoveArchiveItem(uint64_t uid) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = std::remove_if(m_archive.begin(), m_archive.end(),
+                                 [uid](const NotificationItem& n) { return n.uid == uid; });
+        if (it != m_archive.end()) {
+            m_archive.erase(it, m_archive.end());
+            changed = true;
+        }
+    }
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
+}
+
+void NotificationManager::RemoveArchiveGroup(const std::wstring& groupKey) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        auto it = std::remove_if(m_archive.begin(), m_archive.end(),
+                                 [&groupKey](const NotificationItem& n) {
+                                     return NormalizeGroupKey(n) == groupKey;
+                                 });
+        if (it != m_archive.end()) {
+            m_archive.erase(it, m_archive.end());
+            changed = true;
+        }
+    }
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
+}
+
+void NotificationManager::ClearArchive() {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(m_mutex);
+        if (!m_archive.empty()) {
+            m_archive.clear();
+            changed = true;
+        }
+    }
+    if (changed && m_onHistoryChanged) m_onHistoryChanged();
 }
 
 bool NotificationManager::IsDoNotDisturb() const {
@@ -847,6 +969,65 @@ bool NotificationManager::IsWindowsDefenderNotification(const std::wstring& appI
 
     if (!appName.empty() && matchesName(ToLower(appName))) return true;
     if (!title.empty() && matchesName(ToLower(title))) return true;
+    return false;
+}
+
+bool NotificationManager::IsUsbOrDeviceSystemNotification(const std::wstring& appId,
+                                                          const std::wstring& appName,
+                                                          const std::wstring& title,
+                                                          const std::wstring& body) {
+    std::wstring lid = ToLower(appId);
+    if (!lid.empty()) {
+        if (lid.find(L"windows.systemtoast.autoplay") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.usb") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.devicesetup") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.hotplug") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.devicemetadata") != std::wstring::npos ||
+            lid.find(L"windows.systemtoast.bthquickpair") != std::wstring::npos ||
+            lid.find(L"microsoft.windows.shell.devicesetup") != std::wstring::npos) {
+            return true;
+        }
+    }
+
+    std::wstring lan = ToLower(appName);
+    bool isSystemSource = lid.empty() ||
+        lid.find(L"microsoft.explorer.notification") != std::wstring::npos ||
+        lid.find(L"explorer.exe") != std::wstring::npos ||
+        lid.find(L"rundll32") != std::wstring::npos ||
+        lid.find(L"stobject") != std::wstring::npos ||
+        lid.find(L"hotplug") != std::wstring::npos ||
+        lid.find(L"windows.systemtoast.") != std::wstring::npos ||
+        lan == L"windows" || lan == L"explorer" || lan == L"autoplay" ||
+        lan == L"otomatik kullan" || lan == L"system" || lan == L"sistem" ||
+        lan == L"system tray" || lan == L"sistem tepsisi";
+
+    if (!isSystemSource) return false;
+
+    std::wstring combined = ToLower(title + L" " + body);
+    static const wchar_t* kUsbNotifKeywords[] = {
+        L"autoplay",
+        L"otomatik kullan",
+        L"removable drive",
+        L"removable disk",
+        L"çıkarılabilir sürücü",
+        L"çıkarılabilir disk",
+        L"select to choose what happens with removable",
+        L"çıkarılabilir sürücülerle ne yapılacağını",
+        L"bu sürücüyle ne yapılacağını",
+        L"safe to remove hardware",
+        L"safely remove",
+        L"donanımı güvenle kaldır",
+        L"setting up a device",
+        L"we're setting up",
+        L"device is ready",
+        L"cihaz kuruluyor",
+        L"cihaz hazır",
+        L"aygıt kuruluyor",
+        L"aygıt hazır",
+    };
+    for (const wchar_t* kw : kUsbNotifKeywords) {
+        if (combined.find(kw) != std::wstring::npos) return true;
+    }
     return false;
 }
 

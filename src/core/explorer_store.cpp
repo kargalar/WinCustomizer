@@ -325,4 +325,83 @@ void FlushFolderSizeCache() {
     }
 }
 
+namespace {
+std::wstring NormalizeExtKey(const std::wstring& ext) {
+    std::wstring e = ext;
+    while (!e.empty() && iswspace(e.front())) e.erase(e.begin());
+    while (!e.empty() && iswspace(e.back())) e.pop_back();
+    if (e.empty()) return L"";
+    if (e[0] != L'.') e.insert(e.begin(), L'.');
+    std::transform(e.begin(), e.end(), e.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
+    return e;
+}
+
+std::wstring DefaultAppsIniPath() {
+    return AppConfig::GetConfigDir() + L"\\default_apps.ini";
+}
+
+std::mutex g_defaultAppMtx;
+std::unordered_map<std::wstring, DefaultAppAssociation> g_defaultAppCache;
+} // namespace
+
+DefaultAppAssociation GetDefaultApp(const std::wstring& ext) {
+    std::wstring key = NormalizeExtKey(ext);
+    if (key.empty()) return {};
+
+    std::lock_guard<std::mutex> lk(g_defaultAppMtx);
+    auto it = g_defaultAppCache.find(key);
+    if (it != g_defaultAppCache.end()) return it->second;
+
+    std::wstring ini = DefaultAppsIniPath();
+    std::wstring sec = L"Ext_" + key.substr(1);
+    DefaultAppAssociation out;
+    if (GetPrivateProfileIntW(sec.c_str(), L"Exists", 0, ini.c_str()) != 0) {
+        wchar_t buf[1024] = {};
+        GetPrivateProfileStringW(sec.c_str(), L"HandlerName", L"", buf, 1024, ini.c_str());
+        out.handlerName = buf;
+        buf[0] = L'\0';
+        GetPrivateProfileStringW(sec.c_str(), L"DisplayName", L"", buf, 1024, ini.c_str());
+        out.displayName = buf;
+        buf[0] = L'\0';
+        GetPrivateProfileStringW(sec.c_str(), L"ExePath", L"", buf, 1024, ini.c_str());
+        out.exePath = buf;
+        buf[0] = L'\0';
+        GetPrivateProfileStringW(sec.c_str(), L"IconPath", L"", buf, 1024, ini.c_str());
+        out.iconPath = buf;
+        out.iconIndex = GetPrivateProfileIntW(sec.c_str(), L"IconIndex", 0, ini.c_str());
+    }
+    g_defaultAppCache[key] = out;
+    return out;
+}
+
+void SetDefaultApp(const std::wstring& ext, const DefaultAppAssociation& assoc) {
+    std::wstring key = NormalizeExtKey(ext);
+    if (key.empty() || !assoc.IsValid()) return;
+
+    std::lock_guard<std::mutex> lk(g_defaultAppMtx);
+    std::wstring ini = DefaultAppsIniPath();
+    EnsureUtf16LeIni(ini);
+    std::wstring sec = L"Ext_" + key.substr(1);
+    WritePrivateProfileStringW(sec.c_str(), L"Exists", L"1", ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"HandlerName", assoc.handlerName.c_str(), ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"DisplayName", assoc.displayName.c_str(), ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"ExePath", assoc.exePath.c_str(), ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"IconPath", assoc.iconPath.c_str(), ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"IconIndex", std::to_wstring(assoc.iconIndex).c_str(), ini.c_str());
+    g_defaultAppCache[key] = assoc;
+}
+
+void ClearDefaultApp(const std::wstring& ext) {
+    std::wstring key = NormalizeExtKey(ext);
+    if (key.empty()) return;
+
+    std::lock_guard<std::mutex> lk(g_defaultAppMtx);
+    std::wstring ini = DefaultAppsIniPath();
+    std::wstring sec = L"Ext_" + key.substr(1);
+    WritePrivateProfileStringW(sec.c_str(), nullptr, nullptr, ini.c_str());
+    g_defaultAppCache[key] = {};
+}
+
 } // namespace ExplorerStore

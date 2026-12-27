@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "app_version.h"
 
 #ifndef APP_VERSION_MAJOR
 #define APP_VERSION_MAJOR 1
@@ -29,12 +30,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "WinCustomizer"
-            VALUE "FileDescription", "WinCustomizer - Windows 11 Customization Suite"
+            VALUE "CompanyName", "doors"
+            VALUE "FileDescription", "doors - Windows 11 Customization Suite"
             VALUE "FileVersion", APP_VERSION_STR
-            VALUE "InternalName", "WinCustomizer"
+            VALUE "InternalName", "doors"
             VALUE "OriginalFilename", "WinCustomizer.exe"
-            VALUE "ProductName", "WinCustomizer"
+            VALUE "ProductName", "doors"
             VALUE "ProductVersion", APP_VERSION_STR
         END
     END

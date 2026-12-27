@@ -273,7 +273,7 @@ std::pair<float, float> GetDesignHotspot(CursorRole role) {
 
 bool RenderCursorFrameBGRA(CursorRole role, int size, COLORREF fillColor, COLORREF outlineColor,
                            COLORREF accentColor, CursorStyle style, bool neonGlow,
-                           std::vector<uint8_t>& outStraightBGRA) {
+                           std::vector<uint8_t>& outStraightBGRA, float glyphScale = 1.0f) {
     auto* factory = D2DRenderer::Factory();
     auto* wic = GetWicFactory();
     if (!factory || !wic) return false;
@@ -308,7 +308,7 @@ bool RenderCursorFrameBGRA(CursorRole role, int size, COLORREF fillColor, COLORR
     ComPtr<ID2D1StrokeStyle> strokeStyle;
     factory->CreateStrokeStyle(ssProps, nullptr, 0, &strokeStyle);
 
-    float s = static_cast<float>(size) / 32.0f;
+    float s = (static_cast<float>(size) / 32.0f) * glyphScale;
     float outlineW = (style == CursorStyle::Rounded) ? 1.8f : 1.55f;
 
     rt->BeginDraw();
@@ -651,6 +651,43 @@ int MatchFilenameToRole(const std::wstring& lowerStem) {
     return -1;
 }
 
+bool ApplySystemCursorSize(int osSizePx, bool reloadCursors) {
+    DWORD val = static_cast<DWORD>(std::clamp(osSizePx, CursorThemeManager::kMinCursorSize, CursorThemeManager::kMaxCursorSize));
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0, nullptr, 0,
+                        KEY_SET_VALUE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
+        RegSetValueExW(hKey, L"CursorBaseSize", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        RegCloseKey(hKey);
+    }
+
+    // Keep Windows 10/11 Accessibility CursorSize in sync when present so Windows does not
+    // desync contextual cursors (IBeam, SizeAll, resize arrows) from Arrow.
+    HKEY hAcc = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", 0, KEY_SET_VALUE, &hAcc) == ERROR_SUCCESS) {
+        DWORD accSize = (val <= 32) ? 1u : static_cast<DWORD>(std::clamp<int>((static_cast<int>(val) - 32) / 16 + 1, 1, 15));
+        RegSetValueExW(hAcc, L"CursorSize", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&accSize), sizeof(accSize));
+        RegCloseKey(hAcc);
+    }
+
+    constexpr UINT kSpiSetCursorSize = 0x2029;
+    bool sizeOk = SystemParametersInfoW(kSpiSetCursorSize, 0,
+                                        reinterpret_cast<PVOID>(static_cast<uintptr_t>(val)),
+                                        SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+    bool reloadOk = true;
+    if (reloadCursors) {
+        // Always reload all 15 system cursor roles so contextual cursors (IBeam, SizeAll, etc.)
+        // pick up the updated size and .cur frames instead of staying cached at the old size.
+        reloadOk = SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr,
+                                         SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+        if (val < 32) {
+            SystemParametersInfoW(kSpiSetCursorSize, 0,
+                                  reinterpret_cast<PVOID>(static_cast<uintptr_t>(val)),
+                                  SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+        }
+    }
+    return sizeOk || reloadOk;
+}
+
 } // namespace
 
 CursorThemeManager& CursorThemeManager::Instance() {
@@ -704,14 +741,18 @@ std::wstring CursorThemeManager::GetCursorsRootDir() {
 
 bool CursorThemeManager::WriteMultiSizeCurFile(const std::wstring& filePath, CursorRole role,
                                                COLORREF fillColor, COLORREF outlineColor,
-                                               COLORREF accentColor, CursorStyle style, bool neonGlow) {
-    static constexpr int kSizes[3] = {32, 48, 64};
+                                               COLORREF accentColor, CursorStyle style, bool neonGlow,
+                                               float glyphScale) {
+    // Match Windows native aero_*.cur frame set (largest-first: 128, 96, 64, 48, 32)
+    // so every CursorBaseSize (32..128px) and High-DPI scale finds a crisp native frame.
+    static constexpr int kSizes[] = {128, 96, 64, 48, 32};
+    static constexpr size_t kSizeCount = std::size(kSizes);
     std::vector<std::vector<uint8_t>> payloads;
-    payloads.reserve(3);
+    payloads.reserve(kSizeCount);
 
     for (int sz : kSizes) {
         std::vector<uint8_t> bgra;
-        if (!RenderCursorFrameBGRA(role, sz, fillColor, outlineColor, accentColor, style, neonGlow, bgra)) {
+        if (!RenderCursorFrameBGRA(role, sz, fillColor, outlineColor, accentColor, style, neonGlow, bgra, glyphScale)) {
             return false;
         }
         payloads.push_back(BuildDibFramePayload(sz, bgra));
@@ -722,13 +763,13 @@ bool CursorThemeManager::WriteMultiSizeCurFile(const std::wstring& filePath, Cur
     CurDirHeader hdr{};
     hdr.idReserved = 0;
     hdr.idType = 2; // 2 = .CUR
-    hdr.idCount = 3;
+    hdr.idCount = static_cast<uint16_t>(kSizeCount);
 
-    uint32_t offset = static_cast<uint32_t>(sizeof(CurDirHeader) + sizeof(CurDirEntry) * 3);
-    CurDirEntry entries[3]{};
-    for (int i = 0; i < 3; ++i) {
+    uint32_t offset = static_cast<uint32_t>(sizeof(CurDirHeader) + sizeof(CurDirEntry) * kSizeCount);
+    CurDirEntry entries[kSizeCount]{};
+    for (size_t i = 0; i < kSizeCount; ++i) {
         int sz = kSizes[i];
-        float scale = static_cast<float>(sz) / 32.0f;
+        float scale = (static_cast<float>(sz) / 32.0f) * glyphScale;
         entries[i].bWidth = static_cast<uint8_t>(sz);
         entries[i].bHeight = static_cast<uint8_t>(sz);
         entries[i].bColorCount = 0;
@@ -744,28 +785,90 @@ bool CursorThemeManager::WriteMultiSizeCurFile(const std::wstring& filePath, Cur
     if (!out.is_open()) return false;
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     out.write(reinterpret_cast<const char*>(entries), sizeof(entries));
-    for (int i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < kSizeCount; ++i) {
         out.write(reinterpret_cast<const char*>(payloads[i].data()), static_cast<std::streamsize>(payloads[i].size()));
     }
     return out.good();
 }
 
 bool CursorThemeManager::GenerateThemeFiles(const std::wstring& outDir, COLORREF fillColor, COLORREF outlineColor,
-                                            COLORREF accentColor, CursorStyle style, bool neonGlow) {
+                                            COLORREF accentColor, CursorStyle style, bool neonGlow,
+                                            float glyphScale) {
     EnsureDirRecursive(outDir);
     for (int i = 0; i < static_cast<int>(CursorRole::Count); ++i) {
         CursorRole role = static_cast<CursorRole>(i);
         std::wstring filePath = outDir + L"\\" + kRoleInfos[i].regName + L".cur";
-        if (!WriteMultiSizeCurFile(filePath, role, fillColor, outlineColor, accentColor, style, neonGlow)) {
+        if (!WriteMultiSizeCurFile(filePath, role, fillColor, outlineColor, accentColor, style, neonGlow, glyphScale)) {
             return false;
         }
     }
     return true;
 }
 
+bool CursorThemeManager::IsGeneratedThemeActive(std::wstring* outThemeId) const {
+    const std::wstring& cfgId = AppConfig::Instance().cursorThemeId;
+    if (cfgId == L"custom") {
+        if (outThemeId) *outThemeId = cfgId;
+        return true;
+    }
+    for (const auto& t : m_builtInThemes) {
+        if (!t.isWindowsDefault && t.id == cfgId) {
+            if (outThemeId) *outThemeId = t.id;
+            return true;
+        }
+    }
+    // Fallback: inspect active registry scheme name in case config.ini was out of sync
+    std::wstring activeScheme = GetActiveSchemeName();
+    if (activeScheme == L"doors: Custom") {
+        if (outThemeId) *outThemeId = L"custom";
+        return true;
+    }
+    for (const auto& t : m_builtInThemes) {
+        if (!t.isWindowsDefault && activeScheme == (std::wstring(L"doors: ") + t.nameEn)) {
+            if (outThemeId) *outThemeId = t.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CursorThemeManager::RegenerateActiveGeneratedTheme(int targetSizePx) {
+    std::wstring themeId;
+    if (!IsGeneratedThemeActive(&themeId)) return false;
+
+    float glyphScale = (targetSizePx < 32) ? (static_cast<float>(targetSizePx) / 32.0f) : 1.0f;
+    const auto& cfg = AppConfig::Instance();
+
+    if (themeId == L"custom") {
+        std::wstring dir = GetCursorsRootDir() + L"\\custom";
+        return GenerateThemeFiles(dir, cfg.cursorCustomFill, cfg.cursorCustomOutline,
+                                  cfg.accentColor, static_cast<CursorStyle>(cfg.cursorStyle),
+                                  false, glyphScale);
+    }
+
+    for (const auto& t : m_builtInThemes) {
+        if (!t.isWindowsDefault && t.id == themeId) {
+            COLORREF fill = t.fillColor;
+            COLORREF outline = t.outlineColor;
+            COLORREF accent = t.accentColor;
+            if (t.useAppAccent) {
+                fill = cfg.accentColor;
+                accent = fill;
+                int lum = (GetRValue(fill) * 299 + GetGValue(fill) * 587 + GetBValue(fill) * 114) / 1000;
+                outline = (lum > 175) ? RGB(18, 18, 22) : RGB(255, 255, 255);
+            }
+            std::wstring dir = GetCursorsRootDir() + L"\\builtin\\" + t.id;
+            return GenerateThemeFiles(dir, fill, outline, accent, t.style, t.neonGlow, glyphScale);
+        }
+    }
+    return false;
+}
+
 bool CursorThemeManager::ApplyRolePathsToRegistry(
     const std::array<std::wstring, static_cast<size_t>(CursorRole::Count)>& paths,
-    const std::wstring& schemeName, DWORD schemeSource) {
+    const std::wstring& schemeName, DWORD schemeSource, bool bakedSub32) {
+    int curSize = GetCursorBaseSize();
+
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0, nullptr, 0,
                         KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
@@ -787,12 +890,15 @@ bool CursorThemeManager::ApplyRolePathsToRegistry(
     }
     RegCloseKey(hKey);
 
-    return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+    // When a sub-32px size is baked directly into generated .cur files, keep Windows
+    // CursorBaseSize at 32px so Windows and apps never clamp or desync contextual cursors.
+    int osSize = (bakedSub32 && curSize < 32) ? 32 : curSize;
+    return ApplySystemCursorSize(osSize, true);
 }
 
 bool CursorThemeManager::ApplyWindowsDefault() {
     std::array<std::wstring, static_cast<size_t>(CursorRole::Count)> emptyPaths{};
-    bool ok = ApplyRolePathsToRegistry(emptyPaths, L"", 0);
+    bool ok = ApplyRolePathsToRegistry(emptyPaths, L"", 0, false);
     if (ok) {
         auto& cfg = AppConfig::Instance();
         cfg.cursorThemeId = L"windows_default";
@@ -821,8 +927,12 @@ bool CursorThemeManager::ApplyBuiltInTheme(const std::wstring& themeId) {
         outline = (lum > 175) ? RGB(18, 18, 22) : RGB(255, 255, 255);
     }
 
+    int curSize = GetCursorBaseSize();
+    bool bakeSub32 = (curSize < 32);
+    float glyphScale = bakeSub32 ? (static_cast<float>(curSize) / 32.0f) : 1.0f;
+
     std::wstring dir = GetCursorsRootDir() + L"\\builtin\\" + found->id;
-    if (!GenerateThemeFiles(dir, fill, outline, accent, found->style, found->neonGlow)) {
+    if (!GenerateThemeFiles(dir, fill, outline, accent, found->style, found->neonGlow, glyphScale)) {
         return false;
     }
 
@@ -831,20 +941,25 @@ bool CursorThemeManager::ApplyBuiltInTheme(const std::wstring& themeId) {
         paths[i] = dir + L"\\" + kRoleInfos[i].regName + L".cur";
     }
 
-    std::wstring schemeTitle = std::wstring(L"WinCustomizer: ") + found->nameEn;
-    bool ok = ApplyRolePathsToRegistry(paths, schemeTitle, 1);
+    std::wstring schemeTitle = std::wstring(L"doors: ") + found->nameEn;
+    bool ok = ApplyRolePathsToRegistry(paths, schemeTitle, 1, bakeSub32);
     if (ok) {
         auto& cfg = AppConfig::Instance();
         cfg.cursorThemeId = found->id;
+        cfg.cursorSizePx = curSize;
         cfg.Save();
     }
     return ok;
 }
 
 bool CursorThemeManager::ApplyCustomTheme(COLORREF fillColor, COLORREF outlineColor, CursorStyle style) {
+    int curSize = GetCursorBaseSize();
+    bool bakeSub32 = (curSize < 32);
+    float glyphScale = bakeSub32 ? (static_cast<float>(curSize) / 32.0f) : 1.0f;
+
     std::wstring dir = GetCursorsRootDir() + L"\\custom";
     COLORREF accent = AppConfig::Instance().accentColor;
-    if (!GenerateThemeFiles(dir, fillColor, outlineColor, accent, style, false)) {
+    if (!GenerateThemeFiles(dir, fillColor, outlineColor, accent, style, false, glyphScale)) {
         return false;
     }
 
@@ -853,13 +968,14 @@ bool CursorThemeManager::ApplyCustomTheme(COLORREF fillColor, COLORREF outlineCo
         paths[i] = dir + L"\\" + kRoleInfos[i].regName + L".cur";
     }
 
-    bool ok = ApplyRolePathsToRegistry(paths, L"WinCustomizer: Custom", 1);
+    bool ok = ApplyRolePathsToRegistry(paths, L"doors: Custom", 1, bakeSub32);
     if (ok) {
         auto& cfg = AppConfig::Instance();
         cfg.cursorThemeId = L"custom";
         cfg.cursorCustomFill = fillColor;
         cfg.cursorCustomOutline = outlineColor;
         cfg.cursorStyle = static_cast<int>(style);
+        cfg.cursorSizePx = curSize;
         cfg.Save();
     }
     return ok;
@@ -1117,7 +1233,7 @@ bool CursorThemeManager::ApplyImportedPack(const std::wstring& packId) {
         }
     }
 
-    bool ok = ApplyRolePathsToRegistry(paths, std::wstring(L"WinCustomizer: ") + nameBuf, 1);
+    bool ok = ApplyRolePathsToRegistry(paths, std::wstring(L"doors: ") + nameBuf, 1);
     if (ok) {
         auto& cfg = AppConfig::Instance();
         cfg.cursorThemeId = L"pack:" + packId;
@@ -1153,7 +1269,10 @@ bool CursorThemeManager::ApplySingleRole(CursorRole role, const std::wstring& fi
                    static_cast<DWORD>((filePath.size() + 1) * sizeof(wchar_t)));
     RegCloseKey(hKey);
 
-    return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+    int curSize = GetCursorBaseSize();
+    bool bakedSub32 = (curSize < 32) && IsGeneratedThemeActive();
+    int osSize = bakedSub32 ? 32 : curSize;
+    return ApplySystemCursorSize(osSize, true);
 }
 
 bool CursorThemeManager::ResetSingleRole(CursorRole role) {
@@ -1168,19 +1287,32 @@ int CursorThemeManager::GetCursorBaseSize() const {
         RegQueryValueExW(hKey, L"CursorBaseSize", nullptr, nullptr, reinterpret_cast<BYTE*>(&val), &sz);
         RegCloseKey(hKey);
     }
-    return std::clamp<int>(static_cast<int>(val), 32, 128);
+    int regSize = std::clamp<int>(static_cast<int>(val), kMinCursorSize, kMaxCursorSize);
+    int cfgSize = AppConfig::Instance().cursorSizePx;
+    if (regSize == 32 && cfgSize >= kMinCursorSize && cfgSize < 32 && IsGeneratedThemeActive()) {
+        return cfgSize;
+    }
+    return regSize;
 }
 
 bool CursorThemeManager::SetCursorBaseSize(int sizePx) {
-    DWORD val = static_cast<DWORD>(std::clamp(sizePx, 32, 128));
-    HKEY hKey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0, nullptr, 0,
-                        KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
-        return false;
+    int val = std::clamp(sizePx, kMinCursorSize, kMaxCursorSize);
+    auto& cfg = AppConfig::Instance();
+    cfg.cursorSizePx = val;
+    cfg.Save();
+
+    if (IsGeneratedThemeActive()) {
+        // Regenerate all 15 .cur files: for sizes < 32px, bake the exact scale into
+        // standard 32..128px frames and keep OS CursorBaseSize = 32px so every role
+        // (Arrow, IBeam, SizeAll, resize, Hand, etc.) renders at the exact chosen size
+        // without Windows clamping contextual cursors back to 32px.
+        if (RegenerateActiveGeneratedTheme(val)) {
+            int osSize = (val < 32) ? 32 : val;
+            return ApplySystemCursorSize(osSize, true);
+        }
     }
-    RegSetValueExW(hKey, L"CursorBaseSize", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&val), sizeof(val));
-    RegCloseKey(hKey);
-    return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+
+    return ApplySystemCursorSize(val, true);
 }
 
 bool CursorThemeManager::GetCursorShadow() const {

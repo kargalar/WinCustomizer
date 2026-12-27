@@ -72,6 +72,7 @@ struct FileMenuExtras {
     std::function<void()> onToggleViewMode;
     std::function<void()> onConfigureColumns;
     std::function<void(const std::wstring&)> onNewFolder;
+    std::function<void(const std::wstring&)> onRename;
 };
 
 class DarkContextMenu {

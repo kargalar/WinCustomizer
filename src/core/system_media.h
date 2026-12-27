@@ -7,6 +7,7 @@
 constexpr UINT WM_APP_VOLUME_CHANGED       = WM_APP + 130;
 constexpr UINT WM_APP_AUDIO_DEVICE_CHANGED = WM_APP + 131;
 constexpr UINT WM_APP_BRIGHTNESS_CHANGED   = WM_APP + 132;
+constexpr UINT WM_APP_MEDIA_CHANGED        = WM_APP + 133;
 
 namespace SystemMedia {
 
@@ -16,6 +17,7 @@ struct ActiveMediaInfo {
     std::wstring title;
     std::wstring artist;
     std::wstring sourceApp;
+    std::wstring sourceExePath;
     std::vector<uint8_t> thumbnailBytes;
     uint64_t thumbnailVersion = 0;
 };
@@ -80,6 +82,8 @@ void StartBrightnessMonitor(HWND hostHwnd);
 void RefreshBrightnessAsync();
 
 // Media Transport & Now Playing detection
+void StartMediaMonitor(HWND hostHwnd);
+void NotifyPlayPauseRequested();
 void MediaPlayPause();
 void MediaNextTrack();
 void MediaPrevTrack();

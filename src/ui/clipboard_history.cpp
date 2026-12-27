@@ -417,6 +417,7 @@ bool ClipboardHistory::MatchesMouseShortcut(WPARAM wParam, const MSLLHOOKSTRUCT&
 
 void ClipboardHistory::OnClipboardUpdate() {
     if (!AppConfig::Instance().clipboardEnabled) return;
+    if (m_suppressCount.load() > 0) return;
     DWORD seq = GetClipboardSequenceNumber();
     if (m_lastSelfSeq != 0 && seq == m_lastSelfSeq) {
         return;

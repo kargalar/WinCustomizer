@@ -164,7 +164,7 @@ struct AppConfig {
 
     // Media Flyout, Monitor Switcher, Shortcuts, Screen Text Capture (OCR)
     bool mediaFlyoutEnabled     = true;
-    int  volumeStep             = 5;  // 1..50 (% step for taskbar & shortcuts)
+    int  volumeStep             = 10; // 1..50 (% step for taskbar & shortcuts)
     int  brightnessStep         = 10; // 1..50 (% step for taskbar & shortcuts)
     bool monitorSwitcherEnabled = true;
     bool shortcutsEnabled       = true;
@@ -174,6 +174,16 @@ struct AppConfig {
     std::wstring textCaptureShortcut = L"Alt+Q";
     std::wstring textTranslateShortcut = L"Alt+T";
     std::wstring textTranslateTargetLang = L"tr";
+
+    // Inline Selected-Text Translator
+    bool translatorEnabled          = true;
+    std::wstring translatorShortcut = L"Ctrl+Alt+T";
+    int  translatorMode             = 0; // 0=Pair (A<->B), 1=All Foreign->A & A->B, 2=Any->A
+    std::wstring translatorPrimaryLang   = L"tr";
+    std::wstring translatorSecondaryLang = L"en";
+    bool translatorReplaceSelection = true;
+    bool translatorRestoreClipboard = true;
+    bool translatorShowToast        = true;
 
     // Custom Clipboard History (configurable shortcut, default Win+V)
     bool clipboardEnabled       = true;
@@ -346,6 +356,7 @@ struct AppConfig {
     COLORREF cursorCustomFill    = RGB(24, 24, 28);
     COLORREF cursorCustomOutline = RGB(255, 255, 255);
     int  cursorStyle             = 0; // 0=Modern, 1=Classic, 2=Sharp, 3=Rounded
+    int  cursorSizePx            = 0; // 0=system default, otherwise 16..128
 
     std::wstring lastExplorerPath;
 

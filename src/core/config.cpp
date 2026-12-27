@@ -170,7 +170,7 @@ void AppConfig::Load() {
     }
 
     mediaFlyoutEnabled     = ReadBool(L"MediaFlyout", L"Enabled", true, path);
-    volumeStep             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"MediaFlyout", L"VolumeStep", 5, path.c_str())), 1, 50);
+    volumeStep             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"MediaFlyout", L"VolumeStep", 10, path.c_str())), 1, 50);
     brightnessStep         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"MediaFlyout", L"BrightnessStep", 10, path.c_str())), 1, 50);
     monitorSwitcherEnabled = ReadBool(L"MonitorSwitcher", L"Enabled", true, path);
     shortcutsEnabled       = ReadBool(L"Shortcuts", L"Enabled", true, path);
@@ -189,6 +189,23 @@ void AppConfig::Load() {
         wchar_t trLangBuf[32] = {};
         GetPrivateProfileStringW(L"TextCapture", L"TranslateTargetLang", L"tr", trLangBuf, 32, path.c_str());
         textTranslateTargetLang = trLangBuf[0] ? trLangBuf : L"tr";
+    }
+
+    translatorEnabled          = ReadBool(L"Translator", L"Enabled", true, path);
+    translatorMode             = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Translator", L"Mode", 0, path.c_str())), 0, 2);
+    translatorReplaceSelection = ReadBool(L"Translator", L"ReplaceSelection", true, path);
+    translatorRestoreClipboard = ReadBool(L"Translator", L"RestoreClipboard", true, path);
+    translatorShowToast        = ReadBool(L"Translator", L"ShowToast", true, path);
+    {
+        wchar_t scBuf[128] = {};
+        GetPrivateProfileStringW(L"Translator", L"Shortcut", L"Ctrl+Alt+T", scBuf, 128, path.c_str());
+        translatorShortcut = scBuf;
+        wchar_t pBuf[32] = {};
+        GetPrivateProfileStringW(L"Translator", L"PrimaryLang", L"tr", pBuf, 32, path.c_str());
+        translatorPrimaryLang = pBuf[0] ? pBuf : L"tr";
+        wchar_t sBuf[32] = {};
+        GetPrivateProfileStringW(L"Translator", L"SecondaryLang", L"en", sBuf, 32, path.c_str());
+        translatorSecondaryLang = sBuf[0] ? sBuf : L"en";
     }
 
     clipboardEnabled       = ReadBool(L"Clipboard", L"Enabled", true, path);
@@ -538,6 +555,8 @@ void AppConfig::Load() {
         cursorCustomFill    = static_cast<COLORREF>(GetPrivateProfileIntW(L"Cursors", L"CustomFill", RGB(24, 24, 28), path.c_str()));
         cursorCustomOutline = static_cast<COLORREF>(GetPrivateProfileIntW(L"Cursors", L"CustomOutline", RGB(255, 255, 255), path.c_str()));
         cursorStyle         = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"Cursors", L"Style", 0, path.c_str())), 0, 3);
+        int rawCurSz        = static_cast<int>(GetPrivateProfileIntW(L"Cursors", L"SizePx", 0, path.c_str()));
+        cursorSizePx        = (rawCurSz >= 16 && rawCurSz <= 128) ? rawCurSz : 0;
     }
 
     wchar_t buf[MAX_PATH] = {};
@@ -669,6 +688,15 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"TextCapture", L"Shortcut", textCaptureShortcut.c_str(), path.c_str());
     WritePrivateProfileStringW(L"TextCapture", L"TranslateShortcut", textTranslateShortcut.c_str(), path.c_str());
     WritePrivateProfileStringW(L"TextCapture", L"TranslateTargetLang", textTranslateTargetLang.c_str(), path.c_str());
+
+    WriteBool(L"Translator", L"Enabled", translatorEnabled, path);
+    WritePrivateProfileStringW(L"Translator", L"Shortcut", translatorShortcut.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Translator", L"Mode", std::to_wstring(translatorMode).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Translator", L"PrimaryLang", translatorPrimaryLang.c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Translator", L"SecondaryLang", translatorSecondaryLang.c_str(), path.c_str());
+    WriteBool(L"Translator", L"ReplaceSelection", translatorReplaceSelection, path);
+    WriteBool(L"Translator", L"RestoreClipboard", translatorRestoreClipboard, path);
+    WriteBool(L"Translator", L"ShowToast", translatorShowToast, path);
 
     WriteBool(L"Clipboard", L"Enabled", clipboardEnabled, path);
     WriteBool(L"Clipboard", L"InterceptWinV", !clipboardShortcut.empty(), path);
@@ -867,6 +895,7 @@ void AppConfig::Save() const {
     WritePrivateProfileStringW(L"Cursors", L"CustomFill", std::to_wstring(static_cast<unsigned long>(cursorCustomFill)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Cursors", L"CustomOutline", std::to_wstring(static_cast<unsigned long>(cursorCustomOutline)).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Cursors", L"Style", std::to_wstring(cursorStyle).c_str(), path.c_str());
+    WritePrivateProfileStringW(L"Cursors", L"SizePx", std::to_wstring(cursorSizePx).c_str(), path.c_str());
     WritePrivateProfileStringW(L"Explorer", L"LastPath", lastExplorerPath.c_str(), path.c_str());
 }
 

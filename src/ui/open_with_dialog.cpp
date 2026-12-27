@@ -1,10 +1,12 @@
 #include "ui/open_with_dialog.h"
+#include "core/explorer_store.h"
 #include "core/i18n.h"
 #include "core/theme.h"
 #include "core/ui_tooltip.h"
 #include "core/win_utils.h"
 #include "modules/open_with_interceptor.h"
 #include "ui/file_dialog.h"
+#include "ui/file_explorer.h"
 #include "ui/input_dialog.h"
 
 #include <algorithm>
@@ -254,7 +256,37 @@ void OpenWithDialog::Show(const std::wstring& filePath, POINT* nearScreenPt) {
     m_fileName = WinUtils::GetFileName(filePath);
     if (m_fileName.empty()) m_fileName = filePath;
     m_fileExt = ExtractFileExt(filePath);
-    m_fileIconBitmap = m_d2d.CreateBitmapFromShellPath(m_filePath);
+    m_fileIconBitmap.Reset();
+    if (!m_fileExt.empty()) {
+        DefaultAppAssociation saved = ExplorerStore::GetDefaultApp(m_fileExt);
+        if (saved.IsValid()) {
+            if (!saved.iconPath.empty()) {
+                std::wstring pathClean = saved.iconPath;
+                if (pathClean[0] == L'@') {
+                    wchar_t resolved[MAX_PATH * 2] = {};
+                    if (SUCCEEDED(SHLoadIndirectString(pathClean.c_str(), resolved, MAX_PATH * 2, nullptr)) && resolved[0]) {
+                        pathClean = resolved;
+                    }
+                }
+                std::wstring low = ToLowerStr(pathClean);
+                if (low.size() >= 4 &&
+                    (low.rfind(L".png") == low.size() - 4 || low.rfind(L".jpg") == low.size() - 4 ||
+                     low.rfind(L".bmp") == low.size() - 4 || low.rfind(L".ico") == low.size() - 4)) {
+                    m_fileIconBitmap = m_d2d.CreateBitmapFromFile(pathClean);
+                }
+                if (!m_fileIconBitmap) {
+                    m_fileIconBitmap = m_d2d.CreateBitmapFromIconSpec(pathClean + L"," + std::to_wstring(saved.iconIndex));
+                }
+            }
+            if (!m_fileIconBitmap && !saved.exePath.empty() &&
+                GetFileAttributesW(saved.exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                m_fileIconBitmap = m_d2d.CreateBitmapFromShellPath(saved.exePath);
+            }
+        }
+    }
+    if (!m_fileIconBitmap) {
+        m_fileIconBitmap = m_d2d.CreateBitmapFromShellPath(m_filePath);
+    }
 
     m_searchQuery.clear();
     if (m_searchEdit) SetWindowTextW(m_searchEdit, L"");
@@ -357,7 +389,8 @@ void OpenWithDialog::LoadHandlersForFile() {
         // Skip OpenWith.exe itself or WinCustomizer if present
         std::wstring nameLow = ToLowerStr(name);
         if (nameLow.find(L"openwith.exe") != std::wstring::npos ||
-            nameLow.find(L"wincustomizer.exe") != std::wstring::npos) {
+            nameLow.find(L"wincustomizer.exe") != std::wstring::npos ||
+            nameLow.find(L"doors.exe") != std::wstring::npos) {
             return;
         }
 
@@ -446,6 +479,50 @@ void OpenWithDialog::LoadHandlersForFile() {
         entry.isCustom = true;
         entry.searchKey = FoldSearch(entry.displayName + L" " + entry.subtitle + L" " + entry.exePath);
         m_apps.push_back(std::move(entry));
+    }
+
+    // 4. Highlight & promote WinCustomizer saved default for this extension (if any)
+    if (!m_fileExt.empty()) {
+        DefaultAppAssociation saved = ExplorerStore::GetDefaultApp(m_fileExt);
+        if (saved.IsValid()) {
+            int matchIdx = -1;
+            if (!saved.handlerName.empty()) {
+                for (int i = 0; i < static_cast<int>(m_apps.size()); ++i) {
+                    if (_wcsicmp(m_apps[i].exePath.c_str(), saved.handlerName.c_str()) == 0) {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (matchIdx < 0 && !saved.displayName.empty()) {
+                for (int i = 0; i < static_cast<int>(m_apps.size()); ++i) {
+                    if (_wcsicmp(m_apps[i].displayName.c_str(), saved.displayName.c_str()) == 0) {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (matchIdx >= 0) {
+                AppEntry def = std::move(m_apps[matchIdx]);
+                m_apps.erase(m_apps.begin() + matchIdx);
+                def.isRecommended = true;
+                def.isCurrentDefault = true;
+                m_apps.insert(m_apps.begin(), std::move(def));
+            } else if (!saved.exePath.empty() && GetFileAttributesW(saved.exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                AppEntry entry;
+                entry.displayName = !saved.displayName.empty() ? saved.displayName : FriendlyAppNameFromExe(saved.exePath);
+                entry.subtitle = WinUtils::GetFileName(saved.exePath);
+                entry.exePath = saved.exePath;
+                entry.iconPath = saved.exePath;
+                entry.iconIndex = 0;
+                entry.isRecommended = true;
+                entry.isCustom = true;
+                entry.isCurrentDefault = true;
+                entry.searchKey = FoldSearch(entry.displayName + L" " + entry.subtitle + L" " + entry.exePath);
+                m_apps.insert(m_apps.begin(), std::move(entry));
+            }
+        }
     }
 
     if (!m_apps.empty()) {
@@ -718,11 +795,22 @@ void OpenWithDialog::Paint() {
             }
 
             // App name & subtitle
+            float textRight = cardR.right - 12.0f;
+            if (app.isCurrentDefault) {
+                D2D1_RECT_F badgeR = D2D1::RectF(cardR.right - 82.0f, cardR.top + 14.0f,
+                                                 cardR.right - 10.0f, cardR.top + 36.0f);
+                m_d2d.FillRoundRect(badgeR, 6.0f, Theme::AccentSoft);
+                m_d2d.StrokeRoundRect(badgeR, 6.0f, Theme::BorderAccent, 1.0f);
+                m_d2d.DrawTextStr(Loc(L"Default", L"Varsayılan"), badgeR,
+                                  m_d2d.FontSmall(), Theme::AccentHover,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER);
+                textRight = badgeR.left - 8.0f;
+            }
             m_d2d.DrawTextStr(app.displayName,
-                              D2D1::RectF(cardR.left + 52.0f, cardR.top + 7.0f, cardR.right - 12.0f, cardR.top + 27.0f),
+                              D2D1::RectF(cardR.left + 52.0f, cardR.top + 7.0f, textRight, cardR.top + 27.0f),
                               m_d2d.FontBody(), Theme::TextPrimary);
             m_d2d.DrawTextStr(app.subtitle,
-                              D2D1::RectF(cardR.left + 52.0f, cardR.top + 27.0f, cardR.right - 12.0f, cardR.top + 44.0f),
+                              D2D1::RectF(cardR.left + 52.0f, cardR.top + 27.0f, textRight, cardR.top + 44.0f),
                               m_d2d.FontSmall(), Theme::TextMuted);
         }
     }
@@ -814,6 +902,20 @@ void OpenWithDialog::LaunchSelected(bool makeDefault) {
 
     Hide();
 
+    if (makeDefault && !fileExt.empty()) {
+        // Persist in WinCustomizer Explorer store so WinCustomizer always opens this extension with the chosen app
+        DefaultAppAssociation assoc;
+        assoc.handlerName = selected.exePath;
+        assoc.displayName = selected.displayName;
+        assoc.iconPath = selected.iconPath;
+        assoc.iconIndex = selected.iconIndex;
+        if (!selected.exePath.empty() && GetFileAttributesW(selected.exePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            assoc.exePath = selected.exePath;
+        }
+        ExplorerStore::SetDefaultApp(fileExt, assoc);
+        CustomFileExplorer::Instance().InvalidateFileIcons();
+    }
+
     bool launched = false;
     if (selected.handler) {
         PIDLIST_ABSOLUTE pidl = nullptr;
@@ -825,7 +927,9 @@ void OpenWithDialog::LaunchSelected(bool makeDefault) {
                 if (SUCCEEDED(parentFolder->GetUIObjectOf(nullptr, 1, &childPidl, IID_IDataObject,
                                                           nullptr, reinterpret_cast<void**>(&dataObj))) && dataObj) {
                     if (makeDefault) {
-                        selected.handler->MakeDefault(nullptr);
+                        // Best-effort Windows system default assignment (works where Windows allows it)
+                        const wchar_t* desc = selected.displayName.empty() ? nullptr : selected.displayName.c_str();
+                        selected.handler->MakeDefault(desc);
                     }
                     if (SUCCEEDED(selected.handler->Invoke(dataObj))) {
                         launched = true;
@@ -841,6 +945,7 @@ void OpenWithDialog::LaunchSelected(bool makeDefault) {
     if (!launched && !selected.exePath.empty()) {
         if (makeDefault) {
             RegisterCustomExeForOpenWith(selected.exePath, fileExt);
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
         }
         launched = LaunchExeWithFile(selected.exePath, filePath);
     }

@@ -1,7 +1,27 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(WINCUSTOMIZER_VERSION "1.0.4" CACHE STRING "Application semantic version (major.minor.patch)")
-project(WinCustomizer VERSION ${WINCUSTOMIZER_VERSION} LANGUAGES CXX)
+set(WINCUSTOMIZER_VERSION "" CACHE STRING "Optional version override (major.minor.patch); defaults to VERSION file")
+option(WINCUSTOMIZER_AUTO_BUMP "Automatically increment patch version in VERSION file after each build" ON)
+
+set(WINCUSTOMIZER_VERSION_FILE "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WINCUSTOMIZER_VERSION_FILE}")
+
+if(WINCUSTOMIZER_VERSION STREQUAL "")
+    file(STRINGS "${WINCUSTOMIZER_VERSION_FILE}" _ver_lines LIMIT_COUNT 1)
+    list(GET _ver_lines 0 _resolved_version)
+    string(STRIP "${_resolved_version}" _resolved_version)
+else()
+    set(_resolved_version "${WINCUSTOMIZER_VERSION}")
+endif()
+
+project(WinCustomizer VERSION ${_resolved_version} LANGUAGES CXX)
+
+set(WINCUSTOMIZER_VERSION_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/app_version.h")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/app_version.h.in"
+    "${WINCUSTOMIZER_VERSION_HEADER}"
+    @ONLY
+)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +30,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_executable(WinCustomizer WIN32
     src/main.cpp
     src/core/config.cpp
+    src/core/logger.cpp
     src/core/updater.cpp
     src/core/context_menu_config.cpp
     src/core/shell_extensions.cpp
@@ -29,6 +50,7 @@ add_executable(WinCustomizer WIN32
     src/modules/open_with_interceptor.cpp
     src/modules/shortcut_manager.cpp
     src/modules/text_capture.cpp
+    src/modules/text_translator.cpp
     src/modules/notification_manager.cpp
     src/modules/holiday_service.cpp
     src/modules/weather_service.cpp
@@ -65,11 +87,12 @@ add_executable(WinCustomizer WIN32
 )
 
 set_source_files_properties(resources/app.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico"
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest;${CMAKE_CURRENT_SOURCE_DIR}/resources/app.ico;${WINCUSTOMIZER_VERSION_HEADER}"
 )
 
 target_include_directories(WinCustomizer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 
 target_compile_definitions(WinCustomizer PRIVATE
@@ -78,11 +101,6 @@ target_compile_definitions(WinCustomizer PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _WIN32_WINNT=0x0A00
-    APP_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-    APP_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-    APP_VERSION_PATCH=${PROJECT_VERSION_PATCH}
-    APP_VERSION_STR="${PROJECT_VERSION}"
-    APP_VERSION_WSTR=L"${PROJECT_VERSION}"
 )
 
 if(MSVC)
@@ -91,11 +109,11 @@ if(MSVC)
         /permissive-
         /utf-8
         /EHsc
-        $<$<CONFIG:Release>:/O2 /GL /Gy>
+        $<$<CONFIG:Release>:/O2 /GL /Gy /Zi>
     )
     target_link_options(WinCustomizer PRIVATE
         /MANIFEST:NO
-        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /DEBUG>
     )
 endif()
 
@@ -127,5 +145,16 @@ target_link_libraries(WinCustomizer PRIVATE
     bcrypt
     setupapi
     cfgmgr32
+    dbghelp
     windowsapp
 )
+
+if(WINCUSTOMIZER_AUTO_BUMP AND NOT DEFINED ENV{CI} AND WINCUSTOMIZER_VERSION STREQUAL "")
+    add_custom_command(TARGET WinCustomizer POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DVERSION_FILE=${WINCUSTOMIZER_VERSION_FILE}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bump_version.cmake
+        COMMENT "Incrementing patch version in VERSION file"
+        VERBATIM
+    )
+endif()

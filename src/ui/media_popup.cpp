@@ -73,10 +73,14 @@ void MediaPopup::PositionAboveAnchor(const RECT& anchorScreenRect) {
 
 void MediaPopup::RefreshMediaState() {
     m_mediaInfo = SystemMedia::GetActiveMediaInfo();
-    if (m_mediaInfo.thumbnailVersion != m_coverVersion) {
+    if (m_mediaInfo.thumbnailVersion != m_coverVersion ||
+        m_mediaInfo.sourceExePath != m_coverExePath) {
         m_coverBmp.Reset();
         m_coverTarget = nullptr;
         m_coverVersion = m_mediaInfo.thumbnailVersion;
+        m_coverExePath = m_mediaInfo.sourceExePath;
+        m_coverIsAppIcon = false;
+        m_coverAttempted = false;
     }
 }
 
@@ -86,11 +90,20 @@ void MediaPopup::EnsureCoverBitmap() {
     if (m_coverTarget != rt) {
         m_coverBmp.Reset();
         m_coverTarget = rt;
+        m_coverAttempted = false;
     }
-    if (!m_coverBmp && !m_mediaInfo.thumbnailBytes.empty()) {
-        m_coverBmp = m_d2d.CreateBitmapFromMemory(
-            m_mediaInfo.thumbnailBytes.data(),
-            m_mediaInfo.thumbnailBytes.size());
+    if (!m_coverBmp && !m_coverAttempted && m_mediaInfo.hasMedia) {
+        m_coverAttempted = true;
+        m_coverIsAppIcon = false;
+        if (!m_mediaInfo.thumbnailBytes.empty()) {
+            m_coverBmp = m_d2d.CreateBitmapFromMemory(
+                m_mediaInfo.thumbnailBytes.data(),
+                m_mediaInfo.thumbnailBytes.size());
+        }
+        if (!m_coverBmp && !m_mediaInfo.sourceExePath.empty()) {
+            m_coverBmp = m_d2d.CreateBitmapFromShellPath(m_mediaInfo.sourceExePath);
+            if (m_coverBmp) m_coverIsAppIcon = true;
+        }
     }
 }
 
@@ -166,7 +179,17 @@ void MediaPopup::Paint() {
     D2D1_RECT_F artRect = D2D1::RectF(card.left + 12.0f, (card.top + card.bottom - artSz) * 0.5f,
                                       card.left + 12.0f + artSz, (card.top + card.bottom + artSz) * 0.5f);
     EnsureCoverBitmap();
-    if (m_coverBmp) {
+    if (m_coverBmp && m_coverIsAppIcon) {
+        m_d2d.FillRoundRect(artRect, 8.0f, Theme::AccentSoft);
+        float iconSz = 48.0f;
+        D2D1_RECT_F iconR = D2D1::RectF(
+            artRect.left + (artSz - iconSz) * 0.5f,
+            artRect.top + (artSz - iconSz) * 0.5f,
+            artRect.left + (artSz + iconSz) * 0.5f,
+            artRect.top + (artSz + iconSz) * 0.5f);
+        rt->DrawBitmap(m_coverBmp.Get(), iconR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        m_d2d.StrokeRoundRect(artRect, 8.0f, Theme::BorderSubtle, 1.0f);
+    } else if (m_coverBmp) {
         D2D1_SIZE_F bmpSz = m_coverBmp->GetSize();
         if (bmpSz.width > 0.0f && bmpSz.height > 0.0f) {
             float sc = std::max(artSz / bmpSz.width, artSz / bmpSz.height);
@@ -249,8 +272,13 @@ void MediaPopup::HandleClick(float x, float y) {
         SystemMedia::MediaPrevTrack();
         SetTimer(m_hwnd, kTimerActionReload, 320, nullptr);
     } else if (PtIn(m_btns[1], x, y)) {
+        if (m_mediaInfo.hasMedia) {
+            m_mediaInfo.isPlaying = !m_mediaInfo.isPlaying;
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            UpdateWindow(m_hwnd);
+        }
         SystemMedia::MediaPlayPause();
-        SetTimer(m_hwnd, kTimerActionReload, 220, nullptr);
+        SetTimer(m_hwnd, kTimerActionReload, 950, nullptr);
     } else if (PtIn(m_btns[2], x, y)) {
         SystemMedia::MediaNextTrack();
         SetTimer(m_hwnd, kTimerActionReload, 320, nullptr);

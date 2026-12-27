@@ -28,6 +28,7 @@ private:
         std::wstring searchKey;
         bool isRecommended = false;
         bool isCustom = false;
+        bool isCurrentDefault = false;
         Microsoft::WRL::ComPtr<IAssocHandler> handler;
         Microsoft::WRL::ComPtr<ID2D1Bitmap> iconBitmap;
         bool iconAttempted = false;

@@ -36,6 +36,9 @@ private:
     ComPtr<ID2D1Bitmap> m_coverBmp;
     ID2D1HwndRenderTarget* m_coverTarget = nullptr;
     uint64_t m_coverVersion = 0;
+    std::wstring m_coverExePath;
+    bool m_coverIsAppIcon = false;
+    bool m_coverAttempted = false;
 
     bool m_trackingMouse = false;
     int m_hoverBtn = -1; // 0=Prev, 1=PlayPause, 2=Next

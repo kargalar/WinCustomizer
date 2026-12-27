@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <windows.h>
 
@@ -20,6 +21,7 @@ public:
     void Toggle();
     bool IsVisible() const { return m_hwnd && IsWindowVisible(m_hwnd); }
     void Refresh();
+    void NotifyMediaStateChanged();
     void RefreshTheme();
     void ApplyLayoutSettings();
     void Shutdown();
@@ -43,8 +45,23 @@ private:
         D2D1_RECT_F rect{};
     };
 
-    struct ItemHit {
+    enum class NotifTab : int {
+        Active = 0,
+        History = 1
+    };
+
+    enum class NotifRowKind : int {
+        SingleItem = 0,
+        CollapsedGroup,
+        GroupHeader,
+        GroupChildItem
+    };
+
+    struct NotifRowHit {
+        NotifRowKind kind = NotifRowKind::SingleItem;
         uint64_t uid = 0;
+        std::wstring groupKey;
+        NotificationItem item;
         D2D1_RECT_F cardRect{};
         D2D1_RECT_F closeRect{};
     };
@@ -108,8 +125,12 @@ private:
     ComPtr<IDWriteTextFormat> m_fmtCalDayBold;
 
     // Notifications state
-    std::vector<NotificationItem> m_items;
-    std::vector<ItemHit> m_itemHits;
+    NotifTab m_notifTab = NotifTab::Active;
+    std::vector<NotificationItem> m_activeItems;
+    std::vector<NotificationItem> m_archiveItems;
+    std::unordered_set<std::wstring> m_expandedGroupsActive;
+    std::unordered_set<std::wstring> m_expandedGroupsHistory;
+    std::vector<NotifRowHit> m_rowHits;
     std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> m_imageCache;
     float m_scrollY = 0.0f;
     float m_contentHeight = 0.0f;
@@ -137,6 +158,9 @@ private:
     ComPtr<ID2D1Bitmap> m_coverBmp;
     ID2D1HwndRenderTarget* m_coverTarget = nullptr;
     uint64_t m_coverVersion = 0;
+    std::wstring m_coverExePath;
+    bool m_coverIsAppIcon = false;
+    bool m_coverAttempted = false;
 
     // Calendar state
     int m_calYear = 0;
@@ -152,6 +176,8 @@ private:
     D2D1_RECT_F m_hdrDndBtn{};
     D2D1_RECT_F m_hdrColorBtn{};
     D2D1_RECT_F m_hdrSettingsBtn{};
+    D2D1_RECT_F m_tabActiveBtn{};
+    D2D1_RECT_F m_tabHistoryBtn{};
     D2D1_RECT_F m_notifClearBtn{};
     D2D1_RECT_F m_dndBannerBtn{};
 
@@ -182,6 +208,8 @@ private:
     bool m_hoverHdrDnd = false;
     bool m_hoverHdrColor = false;
     bool m_hoverHdrSettings = false;
+    bool m_hoverTabActive = false;
+    bool m_hoverTabHistory = false;
     bool m_hoverNotifClear = false;
     bool m_hoverDndBanner = false;
     bool m_hoverBrightIcon = false;
@@ -197,4 +225,5 @@ private:
     int m_dragSlider = 0; // 0=none, 1=brightness, 2=volume
     bool m_trackingMouse = false;
     bool m_modalOpen = false;
+    bool m_refreshing = false;
 };

@@ -13,6 +13,7 @@
 
 namespace {
 constexpr float kTopBarH      = 50.0f;
+constexpr float kSearchBarH   = 36.0f;
 constexpr float kFilterBarH   = 32.0f;
 constexpr float kItemRowH     = 38.0f;
 constexpr float kGroupHeaderH = 30.0f;
@@ -22,6 +23,7 @@ constexpr int IDC_CTX_EXT     = 302;
 constexpr int IDC_CTX_TARGET  = 303;
 constexpr int IDC_CTX_ARGS    = 304;
 constexpr int IDC_CTX_WORKDIR = 305;
+constexpr int IDC_CTX_SEARCH  = 306;
 
 enum InspZoneId : int {
     IZ_TOGGLE_ENABLED = 1,
@@ -170,6 +172,13 @@ std::wstring TrimStr(const std::wstring& s) {
     return s.substr(a, b - a);
 }
 
+std::wstring ToLowerLocale(std::wstring s) {
+    if (!s.empty()) {
+        CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
 bool ActionUsesWorkDir(CtxCustomActionType t) {
     return t == CtxCustomActionType::RunProgram ||
            t == CtxCustomActionType::RunPowerShell ||
@@ -208,6 +217,7 @@ void ContextMenuEditor::Show() {
     if (!m_hwnd || !IsWindow(m_hwnd)) return;
     ContextMenuConfig::Instance().SyncShellExtensions(true);
     m_shellIconCache.clear();
+    if (m_editSearch) SendMessageW(m_editSearch, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Search items...", L"Öğe ara...")));
     if (m_editExtensions) SendMessageW(m_editExtensions, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"All or .png, .jpg, !.exe", L"Tümü veya .png, .jpg, !.exe")));
     if (m_editTarget) SendMessageW(m_editTarget, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"Program path, command, or URL...", L"Program yolu, komut veya URL...")));
     if (m_editArgs) SendMessageW(m_editArgs, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(Loc(L"e.g., \"{path}\"", L"Örn: \"{path}\"")));
@@ -276,6 +286,7 @@ void ContextMenuEditor::CreateEditorControls() {
         return h;
     };
 
+    m_editSearch     = makeEdit(IDC_CTX_SEARCH, m_fontUi, Loc(L"Search items...", L"Öğe ara..."));
     m_editLabel      = makeEdit(IDC_CTX_LABEL, m_fontUi, Loc(L"e.g., Open with VS Code...", L"Örn: VS Code ile Aç..."));
     m_editExtensions = makeEdit(IDC_CTX_EXT, m_fontCode, Loc(L"All or .png, .jpg, !.exe", L"Tümü veya .png, .jpg, !.exe"));
     m_editTarget     = makeEdit(IDC_CTX_TARGET, m_fontCode, Loc(L"Program path, command, or URL...", L"Program yolu, komut veya URL..."));
@@ -303,23 +314,53 @@ ID2D1Bitmap* ContextMenuEditor::GetShellIconBitmap(const std::wstring& entryId) 
 
 std::vector<size_t> ContextMenuEditor::BuildFilteredIndices() const {
     const auto& entries = ContextMenuConfig::Instance().Entries();
+    std::wstring queryLow = ToLowerLocale(m_searchQuery);
     std::vector<size_t> out;
     out.reserve(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
         const auto& e = entries[i];
+        bool matchMode = false;
         if (m_filterMode == 0) {
-            out.push_back(i);
+            matchMode = true;
         } else if (m_filterMode == 1 && (e.scope & CTX_SCOPE_FILE)) {
-            out.push_back(i);
+            matchMode = true;
         } else if (m_filterMode == 2 && (e.scope & CTX_SCOPE_FOLDER)) {
-            out.push_back(i);
+            matchMode = true;
         } else if (m_filterMode == 3 && (e.scope & CTX_SCOPE_BACKGROUND)) {
-            out.push_back(i);
+            matchMode = true;
         } else if (m_filterMode == 4 && e.kind == CtxItemKind::Custom) {
-            out.push_back(i);
+            matchMode = true;
         } else if (m_filterMode == 5 && e.kind == CtxItemKind::ShellExt) {
-            out.push_back(i);
+            matchMode = true;
         }
+        if (!matchMode) continue;
+
+        if (!queryLow.empty()) {
+            bool matched = false;
+            if (!e.label.empty() && ToLowerLocale(e.label).find(queryLow) != std::wstring::npos) {
+                matched = true;
+            }
+            if (!matched && e.kind == CtxItemKind::BuiltIn) {
+                std::wstring defLbl = ContextMenuConfig::BuiltInDefaultLabel(e.id);
+                if (ToLowerLocale(defLbl).find(queryLow) != std::wstring::npos) {
+                    matched = true;
+                }
+            }
+            if (!matched && !e.id.empty() && ToLowerLocale(e.id).find(queryLow) != std::wstring::npos) {
+                matched = true;
+            }
+            if (!matched && !e.group.empty() && ToLowerLocale(e.group).find(queryLow) != std::wstring::npos) {
+                matched = true;
+            }
+            if (!matched && !e.extensions.empty() && ToLowerLocale(e.extensions).find(queryLow) != std::wstring::npos) {
+                matched = true;
+            }
+            if (!matched && !e.target.empty() && ToLowerLocale(e.target).find(queryLow) != std::wstring::npos) {
+                matched = true;
+            }
+            if (!matched) continue;
+        }
+        out.push_back(i);
     }
     return out;
 }
@@ -387,6 +428,33 @@ void ContextMenuEditor::LayoutEditorControls() {
         if (m_editWorkDir) ShowWindow(m_editWorkDir, SW_HIDE);
     };
 
+    RECT rc{};
+    GetClientRect(m_hwnd, &rc);
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    float w = static_cast<float>(rc.right - rc.left) / scale;
+    float h = static_cast<float>(rc.bottom - rc.top) / scale;
+    float listW = std::clamp(w * 0.43f, 250.0f, 380.0f);
+
+    if (m_editSearch) {
+        if (m_activeTab == 0) {
+            float sx = 14.0f;
+            float sy = kTopBarH + 8.0f;
+            float sh = 30.0f;
+            float leftPad = 32.0f;
+            float rightPad = m_searchQuery.empty() ? 10.0f : 28.0f;
+            constexpr float kInnerH = 18.0f;
+            float innerY = sy + (sh - kInnerH) * 0.5f;
+            ShowWindow(m_editSearch, SW_SHOW);
+            MoveWindow(m_editSearch,
+                       WinUtils::Scale(static_cast<int>(sx + leftPad), scale),
+                       WinUtils::Scale(static_cast<int>(innerY), scale),
+                       WinUtils::Scale(static_cast<int>(std::max(24.0f, listW - leftPad - rightPad)), scale),
+                       WinUtils::Scale(static_cast<int>(kInnerH), scale), TRUE);
+        } else {
+            ShowWindow(m_editSearch, SW_HIDE);
+        }
+    }
+
     const auto& entries = ContextMenuConfig::Instance().Entries();
     if (m_activeTab != 0 || m_selectedIsGroup || m_selectedIndex < 0 || m_selectedIndex >= static_cast<int>(entries.size())) {
         hideAll();
@@ -399,13 +467,6 @@ void ContextMenuEditor::LayoutEditorControls() {
         return;
     }
 
-    RECT rc{};
-    GetClientRect(m_hwnd, &rc);
-    float scale = WinUtils::GetDpiScale(m_hwnd);
-    float w = static_cast<float>(rc.right - rc.left) / scale;
-    float h = static_cast<float>(rc.bottom - rc.top) / scale;
-
-    float listW = std::clamp(w * 0.43f, 250.0f, 380.0f);
     float inspLeft = 14.0f + listW + 12.0f;
     float inspTop = kTopBarH + 8.0f;
     float inspRight = std::max(inspLeft + 260.0f, w - 14.0f);
@@ -574,6 +635,23 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     float top = kTopBarH + 8.0f;
     float bottom = std::max(top + 120.0f, sz.height - 12.0f);
 
+    // Search textfield above filter pills
+    m_searchFrameRect = D2D1::RectF(14.0f, top, 14.0f + listW, top + 30.0f);
+    bool searchFocused = (m_editSearch && (m_focusedEdit == m_editSearch || GetFocus() == m_editSearch));
+    m_d2d.DrawTextField(m_searchFrameRect, searchFocused, m_hoverSearch, 7.0f, L"\uE721");
+    if (!m_searchQuery.empty()) {
+        m_searchClearRect = D2D1::RectF(m_searchFrameRect.right - 26.0f, m_searchFrameRect.top + 4.0f,
+                                        m_searchFrameRect.right - 4.0f, m_searchFrameRect.bottom - 4.0f);
+        if (m_hoverSearchClear) {
+            m_d2d.FillRoundRect(m_searchClearRect, 4.0f, Theme::BgHover);
+        }
+        m_d2d.DrawTextStr(L"✕", m_searchClearRect, m_d2d.FontSmall(),
+                          m_hoverSearchClear ? Theme::TextPrimary : Theme::TextSecondary,
+                          DWRITE_TEXT_ALIGNMENT_CENTER);
+    } else {
+        m_searchClearRect = D2D1::RectF(0, 0, 0, 0);
+    }
+
     // Filter pills above left list
     const wchar_t* filterNames[6] = {
         Loc(L"All", L"Tümü"),
@@ -583,10 +661,11 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
         Loc(L"Custom", L"Özel"),
         Loc(L"Apps", L"Program")
     };
+    float filterTop = top + kSearchBarH;
     float fx = 14.0f;
     float pillW = (listW - 20.0f) / 6.0f;
     for (int i = 0; i < 6; ++i) {
-        m_filterBtns[i] = D2D1::RectF(fx, top, fx + pillW, top + 24.0f);
+        m_filterBtns[i] = D2D1::RectF(fx, filterTop, fx + pillW, filterTop + 24.0f);
         bool act = (m_filterMode == i);
         bool hov = (m_hoverFilter == i);
         m_d2d.FillRoundRect(m_filterBtns[i], 6.0f, act ? Theme::AccentSoft : (hov ? Theme::BgHover : Theme::BgSurface));
@@ -597,7 +676,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     }
 
     // Left list card
-    m_listRect = D2D1::RectF(14.0f, top + kFilterBarH, 14.0f + listW, bottom);
+    m_listRect = D2D1::RectF(14.0f, filterTop + kFilterBarH, 14.0f + listW, bottom);
     m_d2d.FillRoundRect(m_listRect, 10.0f, Theme::BgSurface);
     m_d2d.StrokeRoundRect(m_listRect, 10.0f, Theme::BorderSubtle, 1.0f);
 
@@ -616,10 +695,11 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     }
 
     // Measure total content height
+    bool isFiltered = (m_filterMode != 0 || !m_searchQuery.empty());
     float totalH = 8.0f;
     bool anyShown = false;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-        if (m_filterMode != 0 && groupMembers[gi].empty()) continue;
+        if (isFiltered && groupMembers[gi].empty()) continue;
         anyShown = true;
         if (gi > 0) totalH += 4.0f;
         totalH += kGroupHeaderH + 3.0f;
@@ -704,7 +784,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
             if ((e.location & CTX_LOC_ALL) != CTX_LOC_ALL) {
                 uint32_t loc = e.location & CTX_LOC_ALL;
                 const wchar_t* locBadge = (loc == CTX_LOC_DESKTOP) ? Loc(L"Desktop", L"Masaüstü")
-                                          : (loc == CTX_LOC_CUSTOM_EXPLORER) ? Loc(L"Custom Exp.", L"Özel Exp.")
+                                          : (loc == CTX_LOC_CUSTOM_EXPLORER) ? L"File Mgr"
                                           : Loc(L"Hidden", L"Gizli");
                 drawMiniBadge(locBadge, Theme::BgBase, Theme::TextSecondary);
             }
@@ -727,7 +807,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     };
 
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-        if (m_filterMode != 0 && groupMembers[gi].empty()) continue;
+        if (isFiltered && groupMembers[gi].empty()) continue;
         if (gi > 0 && !m_rowRects.empty()) ry += 4.0f;
 
         const auto& g = groups[gi];
@@ -782,7 +862,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
             float titleRight = mbr.left - 6.0f;
             uint32_t gLoc = g.location & CTX_LOC_ALL;
             if (gLoc != CTX_LOC_ALL) {
-                const wchar_t* locTxt = (gLoc == CTX_LOC_NONE) ? Loc(L"Hidden", L"Gizli") : ((gLoc & CTX_LOC_DESKTOP) ? Loc(L"Desktop", L"Masaüstü") : L"Explorer");
+                const wchar_t* locTxt = (gLoc == CTX_LOC_NONE) ? Loc(L"Hidden", L"Gizli") : ((gLoc & CTX_LOC_DESKTOP) ? Loc(L"Desktop", L"Masaüstü") : L"File Mgr");
                 float lcw = (gLoc == CTX_LOC_NONE) ? 38.0f : 60.0f;
                 D2D1_RECT_F lr = D2D1::RectF(titleRight - lcw, hr.top + 5.0f, titleRight, hr.bottom - 5.0f);
                 m_d2d.FillRoundRect(lr, 4.0f, (gLoc == CTX_LOC_NONE) ? Theme::DangerSoft : Theme::BgElevated);
@@ -835,7 +915,10 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
     rt->PopAxisAlignedClip();
 
     if (!anyShown) {
-        m_d2d.DrawTextStr(Loc(L"No items in this filter.", L"Bu filtrede öğe yok."), m_listRect, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
+        const wchar_t* emptyMsg = !m_searchQuery.empty()
+            ? Loc(L"No matching items found.", L"Eşleşen öğe bulunamadı.")
+            : Loc(L"No items in this filter.", L"Bu filtrede öğe yok.");
+        m_d2d.DrawTextStr(emptyMsg, m_listRect, m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     // Right Inspector Card
@@ -908,7 +991,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
         m_d2d.DrawTextStr(Loc(L"Visible Locations:", L"Görüneceği Konumlar:"), D2D1::RectF(ix, y, ix + iw, y + 18.0f), m_d2d.FontSmall(), Theme::TextSecondary);
         y += 20.0f;
         drawGrpChip(IZ_GRP_LOC_DESKTOP, D2D1::RectF(ix, y, ix + btnW, y + 30.0f), Loc(L"Desktop", L"Masaüstü"), (g.location & CTX_LOC_DESKTOP) != 0);
-        drawGrpChip(IZ_GRP_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + btnW + 8.0f, y, ix + iw, y + 30.0f), Loc(L"Custom Explorer", L"Özel Explorer"), (g.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
+        drawGrpChip(IZ_GRP_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + btnW + 8.0f, y, ix + iw, y + 30.0f), L"File Manager", (g.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
         y += 42.0f;
 
         // Divider before toggle
@@ -1038,7 +1121,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
         y += 22.0f;
         float locW = (iw - 12.0f) / 3.0f;
         drawChip(IZ_LOC_DESKTOP, D2D1::RectF(ix, y, ix + locW, y + 28.0f), Loc(L"Desktop", L"Masaüstü"), (e.location & CTX_LOC_DESKTOP) != 0);
-        drawChip(IZ_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + locW + 6.0f, y, ix + locW * 2.0f + 6.0f, y + 28.0f), Loc(L"Custom Explorer", L"Özel Explorer"), (e.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
+        drawChip(IZ_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + locW + 6.0f, y, ix + locW * 2.0f + 6.0f, y + 28.0f), L"File Manager", (e.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
         drawChip(IZ_SHIFT_ONLY, D2D1::RectF(ix + locW * 2.0f + 12.0f, y, ix + iw, y + 28.0f), L"+ Shift", e.shiftOnly);
         y += 38.0f;
     } else {
@@ -1115,7 +1198,7 @@ void ContextMenuEditor::PaintItemsTab(ID2D1HwndRenderTarget* rt, D2D1_SIZE_F sz)
         y += 20.0f;
         float locW = (iw - 12.0f) / 3.0f;
         drawChip(IZ_LOC_DESKTOP, D2D1::RectF(ix, y, ix + locW, y + 28.0f), Loc(L"Desktop", L"Masaüstü"), (e.location & CTX_LOC_DESKTOP) != 0);
-        drawChip(IZ_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + locW + 6.0f, y, ix + locW * 2.0f + 6.0f, y + 28.0f), Loc(L"Custom Explorer", L"Özel Explorer"), (e.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
+        drawChip(IZ_LOC_CUSTOM_EXPLORER, D2D1::RectF(ix + locW + 6.0f, y, ix + locW * 2.0f + 6.0f, y + 28.0f), L"File Manager", (e.location & CTX_LOC_CUSTOM_EXPLORER) != 0);
         drawChip(IZ_SHIFT_ONLY, D2D1::RectF(ix + locW * 2.0f + 12.0f, y, ix + iw, y + 28.0f), L"+ Shift", e.shiftOnly);
         y += 38.0f;
 
@@ -1451,9 +1534,12 @@ void ContextMenuEditor::HandleMouseMove(float x, float y) {
     }
 
     int hTab = -1, hTop = -1, hFilt = -1, hVis = -1, hTog = -1, hInsp = -1, hGrp = -1, hEdit = -1;
+    bool hSearch = false, hSearchClear = false;
     for (int i = 0; i < 2; ++i) if (PtIn(m_tabBtns[i], x, y)) hTab = i;
     for (int i = 0; i < 4; ++i) if (PtIn(m_topBtns[i], x, y)) hTop = i;
     if (m_activeTab == 0) {
+        hSearch = PtIn(m_searchFrameRect, x, y);
+        hSearchClear = !m_searchQuery.empty() && PtIn(m_searchClearRect, x, y);
         for (int i = 0; i < 6; ++i) if (PtIn(m_filterBtns[i], x, y)) hFilt = i;
         if (PtIn(m_listRect, x, y)) {
             for (size_t vi = 0; vi < m_rowRects.size(); ++vi) {
@@ -1479,7 +1565,8 @@ void ContextMenuEditor::HandleMouseMove(float x, float y) {
 
     if (hTab != m_hoverTab || hTop != m_hoverTopBtn || hFilt != m_hoverFilter ||
         hVis != m_hoverListVisual || hTog != m_hoverListToggle ||
-        hInsp != m_hoverInspZone || hGrp != m_hoverGrpZone || hEdit != m_hoverEditIdx) {
+        hInsp != m_hoverInspZone || hGrp != m_hoverGrpZone || hEdit != m_hoverEditIdx ||
+        hSearch != m_hoverSearch || hSearchClear != m_hoverSearchClear) {
         m_hoverTab = hTab;
         m_hoverTopBtn = hTop;
         m_hoverFilter = hFilt;
@@ -1488,6 +1575,8 @@ void ContextMenuEditor::HandleMouseMove(float x, float y) {
         m_hoverInspZone = hInsp;
         m_hoverGrpZone = hGrp;
         m_hoverEditIdx = hEdit;
+        m_hoverSearch = hSearch;
+        m_hoverSearchClear = hSearchClear;
         InvalidateRect(m_hwnd, nullptr, FALSE);
     }
 
@@ -1663,6 +1752,10 @@ void ContextMenuEditor::HandleMouseUp(float x, float y) {
             size_t ins = (!m_selectedIsGroup && m_selectedIndex >= 0) ? static_cast<size_t>(m_selectedIndex + 1) : cfg.Entries().size();
             size_t newIdx = cfg.AddCustomEntry(std::move(ne), ins);
             m_filterMode = 0;
+            if (!m_searchQuery.empty()) {
+                m_searchQuery.clear();
+                if (m_editSearch) SetWindowTextW(m_editSearch, L"");
+            }
             m_selectedIsGroup = false;
             m_selectedIndex = static_cast<int>(newIdx);
             m_inspScrollY = 0.0f;
@@ -1693,6 +1786,23 @@ void ContextMenuEditor::HandleMouseUp(float x, float y) {
         }
         if (PtIn(m_topBtns[3], x, y)) {
             OpenResetMenu(m_topBtns[3]);
+            return;
+        }
+
+        // Search box & clear button
+        if (!m_searchQuery.empty() && PtIn(m_searchClearRect, x, y)) {
+            m_searchQuery.clear();
+            m_listScrollY = 0.0f;
+            if (m_editSearch) {
+                SetWindowTextW(m_editSearch, L"");
+                SetFocus(m_editSearch);
+            }
+            LayoutEditorControls();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+            return;
+        }
+        if (PtIn(m_searchFrameRect, x, y)) {
+            if (m_editSearch) SetFocus(m_editSearch);
             return;
         }
 
@@ -2118,7 +2228,7 @@ void ContextMenuEditor::HandleRightClick(float x, float y, POINT screenPt) {
                                                InvalidateRect(m_hwnd, nullptr, FALSE);
                                            }
                                        }});
-            locSub.subItems.push_back({Loc(L"Custom Explorer", L"Özel Explorer"), L"", (g.location & CTX_LOC_CUSTOM_EXPLORER) ? L"\uE73E" : L"", false,
+            locSub.subItems.push_back({L"File Manager", L"", (g.location & CTX_LOC_CUSTOM_EXPLORER) ? L"\uE73E" : L"", false,
                                        (g.location & CTX_LOC_CUSTOM_EXPLORER) != 0, false, true, [this, gi]() {
                                            auto& c = ContextMenuConfig::Instance();
                                            if (gi < c.Groups().size()) {
@@ -2623,11 +2733,22 @@ LRESULT CALLBACK ContextMenuEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
         } else if (code == EN_KILLFOCUS) {
             if (self->m_focusedEdit == ctrl) self->m_focusedEdit = nullptr;
             if (ctrl) InvalidateRect(ctrl, nullptr, TRUE);
-            if (!self->m_syncingControls) {
+            if (!self->m_syncingControls && ctrl != self->m_editSearch) {
                 self->CommitTextFieldsToSelected(true);
             }
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (code == EN_CHANGE && !self->m_syncingControls) {
+            if (ctrl == self->m_editSearch) {
+                bool wasEmpty = self->m_searchQuery.empty();
+                self->m_searchQuery = TrimStr(GetEditText(self->m_editSearch));
+                bool isEmpty = self->m_searchQuery.empty();
+                self->m_listScrollY = 0.0f;
+                if (wasEmpty != isEmpty) {
+                    self->LayoutEditorControls();
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             bool hadReset = false;
             auto& entries = ContextMenuConfig::Instance().Entries();
             if (ctrl == self->m_editLabel && self->m_selectedIndex >= 0 &&
@@ -2793,6 +2914,8 @@ LRESULT CALLBACK ContextMenuEditor::WndProc(HWND hwnd, UINT msg, WPARAM wParam, 
             self->m_hoverInspZone = -1;
             self->m_hoverGrpZone = -1;
             self->m_hoverEditIdx = -1;
+            self->m_hoverSearch = false;
+            self->m_hoverSearchClear = false;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;

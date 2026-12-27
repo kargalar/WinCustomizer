@@ -22,6 +22,7 @@ enum class ControlCenterTab : int {
     Shortcuts,
     Clipboard,
     Ocr,
+    Translator,
     Locksmith,
     ActionCenter,
     MediaMonitor,
@@ -55,6 +56,7 @@ private:
     void HandleRightClick(float x, float y, POINT screenPt);
     void OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D2D1_RECT_F& btnRect);
     void OpenTrayAppGroupPicker(const std::wstring& appKey, const std::wstring& currentGroup, const D2D1_RECT_F& btnRect);
+    void OpenTranslatorLangPicker(bool isPrimary, const D2D1_RECT_F& btnRect);
     void RefreshCursorData();
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -86,6 +88,7 @@ private:
     ShortcutConflict m_clipConflictTarget{};
     ShortcutConflict m_ocrConflictTarget{};
     ShortcutConflict m_ocrTranslateConflictTarget{};
+    ShortcutConflict m_translatorConflictTarget{};
 
     std::function<void()> m_onOpenExplorer;
     std::function<void()> m_onOpenStartMenu;

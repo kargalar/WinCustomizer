@@ -11,12 +11,15 @@
 #include <algorithm>
 #include <commctrl.h>
 #include <cwctype>
+#include <dbt.h>
 #include <map>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <windowsx.h>
 
 namespace {
+
+constexpr UINT_PTR kDriveRefreshTimerId = 109;
 
 constexpr float kToolBarH  = 48.0f;
 constexpr float kHeaderH   = 30.0f;
@@ -146,8 +149,8 @@ public:
         std::wstring title = m_opts.title;
         if (title.empty()) {
             title = (m_opts.mode == FileDialogOptions::Mode::SelectFolder)
-                        ? Loc(L"Select Folder — WinCustomizer", L"Klasör Seç — WinCustomizer")
-                        : Loc(L"Select File — WinCustomizer", L"Dosya Seç — WinCustomizer");
+                        ? Loc(L"Select Folder — doors", L"Klasör Seç — doors")
+                        : Loc(L"Select File — doors", L"Dosya Seç — doors");
         }
 
         DWORD exStyle = WS_EX_DLGMODALFRAME;
@@ -1392,6 +1395,12 @@ private:
             self->Invalidate();
             return 0;
         case WM_TIMER:
+            if (wParam == kDriveRefreshTimerId) {
+                KillTimer(hwnd, kDriveRefreshTimerId);
+                self->LoadSidebar();
+                self->Invalidate();
+                return 0;
+            }
             if (wParam == ScrollUI::Controller::kDefaultTimerId) {
                 float dx = 0.0f, dy = 0.0f;
                 if (self->m_scroll.TickAutoScroll(dx, dy) && dy != 0.0f) {
@@ -1401,6 +1410,11 @@ private:
                 return 0;
             }
             break;
+        case WM_DEVICECHANGE:
+            if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE || wParam == DBT_DEVNODES_CHANGED) {
+                SetTimer(hwnd, kDriveRefreshTimerId, 250, nullptr);
+            }
+            return TRUE;
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT && self->m_scroll.HandleSetCursor()) return TRUE;
             break;

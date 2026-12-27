@@ -26,9 +26,11 @@ std::wstring GetDesktopPath();
 std::wstring GetUserProfilePath();
 
 // Clipboard
+enum class ClipboardFileOp { None, Copy, Cut };
 bool CopyTextToClipboard(const std::wstring& text, HWND owner = nullptr);
 bool CopyFilesToClipboard(const std::vector<std::wstring>& paths, bool isCut, HWND owner = nullptr);
 bool ClipboardHasFiles();
+bool GetClipboardFiles(ClipboardFileOp& outOp, std::vector<std::wstring>& outPaths);
 bool PasteFilesFromClipboard(const std::wstring& destDir, HWND owner = nullptr,
                              std::function<void(bool)> onComplete = nullptr);
 
@@ -52,6 +54,9 @@ void ShowFileErrorDialog(HWND owner, const std::wstring& title, const std::wstri
                          DWORD errCode, const std::vector<std::wstring>& relatedPaths = {},
                          bool isShellOpCode = false);
 bool IsDirectory(const std::wstring& path);
+bool IsZipFile(const std::wstring& path);
+bool SplitZipPath(const std::wstring& path, std::wstring& outZipFile, std::wstring& outInnerPath);
+bool IsZipPath(const std::wstring& path);
 std::wstring GetParentDir(const std::wstring& path);
 std::wstring GetFileName(const std::wstring& path);
 std::wstring GetFileExtensionLower(const std::wstring& path);

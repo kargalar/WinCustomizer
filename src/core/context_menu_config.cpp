@@ -33,7 +33,8 @@ struct BuiltInSpec {
 constexpr BuiltInSpec kBuiltInSpecs[] = {
     {L"open",                 L"Open",                    L"Aç",                      L"",          L"",          L"\uE8E5", false, CTX_SCOPE_FILE,                           CTX_LOC_ALL,             false, false, true,  false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpen},
     {L"open_with",            L"Open with...",            L"Birlikte Aç...",          L"",          L"",          L"\uE7AC", true,  CTX_SCOPE_FILE,                           CTX_LOC_ALL,             true,  false, false, false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpenWith},
-    {L"open_explorer",        L"Open in Custom Explorer", L"Özel Explorer'da Aç",     L"",          L"",          L"\uE8B7", false, CTX_SCOPE_ALL,                            CTX_LOC_ALL,             false, false, true,  false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpenExplorer},
+    {L"open_explorer",        L"Open in File Manager",    L"File Manager'da Aç",      L"",          L"",          L"\uE8B7", false, CTX_SCOPE_ALL,                            CTX_LOC_ALL,             false, false, true,  false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowOpenExplorer},
+    {L"open_file_location",   L"Open File Location",      L"Dosya Konumunu Aç",       L"",          L"",          L"\uE838", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_ALL,             true,  false, false, false, L"Quick Actions",  L"Hızlı İşlemler",  nullptr},
     {L"file_locksmith",       L"Who's Using It? (Lock)",  L"Kim Kullanıyor? (Kilit)", L"Find Lock", L"Kilit Bul", L"\uE72E", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_CUSTOM_EXPLORER, false, false, false, false, L"Quick Actions",  L"Hızlı İşlemler",  &AppConfig::ctxShowFileLocksmith},
     {L"new_folder",           L"New Folder",              L"Yeni Klasör",             L"",          L"",          L"\uE8F4", false, CTX_SCOPE_BACKGROUND,                     CTX_LOC_ALL,             false, false, false, false, L"New & Paste",    L"Yeni & Yapıştır", &AppConfig::ctxShowNewFolder},
     {L"new_text",             L"New Text Document",       L"Yeni Metin Belgesi",      L"",          L"",          L"\uE8A5", false, CTX_SCOPE_BACKGROUND,                     CTX_LOC_ALL,             false, false, false, false, L"New & Paste",    L"Yeni & Yapıştır", &AppConfig::ctxShowNewTextFile},
@@ -56,7 +57,7 @@ constexpr BuiltInSpec kBuiltInSpecs[] = {
     {L"toggle_view_mode",     L"Grid / List View",        L"Izgara / Liste Görünümü", L"",          L"",          L"\uF0E2", false, CTX_SCOPE_BACKGROUND,                     CTX_LOC_CUSTOM_EXPLORER, false, false, false, false, L"View",           L"Görünüm",         nullptr},
     {L"configure_columns",    L"Configure Columns...",    L"Sütunları Ayarla...",     L"",          L"",          L"\uE71D", false, CTX_SCOPE_BACKGROUND,                     CTX_LOC_CUSTOM_EXPLORER, false, false, false, false, L"View",           L"Görünüm",         nullptr},
     {L"customize",            L"Customize",               L"Özelleştir",              L"",          L"",          L"\uE70F", false, CTX_SCOPE_ALL,                            CTX_LOC_ALL,             false, false, false, false, L"Customize",      L"Özelleştir",      nullptr},
-    {L"pin_start",            L"Pin to Start",            L"Başlat'a Sabitle",        L"",          L"",          L"\uE718", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_ALL,             true,  false, false, false, L"Customize",      L"Özelleştir",      &AppConfig::ctxShowPinStart},
+    {L"pin_start",            L"Pin to Home",             L"Home'a Sabitle",          L"",          L"",          L"\uE718", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_ALL,             true,  false, false, false, L"Customize",      L"Özelleştir",      &AppConfig::ctxShowPinStart},
     {L"folder_icon",          L"Change Folder Icon",      L"Klasör İkonu Değiştir",   L"",          L"",          L"\uE790", true,  CTX_SCOPE_FOLDER,                         CTX_LOC_CUSTOM_EXPLORER, true,  false, false, false, L"Customize",      L"Özelleştir",      &AppConfig::ctxShowFolderIcon},
     {L"properties",           L"Properties",              L"Özellikler",              L"",          L"",          L"\uE946", true,  CTX_SCOPE_SELECTION,                      CTX_LOC_ALL,             true,  false, false, false, L"Customize",      L"Özelleştir",      &AppConfig::ctxShowProperties}
 };
@@ -239,7 +240,7 @@ std::wstring ContextMenuConfig::FormatLocationSummary(uint32_t location) {
         out += s;
     };
     if (masked & CTX_LOC_DESKTOP) add(Loc(L"Desktop", L"Masaüstü"));
-    if (masked & CTX_LOC_CUSTOM_EXPLORER) add(Loc(L"Custom Explorer", L"Özel Explorer"));
+    if (masked & CTX_LOC_CUSTOM_EXPLORER) add(L"File Manager");
     return out;
 }
 

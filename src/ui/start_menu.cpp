@@ -21,6 +21,7 @@ namespace {
 constexpr float kFooterH      = 54.0f;
 constexpr float kListRowH     = 38.0f;
 constexpr float kMathRowH     = 56.0f;
+constexpr UINT kMsgStartMenuOutsideClick = WM_APP + 290;
 
 bool PtIn(const D2D1_RECT_F& r, float x, float y) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
@@ -157,6 +158,71 @@ void AddWindowsSettingsEntries(std::vector<StartAppEntry>& out) {
     add(L"Windows Insider Program",        L"Windows Insider Programı",               L"ms-settings:windowsinsider",             L"\uE713", L"insider preview beta");
 }
 
+void AddWindowsSystemToolsEntries(std::vector<StartAppEntry>& out) {
+    auto add = [&](const wchar_t* nameEn, const wchar_t* nameTr, const wchar_t* target, const wchar_t* glyph, const wchar_t* keywords) {
+        StartAppEntry e;
+        e.name = Loc(nameEn, nameTr);
+        e.target = target;
+        e.iconGlyph = glyph;
+        e.keywords = keywords;
+        e.isCommand = true;
+        out.push_back(std::move(e));
+    };
+
+    // Diagnostics & System Info
+    add(L"DirectX Diagnostic Tool (dxdiag)",     L"DirectX Tanı Aracı (dxdiag)",            L"dxdiag.exe",           L"\uE9D9", L"dxdiag dxdiag.exe directx gpu graphics sound display ekran kartı ses tanı sistem");
+    add(L"System Information (msinfo32)",        L"Sistem Bilgisi (msinfo32)",              L"msinfo32.exe",         L"\uE946", L"msinfo32 msinfo32.exe system info specs hardware donanım sistem bilgisi");
+    add(L"About Windows (winver)",               L"Windows Hakkında (winver)",              L"winver.exe",           L"\uE946", L"winver winver.exe windows version build sürüm");
+    add(L"Resource Monitor (resmon)",            L"Kaynak İzleyicisi (resmon)",             L"resmon.exe",           L"\uE9D9", L"resmon resmon.exe resource monitor cpu ram memory disk network kaynak izleyici");
+    add(L"Performance Monitor (perfmon)",        L"Performans İzleyicisi (perfmon)",        L"perfmon.exe",          L"\uE9D9", L"perfmon perfmon.exe perfmon.msc performance monitor performans izleyici");
+    add(L"Windows Memory Diagnostic (mdsched)",  L"Windows Bellek Tanılama (mdsched)",      L"mdsched.exe",          L"\uE9D9", L"mdsched mdsched.exe memory ram test bellek tanılama");
+    add(L"Driver Verifier Manager (verifier)",   L"Sürücü Doğrulayıcı (verifier)",          L"verifier.exe",         L"\uE90F", L"verifier verifier.exe driver verifier sürücü doğrulayıcı");
+    add(L"Malicious Software Removal Tool (mrt)",L"Kötü Amaçlı Yazılım Temizleme (mrt)",    L"mrt.exe",              L"\uE83D", L"mrt mrt.exe malware virus removal virüs temizleme");
+
+    // Configuration & Administration
+    add(L"System Configuration (msconfig)",      L"Sistem Yapılandırması (msconfig)",       L"msconfig.exe",         L"\uE713", L"msconfig msconfig.exe boot startup services önyükleme başlangıç sistem yapılandırması");
+    add(L"Registry Editor (regedit)",            L"Kayıt Defteri Düzenleyicisi (regedit)",  L"regedit.exe",          L"\uE74C", L"regedit regedit.exe regedt32 registry kayıt defteri");
+    add(L"Services (services.msc)",              L"Hizmetler (services.msc)",               L"services.msc",         L"\uE713", L"services services.msc servis hizmetler");
+    add(L"Device Manager (devmgmt.msc)",         L"Aygıt Yöneticisi (devmgmt.msc)",         L"devmgmt.msc",          L"\uE964", L"devmgmt devmgmt.msc device manager drivers aygıt yöneticisi sürücü donanım");
+    add(L"Disk Management (diskmgmt.msc)",       L"Disk Yönetimi (diskmgmt.msc)",           L"diskmgmt.msc",         L"\uEDA2", L"diskmgmt diskmgmt.msc disk management partition drive disk yönetimi bölüm");
+    add(L"Event Viewer (eventvwr.msc)",          L"Olay Görüntüleyicisi (eventvwr.msc)",    L"eventvwr.msc",         L"\uE7BA", L"eventvwr eventvwr.msc event viewer logs olay görüntüleyici günlük");
+    add(L"Task Scheduler (taskschd.msc)",        L"Görev Zamanlayıcı (taskschd.msc)",       L"taskschd.msc",         L"\uE823", L"taskschd taskschd.msc task scheduler cron görev zamanlayıcı");
+    add(L"Computer Management (compmgmt.msc)",   L"Bilgisayar Yönetimi (compmgmt.msc)",     L"compmgmt.msc",         L"\uE7F4", L"compmgmt compmgmt.msc computer management bilgisayar yönetimi");
+    add(L"Group Policy Editor (gpedit.msc)",     L"Grup İlkesi Düzenleyicisi (gpedit.msc)", L"gpedit.msc",           L"\uE72E", L"gpedit gpedit.msc group policy grup ilkesi");
+    add(L"Local Security Policy (secpol.msc)",   L"Yerel Güvenlik İlkesi (secpol.msc)",     L"secpol.msc",           L"\uE83D", L"secpol secpol.msc security policy güvenlik ilkesi");
+    add(L"Local Users & Groups (lusrmgr.msc)",   L"Yerel Kullanıcılar (lusrmgr.msc)",       L"lusrmgr.msc",          L"\uE716", L"lusrmgr lusrmgr.msc users groups kullanıcılar gruplar");
+    add(L"Certificates (certmgr.msc)",           L"Sertifikalar (certmgr.msc)",             L"certmgr.msc",          L"\uEB95", L"certmgr certmgr.msc certificates sertifika");
+    add(L"Windows Defender Firewall (wf.msc)",   L"Gelişmiş Güvenlik Duvarı (wf.msc)",      L"wf.msc",               L"\uE83D", L"wf wf.msc firewall güvenlik duvarı");
+    add(L"User Accounts (netplwiz)",             L"Kullanıcı Hesapları (netplwiz)",         L"netplwiz.exe",         L"\uE77B", L"netplwiz netplwiz.exe user accounts password kullanıcı hesapları");
+    add(L"Windows Features (optionalfeatures)",  L"Windows Özellikleri (optionalfeatures)", L"optionalfeatures.exe", L"\uE713", L"optionalfeatures optionalfeatures.exe windows features özellikler");
+    add(L"System Restore (rstrui)",              L"Sistem Geri Yükleme (rstrui)",           L"rstrui.exe",           L"\uE777", L"rstrui rstrui.exe system restore geri yükleme");
+
+    // Control Panel Applets (.cpl)
+    add(L"System Properties (sysdm.cpl)",        L"Sistem Özellikleri (sysdm.cpl)",         L"sysdm.cpl",            L"\uE7F4", L"sysdm sysdm.cpl system properties environment variables ortam değişkenleri sistem özellikleri");
+    add(L"Programs & Features (appwiz.cpl)",     L"Programlar ve Özellikler (appwiz.cpl)",  L"appwiz.cpl",           L"\uE71D", L"appwiz appwiz.cpl uninstall programs program ekle kaldır");
+    add(L"Network Connections (ncpa.cpl)",       L"Ağ Bağlantıları (ncpa.cpl)",             L"ncpa.cpl",             L"\uE774", L"ncpa ncpa.cpl network adapters ethernet wifi ağ bağlantıları");
+    add(L"Sound Control Panel (mmsys.cpl)",      L"Ses Denetim Masası (mmsys.cpl)",         L"mmsys.cpl",            L"\uE767", L"mmsys mmsys.cpl sound playback recording ses aygıtları");
+    add(L"Power Options (powercfg.cpl)",         L"Güç Seçenekleri (powercfg.cpl)",         L"powercfg.cpl",         L"\uE7E8", L"powercfg powercfg.cpl power plan güç planı güç seçenekleri");
+    add(L"Internet Properties (inetcpl.cpl)",    L"İnternet Özellikleri (inetcpl.cpl)",     L"inetcpl.cpl",          L"\uE774", L"inetcpl inetcpl.cpl internet options proxy internet seçenekleri");
+    add(L"Windows Firewall (firewall.cpl)",      L"Windows Güvenlik Duvarı (firewall.cpl)", L"firewall.cpl",         L"\uE83D", L"firewall firewall.cpl güvenlik duvarı");
+    add(L"Mouse Properties (main.cpl)",          L"Fare Özellikleri (main.cpl)",            L"main.cpl",             L"\uE962", L"main main.cpl mouse pointer fare özellikleri");
+    add(L"Date & Time (timedate.cpl)",           L"Tarih ve Saat (timedate.cpl)",           L"timedate.cpl",         L"\uE823", L"timedate timedate.cpl date time clock tarih saat");
+    add(L"Region (intl.cpl)",                    L"Bölge (intl.cpl)",                       L"intl.cpl",             L"\uF2B7", L"intl intl.cpl region locale bölge");
+    add(L"Color Management (colorcpl)",          L"Renk Yönetimi (colorcpl)",               L"colorcpl.exe",         L"\uE790", L"colorcpl colorcpl.exe color management icc renk yönetimi");
+
+    // Utilities & Accessories
+    add(L"Remote Desktop Connection (mstsc)",    L"Uzak Masaüstü Bağlantısı (mstsc)",       L"mstsc.exe",            L"\uE8AF", L"mstsc mstsc.exe rdp remote desktop uzak masaüstü");
+    add(L"Disk Cleanup (cleanmgr)",              L"Disk Temizleme (cleanmgr)",              L"cleanmgr.exe",         L"\uE74D", L"cleanmgr cleanmgr.exe disk cleanup temizleme");
+    add(L"Optimize Drives (dfrgui)",             L"Sürücüleri Birleştir (dfrgui)",          L"dfrgui.exe",           L"\uEDA2", L"dfrgui dfrgui.exe defrag optimize trim disk birleştir");
+    add(L"Character Map (charmap)",              L"Karakter Eşlem (charmap)",               L"charmap.exe",          L"\uE8D2", L"charmap charmap.exe character map unicode karakter eşlem");
+    add(L"On-Screen Keyboard (osk)",             L"Ekran Klavyesi (osk)",                   L"osk.exe",              L"\uE765", L"osk osk.exe on screen keyboard ekran klavyesi");
+    add(L"Magnifier (magnify)",                  L"Büyüteç (magnify)",                      L"magnify.exe",          L"\uE8A3", L"magnify magnify.exe zoom büyüteç");
+    add(L"Snipping Tool (snippingtool)",         L"Ekran Alıntısı Aracı (snippingtool)",    L"snippingtool.exe",     L"\uE722", L"snippingtool snippingtool.exe screenshot ekran görüntüsü ekran alıntısı");
+    add(L"Volume Mixer (sndvol)",                L"Ses Karıştırıcısı (sndvol)",             L"sndvol.exe",           L"\uE9E9", L"sndvol sndvol.exe volume mixer ses karıştırıcı");
+    add(L"Paint (mspaint)",                      L"Paint (mspaint)",                        L"mspaint.exe",          L"\uE790", L"mspaint mspaint.exe paint çizim");
+    add(L"Reset Store Cache (wsreset)",          L"Mağaza Önbelleğini Sıfırla (wsreset)",   L"wsreset.exe",          L"\uE777", L"wsreset wsreset.exe microsoft store cache mağaza sıfırla");
+}
+
 std::wstring TrimWhitespace(const std::wstring& s) {
     size_t start = 0;
     while (start < s.size() && std::iswspace(s[start])) ++start;
@@ -205,6 +271,7 @@ std::wstring DefaultGlyphForTarget(const std::wstring& target) {
     if (low == L"builtin:control_center") return L"\uE9E9";
     if (low.rfind(L"ms-settings:", 0) == 0) return L"\uE713";
     if (low.rfind(L"shell:appsfolder\\", 0) == 0) return L"\uE737";
+    if (low.rfind(L"shell:", 0) == 0) return L"\uE8B7";
     if (low == L"wt.exe" || low == L"powershell.exe" || low == L"cmd.exe") return L"\uE756";
     if (low == L"notepad.exe") return L"\uE70F";
     if (low == L"calc.exe") return L"\uE8EF";
@@ -213,6 +280,8 @@ std::wstring DefaultGlyphForTarget(const std::wstring& target) {
     if (low == L"control.exe") return L"\uE713";
     if (WinUtils::IsDirectory(target)) return L"\uE8B7";
     std::wstring ext = WinUtils::GetFileExtensionLower(target);
+    if (ext == L".msc" || ext == L".cpl") return L"\uE713";
+    if (ext == L".bat" || ext == L".cmd") return L"\uE756";
     if (ext == L".exe" || ext == L".lnk") return L"\uE737";
     return L"\uE8A5";
 }
@@ -241,6 +310,130 @@ std::wstring ResolveTargetPath(const std::wstring& target) {
         }
     }
     return target;
+}
+
+std::wstring LookupAppPathsRegistry(const std::wstring& cmd) {
+    std::wstring keyName = cmd;
+    if (keyName.find(L'.') == std::wstring::npos) keyName += L".exe";
+    std::wstring subKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + keyName;
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        wchar_t buf[MAX_PATH * 2] = {};
+        DWORD cb = sizeof(buf);
+        if (RegGetValueW(root, subKey.c_str(), nullptr, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, buf, &cb) == ERROR_SUCCESS && buf[0]) {
+            std::wstring path = TrimWhitespace(buf);
+            if (path.size() >= 2 && path.front() == L'"' && path.back() == L'"') {
+                path = path.substr(1, path.size() - 2);
+            }
+            if (!path.empty() && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                return path;
+            }
+        }
+    }
+    return L"";
+}
+
+std::optional<StartAppEntry> TryResolveRunCommand(const std::wstring& rawQuery) {
+    std::wstring trimmed = TrimWhitespace(rawQuery);
+    if (trimmed.size() < 2) return std::nullopt;
+
+    std::wstring low = ToLowerStr(trimmed);
+
+    // 1. Virtual shell: or ms-settings: URIs
+    if (low.rfind(L"shell:", 0) == 0 && trimmed.size() > 6 && low.rfind(L"shell:appsfolder\\", 0) != 0) {
+        StartAppEntry e;
+        e.name = trimmed;
+        e.target = trimmed;
+        e.iconGlyph = L"\uE8B7";
+        e.isCommand = true;
+        return e;
+    }
+    if (low.rfind(L"ms-settings:", 0) == 0 && trimmed.size() > 12) {
+        StartAppEntry e;
+        e.name = trimmed;
+        e.target = trimmed;
+        e.iconGlyph = L"\uE713";
+        e.isSetting = true;
+        e.isCommand = true;
+        return e;
+    }
+
+    // 2. Environment-variable or direct filesystem path (%appdata%, C:\Windows, \\server\share)
+    bool hasEnv = (trimmed.find(L'%') != std::wstring::npos);
+    bool isDirectPath = hasEnv ||
+                        trimmed.rfind(L"\\\\", 0) == 0 ||
+                        (trimmed.size() >= 3 && trimmed[1] == L':' && (trimmed[2] == L'\\' || trimmed[2] == L'/'));
+    if (isDirectPath) {
+        wchar_t expanded[MAX_PATH * 2] = {};
+        std::wstring path = trimmed;
+        if (hasEnv) {
+            DWORD n = ExpandEnvironmentStringsW(trimmed.c_str(), expanded, static_cast<DWORD>(std::size(expanded)));
+            if (n > 0 && n < std::size(expanded)) path = expanded;
+        }
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            StartAppEntry e;
+            e.name = trimmed;
+            e.target = path;
+            e.iconGlyph = DefaultGlyphForTarget(path);
+            e.isCommand = true;
+            return e;
+        }
+    }
+
+    // 3. Split into command token + optional arguments
+    std::wstring cmd;
+    std::wstring args;
+    if (trimmed.front() == L'"') {
+        size_t close = trimmed.find(L'"', 1);
+        if (close == std::wstring::npos) return std::nullopt;
+        cmd = trimmed.substr(1, close - 1);
+        args = TrimWhitespace(trimmed.substr(close + 1));
+    } else {
+        size_t sp = trimmed.find_first_of(L" \t");
+        if (sp == std::wstring::npos) {
+            cmd = trimmed;
+        } else {
+            cmd = trimmed.substr(0, sp);
+            args = TrimWhitespace(trimmed.substr(sp + 1));
+        }
+    }
+
+    if (cmd.size() < 2) return std::nullopt;
+    for (wchar_t c : cmd) {
+        if (c == L'<' || c == L'>' || c == L'|' || c == L'?' || c == L'*') return std::nullopt;
+    }
+
+    std::wstring resolved;
+    wchar_t buf[MAX_PATH] = {};
+    std::wstring ext = WinUtils::GetFileExtensionLower(cmd);
+    if (!ext.empty()) {
+        if (ext == L".exe" || ext == L".msc" || ext == L".cpl" || ext == L".com" || ext == L".cmd" || ext == L".bat") {
+            if (SearchPathW(nullptr, cmd.c_str(), nullptr, MAX_PATH, buf, nullptr) > 0) {
+                resolved = buf;
+            }
+        }
+    } else {
+        static constexpr const wchar_t* kExts[] = {L".exe", L".msc", L".cpl", L".com", L".cmd", L".bat"};
+        for (const wchar_t* tryExt : kExts) {
+            if (SearchPathW(nullptr, cmd.c_str(), tryExt, MAX_PATH, buf, nullptr) > 0) {
+                resolved = buf;
+                break;
+            }
+        }
+    }
+
+    if (resolved.empty() && cmd.find(L'\\') == std::wstring::npos && cmd.find(L'/') == std::wstring::npos) {
+        resolved = LookupAppPathsRegistry(cmd);
+    }
+
+    if (resolved.empty()) return std::nullopt;
+
+    StartAppEntry e;
+    e.name = trimmed;
+    e.target = resolved;
+    e.args = args;
+    e.iconGlyph = DefaultGlyphForTarget(resolved);
+    e.isCommand = true;
+    return e;
 }
 
 HICON ExtractShellIconForTarget(const std::wstring& target) {
@@ -452,7 +645,7 @@ void CustomStartMenu::EnsureWindow() {
     const auto& cfg = AppConfig::Instance();
     m_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-        L"WinCustomizer_StartMenu", Loc(L"Start", L"Başlat"),
+        L"WinCustomizer_StartMenu", L"Home",
         WS_POPUP,
         0, 0, cfg.startMenuWidth, cfg.startMenuHeight,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -475,7 +668,7 @@ void CustomStartMenu::EnsureWindow() {
                                        m_hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
         SendMessageW(m_searchEdit, WM_SETFONT, reinterpret_cast<WPARAM>(m_searchFont), TRUE);
         SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(Loc(L"Search apps, settings, or calculate...", L"Uygulama, ayar ara veya hesapla...")));
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps, commands, settings, or calculate...", L"Uygulama, komut, ayar ara veya hesapla...")));
         SetWindowSubclass(m_searchEdit, SearchEditSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     }
 }
@@ -489,7 +682,7 @@ void CustomStartMenu::LoadPins() {
     if (count < 0) {
         // Sensible default pins on first launch
         m_pins = {
-            {Loc(L"Custom Explorer", L"Özel Explorer"),     L"builtin:explorer",        L"\uE8B7"},
+            {L"File Manager",                               L"builtin:explorer",        L"\uE8B7"},
             {L"Terminal",                                   L"wt.exe",                  L"\uE756"},
             {Loc(L"Notepad", L"Not Defteri"),               L"notepad.exe",             L"\uE70F"},
             {Loc(L"Calculator", L"Hesap Makinesi"),         L"calc.exe",                L"\uE8EF"},
@@ -504,10 +697,11 @@ void CustomStartMenu::LoadPins() {
 
     for (int i = 0; i < count; ++i) {
         std::wstring sec = L"Pin" + std::to_wstring(i);
-        wchar_t name[256] = {}, target[MAX_PATH] = {}, icon[16] = {};
+        wchar_t name[256] = {}, target[MAX_PATH] = {}, icon[16] = {}, args[512] = {};
         GetPrivateProfileStringW(sec.c_str(), L"Name", L"", name, 256, path.c_str());
         GetPrivateProfileStringW(sec.c_str(), L"Target", L"", target, MAX_PATH, path.c_str());
         GetPrivateProfileStringW(sec.c_str(), L"Icon", L"", icon, 16, path.c_str());
+        GetPrivateProfileStringW(sec.c_str(), L"Args", L"", args, 512, path.c_str());
         if (name[0] && target[0]) {
             std::wstring glyph = icon;
             // Self-heal corrupted ANSI '?' or empty glyphs from earlier builds
@@ -516,7 +710,7 @@ void CustomStartMenu::LoadPins() {
             }
             int col = static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Col", -1, path.c_str()));
             int row = static_cast<int>(GetPrivateProfileIntW(sec.c_str(), L"Row", -1, path.c_str()));
-            m_pins.push_back({name, target, glyph, L"", false, col, row});
+            m_pins.push_back({name, target, glyph, L"", false, col, row, false, args});
         }
     }
 }
@@ -537,6 +731,9 @@ void CustomStartMenu::SavePins() const {
         WritePrivateProfileStringW(sec.c_str(), L"Name", m_pins[i].name.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"Target", m_pins[i].target.c_str(), path.c_str());
         WritePrivateProfileStringW(sec.c_str(), L"Icon", m_pins[i].iconGlyph.c_str(), path.c_str());
+        if (!m_pins[i].args.empty()) {
+            WritePrivateProfileStringW(sec.c_str(), L"Args", m_pins[i].args.c_str(), path.c_str());
+        }
         if (m_pins[i].gridCol >= 0 && m_pins[i].gridRow >= 0) {
             WritePrivateProfileStringW(sec.c_str(), L"Col", std::to_wstring(m_pins[i].gridCol).c_str(), path.c_str());
             WritePrivateProfileStringW(sec.c_str(), L"Row", std::to_wstring(m_pins[i].gridRow).c_str(), path.c_str());
@@ -549,21 +746,26 @@ void CustomStartMenu::IndexInstalledApps() {
     std::set<std::wstring> seen;
 
     // Built-in & core Windows utilities always searchable
-    auto addCore = [&](const wchar_t* name, const wchar_t* target, const wchar_t* icon) {
+    auto addCore = [&](const wchar_t* name, const wchar_t* target, const wchar_t* icon, const wchar_t* keywords = L"") {
         if (seen.insert(ToLowerStr(name)).second) {
-            m_allApps.push_back({name, target, icon});
+            StartAppEntry e;
+            e.name = name;
+            e.target = target;
+            e.iconGlyph = icon;
+            e.keywords = keywords;
+            m_allApps.push_back(std::move(e));
         }
     };
-    addCore(Loc(L"Custom Explorer", L"Özel Explorer"),    L"builtin:explorer",       L"\uE8B7");
-    addCore(Loc(L"Control Center", L"Kontrol Merkezi"),   L"builtin:control_center", L"\uE9E9");
-    addCore(Loc(L"Windows Settings", L"Windows Ayarları"),L"ms-settings:",           L"\uE713");
-    addCore(L"Terminal",                                  L"wt.exe",                 L"\uE756");
-    addCore(L"PowerShell",                                L"powershell.exe",         L"\uE756");
-    addCore(Loc(L"Command Prompt", L"Komut İstemi"),      L"cmd.exe",                L"\uE756");
-    addCore(Loc(L"Notepad", L"Not Defteri"),              L"notepad.exe",            L"\uE70F");
-    addCore(Loc(L"Calculator", L"Hesap Makinesi"),        L"calc.exe",               L"\uE8EF");
-    addCore(Loc(L"Task Manager", L"Görev Yöneticisi"),    L"taskmgr.exe",            L"\uE9D9");
-    addCore(Loc(L"Control Panel", L"Denetim Masası"),     L"control.exe",            L"\uE713");
+    addCore(L"File Manager",                              L"builtin:explorer",       L"\uE8B7", L"file manager explorer explorer.exe file explorer dosya gezgini dosya yöneticisi");
+    addCore(Loc(L"Control Center", L"Kontrol Merkezi"),   L"builtin:control_center", L"\uE9E9", L"control center kontrol merkezi doors wincustomizer");
+    addCore(Loc(L"Windows Settings", L"Windows Ayarları"),L"ms-settings:",           L"\uE713", L"settings ayarlar ms-settings");
+    addCore(L"Terminal",                                  L"wt.exe",                 L"\uE756", L"wt wt.exe windows terminal");
+    addCore(L"PowerShell",                                L"powershell.exe",         L"\uE756", L"powershell powershell.exe ps terminal");
+    addCore(Loc(L"Command Prompt", L"Komut İstemi"),      L"cmd.exe",                L"\uE756", L"cmd cmd.exe command prompt komut istemi terminal");
+    addCore(Loc(L"Notepad", L"Not Defteri"),              L"notepad.exe",            L"\uE70F", L"notepad notepad.exe not defteri");
+    addCore(Loc(L"Calculator", L"Hesap Makinesi"),        L"calc.exe",               L"\uE8EF", L"calc calc.exe calculator hesap makinesi");
+    addCore(Loc(L"Task Manager", L"Görev Yöneticisi"),    L"taskmgr.exe",            L"\uE9D9", L"taskmgr taskmgr.exe task manager görev yöneticisi");
+    addCore(Loc(L"Control Panel", L"Denetim Masası"),     L"control.exe",            L"\uE713", L"control control.exe control panel denetim masası");
 
     std::wstring commonProg = WinUtils::GetKnownFolder(FOLDERID_CommonPrograms);
     std::wstring userProg   = WinUtils::GetKnownFolder(FOLDERID_Programs);
@@ -572,6 +774,7 @@ void CustomStartMenu::IndexInstalledApps() {
     ScanAppsFolder(m_allApps, seen);
 
     AddWindowsSettingsEntries(m_allApps);
+    AddWindowsSystemToolsEntries(m_allApps);
 
     std::sort(m_allApps.begin(), m_allApps.end(), [](const StartAppEntry& a, const StartAppEntry& b) {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
@@ -580,14 +783,16 @@ void CustomStartMenu::IndexInstalledApps() {
 }
 
 void CustomStartMenu::UpdateFilteredList() {
-    m_filteredIndices.clear();
-    std::wstring q = ToLowerStr(TrimWhitespace(m_searchQuery));
+    m_filteredEntries.clear();
+    m_dynamicCommand.reset();
+    std::wstring trimmed = TrimWhitespace(m_searchQuery);
+    std::wstring q = ToLowerStr(trimmed);
     m_mathResult = q.empty() ? std::nullopt : MathEval::Evaluate(m_searchQuery);
 
     if (q.empty()) {
-        for (size_t i = 0; i < m_allApps.size(); ++i) {
-            if (!m_allApps[i].isSetting) {
-                m_filteredIndices.push_back(i);
+        for (const auto& app : m_allApps) {
+            if (!app.isSetting && !app.isCommand) {
+                m_filteredEntries.push_back(&app);
             }
         }
     } else {
@@ -600,22 +805,35 @@ void CustomStartMenu::UpdateFilteredList() {
             const auto& app = m_allApps[i];
             std::wstring nameLow = ToLowerStr(app.name);
             int rank = -1;
-            if (nameLow.rfind(q, 0) == 0) {
+
+            // Check command / executable target filename (e.g. "dxdiag.exe", "devmgmt.msc", "cmd.exe")
+            std::wstring targetFileLow;
+            std::wstring targetStemLow;
+            if (!app.isSetting && !IsVirtualOrUriTarget(app.target) && !IsAppsFolderTarget(app.target)) {
+                targetFileLow = ToLowerStr(WinUtils::GetFileName(app.target));
+                targetStemLow = StripExtension(targetFileLow);
+            }
+
+            if (nameLow == q || (!targetFileLow.empty() && (targetFileLow == q || targetStemLow == q))) {
                 rank = 0;
-            } else if (HasWordPrefix(nameLow, q)) {
+            } else if (nameLow.rfind(q, 0) == 0 ||
+                       (!targetFileLow.empty() && (app.isCommand || app.target.find(L'\\') == std::wstring::npos) &&
+                        targetFileLow.rfind(q, 0) == 0)) {
                 rank = 1;
-            } else if (nameLow.find(q) != std::wstring::npos) {
+            } else if (HasWordPrefix(nameLow, q)) {
                 rank = 2;
+            } else if (nameLow.find(q) != std::wstring::npos) {
+                rank = 3;
             } else if (!app.keywords.empty()) {
                 std::wstring kwLow = ToLowerStr(app.keywords);
                 if (HasWordPrefix(kwLow, q)) {
-                    rank = 3;
-                } else if (kwLow.find(q) != std::wstring::npos) {
                     rank = 4;
+                } else if (kwLow.find(q) != std::wstring::npos) {
+                    rank = 5;
                 }
             }
             if (rank < 0 && app.isSetting && ToLowerStr(app.target).find(q) != std::wstring::npos) {
-                rank = 5;
+                rank = 6;
             }
             if (rank >= 0) {
                 matches.push_back({i, rank});
@@ -625,8 +843,45 @@ void CustomStartMenu::UpdateFilteredList() {
             if (a.rank != b.rank) return a.rank < b.rank;
             return a.index < b.index;
         });
-        m_filteredIndices.reserve(matches.size());
-        for (const auto& m : matches) m_filteredIndices.push_back(m.index);
+
+        // Dynamic Run-command resolution (handles any executable on PATH / App Paths / .msc / .cpl / shell: / %env% / args)
+        m_dynamicCommand = TryResolveRunCommand(trimmed);
+        bool includeDynamic = m_dynamicCommand.has_value();
+        if (includeDynamic && m_dynamicCommand->args.empty()) {
+            std::wstring dynTargetLow = ToLowerStr(m_dynamicCommand->target);
+            std::wstring dynStemLow = StripExtension(ToLowerStr(WinUtils::GetFileName(m_dynamicCommand->target)));
+            for (const auto& m : matches) {
+                const auto& app = m_allApps[m.index];
+                std::wstring appResolvedLow = ToLowerStr(ResolveTargetPath(app.target));
+                if (appResolvedLow == dynTargetLow) {
+                    includeDynamic = false;
+                    break;
+                }
+                if (!IsVirtualOrUriTarget(app.target) && !IsAppsFolderTarget(app.target)) {
+                    std::wstring appStemLow = StripExtension(ToLowerStr(WinUtils::GetFileName(app.target)));
+                    if (!dynStemLow.empty() && appStemLow == dynStemLow && m.rank <= 1) {
+                        includeDynamic = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        bool explicitCmd = includeDynamic && (
+            !m_dynamicCommand->args.empty() ||
+            trimmed.find_first_of(L".\\/:%") != std::wstring::npos ||
+            matches.empty() ||
+            matches[0].rank > 1
+        );
+
+        m_filteredEntries.reserve(matches.size() + (includeDynamic ? 1 : 0));
+        if (includeDynamic && explicitCmd) {
+            m_filteredEntries.push_back(&*m_dynamicCommand);
+        }
+        for (const auto& m : matches) m_filteredEntries.push_back(&m_allApps[m.index]);
+        if (includeDynamic && !explicitCmd) {
+            m_filteredEntries.push_back(&*m_dynamicCommand);
+        }
     }
 
     m_selectedListIdx = 0;
@@ -647,7 +902,7 @@ void CustomStartMenu::SyncSearchQueryFromEdit() {
 }
 
 int CustomStartMenu::GetListRowCount() const {
-    int count = MathRowOffset() + static_cast<int>(m_filteredIndices.size());
+    int count = MathRowOffset() + static_cast<int>(m_filteredEntries.size());
     if (!TrimWhitespace(m_searchQuery).empty()) ++count;
     return count;
 }
@@ -746,12 +1001,13 @@ void CustomStartMenu::UnpinApp(const std::wstring& target) {
 }
 
 static bool CanOpenLocation(const std::wstring& t) {
-    if (t.empty() || t.rfind(L"builtin:", 0) == 0) return false;
-    return GetFileAttributesW(t.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (IsVirtualOrUriTarget(t)) return false;
+    std::wstring resolved = ResolveTargetPath(t);
+    return GetFileAttributesW(resolved.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 static void OpenFileLocation(const std::wstring& target) {
-    std::wstring path = target;
+    std::wstring path = ResolveTargetPath(target);
     std::wstring lower = path;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
     if (lower.size() > 4 && lower.substr(lower.size() - 4) == L".lnk") {
@@ -771,6 +1027,10 @@ static void OpenFileLocation(const std::wstring& target) {
             link->Release();
         }
     }
+    if (AppConfig::Instance().explorerEnabled) {
+        CustomFileExplorer::Instance().OpenAndSelect(path);
+        return;
+    }
     std::wstring args = L"/select,\"" + path + L"\"";
     ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
@@ -785,12 +1045,16 @@ void CustomStartMenu::LaunchApp(const StartAppEntry& app) {
         if (m_onOpenControlCenter) m_onOpenControlCenter();
         return;
     }
-    if (WinUtils::IsDirectory(app.target) && AppConfig::Instance().explorerEnabled) {
+    if (app.args.empty() && WinUtils::IsDirectory(app.target) && AppConfig::Instance().explorerEnabled) {
         CustomFileExplorer::Instance().OpenPath(app.target, false);
         return;
     }
     if (IsAppsFolderTarget(app.target)) {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", app.target.c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (!app.args.empty()) {
+        ShellExecuteW(nullptr, L"open", app.target.c_str(), app.args.c_str(), nullptr, SW_SHOWNORMAL);
         return;
     }
     if (!WinUtils::OpenWithDefaultApp(app.target) && app.target == L"wt.exe") {
@@ -828,9 +1092,27 @@ ID2D1Bitmap* CustomStartMenu::GetAppIconBitmap(const StartAppEntry& app) {
     return bmp.Get();
 }
 
-void CustomStartMenu::Toggle() {
-    if (IsVisible()) Hide();
-    else Show();
+void CustomStartMenu::Toggle(bool fromKeyboard) {
+    if (IsVisible()) {
+        Hide();
+    } else {
+        if (!fromKeyboard && m_lastOutsideHideTick != 0 &&
+            GetTickCount64() - m_lastOutsideHideTick < 250ULL) {
+            return;
+        }
+        Show();
+    }
+}
+
+void CustomStartMenu::NotifyGlobalMouseDown(POINT screenPt) {
+    if (!m_hwnd || !IsWindowVisible(m_hwnd)) return;
+    if (m_suppressDeactivate || DarkContextMenu::Instance().IsVisible()) return;
+    RECT wr{};
+    if (GetWindowRect(m_hwnd, &wr) && !PtInRect(&wr, screenPt)) {
+        m_lastOutsideHideTick = GetTickCount64();
+        PostMessageW(m_hwnd, kMsgStartMenuOutsideClick,
+                     static_cast<WPARAM>(screenPt.x), static_cast<LPARAM>(screenPt.y));
+    }
 }
 
 const wchar_t* CustomStartMenu::PositionName(int pos) {
@@ -936,6 +1218,7 @@ void CustomStartMenu::Show() {
     m_showAllApps = false;
     m_scrollY = 0.0f;
     m_selectedListIdx = 0;
+    m_lastOutsideHideTick = 0;
     if (m_searchEdit) SetWindowTextW(m_searchEdit, L"");
     UpdateFilteredList();
 
@@ -1121,11 +1404,11 @@ void CustomStartMenu::DrawPinCard(int pinIdx, const D2D1_RECT_F& card, float ico
 void CustomStartMenu::RefreshTheme() {
     m_appsIndexed = false;
     if (m_hwnd) {
-        SetWindowTextW(m_hwnd, Loc(L"Start", L"Başlat"));
+        SetWindowTextW(m_hwnd, L"Home");
     }
     if (m_searchEdit) {
         SendMessageW(m_searchEdit, EM_SETCUEBANNER, TRUE,
-                     reinterpret_cast<LPARAM>(Loc(L"Search apps, settings, or calculate...", L"Uygulama, ayar ara veya hesapla...")));
+                     reinterpret_cast<LPARAM>(Loc(L"Search apps, commands, settings, or calculate...", L"Uygulama, komut, ayar ara veya hesapla...")));
     }
     if (m_hwnd && IsWindowVisible(m_hwnd)) {
         IndexInstalledApps();
@@ -1434,8 +1717,8 @@ void CustomStartMenu::Paint() {
                 }
 
                 int appRow = r - mathOffset;
-                if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
-                    const auto& app = m_allApps[m_filteredIndices[appRow]];
+                if (appRow >= 0 && appRow < static_cast<int>(m_filteredEntries.size())) {
+                    const auto& app = *m_filteredEntries[appRow];
 
                     // Small app/file icon (real Shell icon if available, otherwise glyph pill)
                     if (ID2D1Bitmap* bmp = GetAppIconBitmap(app)) {
@@ -1449,12 +1732,16 @@ void CustomStartMenu::Paint() {
                     }
 
                     // Name
-                    float nameRight = app.isSetting ? (rowR.right - 148.0f) : (rowR.right - 96.0f);
+                    bool hasTag = app.isSetting || app.isCommand;
+                    float nameRight = hasTag ? (rowR.right - 148.0f) : (rowR.right - 96.0f);
                     m_d2d.DrawTextStr(app.name, D2D1::RectF(rowR.left + 44.0f, rowR.top, nameRight, rowR.bottom),
                                       m_d2d.FontBody(), Theme::TextPrimary);
 
                     if (app.isSetting) {
                         m_d2d.DrawTextStr(Loc(L"Settings", L"Ayarlar"), D2D1::RectF(rowR.right - 146.0f, rowR.top, rowR.right - 94.0f, rowR.bottom),
+                                          m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
+                    } else if (app.isCommand) {
+                        m_d2d.DrawTextStr(Loc(L"Command", L"Komut"), D2D1::RectF(rowR.right - 146.0f, rowR.top, rowR.right - 94.0f, rowR.bottom),
                                           m_d2d.FontSmall(), Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING);
                     }
 
@@ -1632,8 +1919,8 @@ void CustomStartMenu::HandleClick(float x, float y) {
             return;
         }
         int appRow = row - MathRowOffset();
-        if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
-            const auto& app = m_allApps[m_filteredIndices[appRow]];
+        if (appRow >= 0 && appRow < static_cast<int>(m_filteredEntries.size())) {
+            const auto& app = *m_filteredEntries[appRow];
             float ry = m_contentRect.top + GetListRowTop(row) - m_scrollY;
             D2D1_RECT_F pinBtn = D2D1::RectF(m_contentRect.right - 96.0f, ry + 7.0f, m_contentRect.right - 16.0f, ry + 31.0f);
             if (PtIn(pinBtn, x, y)) {
@@ -1642,7 +1929,7 @@ void CustomStartMenu::HandleClick(float x, float y) {
                 return;
             }
             LaunchApp(app);
-        } else if (appRow == static_cast<int>(m_filteredIndices.size()) && !TrimWhitespace(m_searchQuery).empty()) {
+        } else if (appRow == static_cast<int>(m_filteredEntries.size()) && !TrimWhitespace(m_searchQuery).empty()) {
             SearchOnGoogle(m_searchQuery);
         }
     }
@@ -1686,8 +1973,8 @@ void CustomStartMenu::HandleRightClick(float x, float y, POINT screenPt) {
                 return;
             }
             int appRow = row - MathRowOffset();
-            if (appRow >= 0 && appRow < static_cast<int>(m_filteredIndices.size())) {
-                StartAppEntry app = m_allApps[m_filteredIndices[appRow]];
+            if (appRow >= 0 && appRow < static_cast<int>(m_filteredEntries.size())) {
+                StartAppEntry app = *m_filteredEntries[appRow];
                 bool pinned = IsPinned(app.target);
                 m_suppressDeactivate = true;
                 std::vector<DarkMenuItem> items;
@@ -1695,8 +1982,8 @@ void CustomStartMenu::HandleRightClick(float x, float y, POINT screenPt) {
                                  [this, app]() { LaunchApp(app); }});
                 items.push_back({Loc(L"Open File Location", L"Dosya Konumuna Git"), L"", L"\uE838", false, false, false, CanOpenLocation(app.target),
                                  [this, app]() { Hide(); OpenFileLocation(app.target); }});
-                items.push_back({pinned ? Loc(L"Unpin from Start", L"Sabitlemeyi Kaldır")
-                                        : Loc(L"Pin to Start", L"Başlat Menüsüne Sabitle"), L"",
+                items.push_back({pinned ? Loc(L"Unpin from Home", L"Home'dan Kaldır")
+                                        : Loc(L"Pin to Home", L"Home'a Sabitle"), L"",
                                  pinned ? L"\uE77A" : L"\uE718", false, false, pinned, true,
                                  [this, app, pinned]() {
                                      if (pinned) UnpinApp(app.target);
@@ -1747,8 +2034,8 @@ LRESULT CALLBACK CustomStartMenu::SearchEditSubclassProc(HWND hwnd, UINT msg, WP
                     self->CopyMathResult(false);
                 } else {
                     int appRow = self->m_selectedListIdx - self->MathRowOffset();
-                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredIndices.size())) {
-                        self->LaunchApp(self->m_allApps[self->m_filteredIndices[appRow]]);
+                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredEntries.size())) {
+                        self->LaunchApp(*self->m_filteredEntries[appRow]);
                     } else if (!trimmed.empty()) {
                         self->SearchOnGoogle(trimmed);
                     }
@@ -1958,7 +2245,7 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
                 if (row >= 0 && row < totalRows) {
                     hRow = row;
                     int appRow = row - self->MathRowOffset();
-                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredIndices.size())) {
+                    if (appRow >= 0 && appRow < static_cast<int>(self->m_filteredEntries.size())) {
                         float ry = self->m_contentRect.top + self->GetListRowTop(row) - self->m_scrollY;
                         D2D1_RECT_F pinBtn = D2D1::RectF(self->m_contentRect.right - 96.0f, ry + 7.0f, self->m_contentRect.right - 16.0f, ry + 31.0f);
                         if (PtIn(pinBtn, x, y)) hRowPin = row;
@@ -1978,7 +2265,7 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         if (hFoot == 0) {
-            UiTooltip::Instance().Update(hwnd, Loc(L"File Explorer", L"Dosya Yöneticisi"), self->m_footerBtns[0]);
+            UiTooltip::Instance().Update(hwnd, L"File Manager", self->m_footerBtns[0]);
         } else if (hFoot == 1) {
             UiTooltip::Instance().Update(hwnd, Loc(L"Lock", L"Kilitle"), self->m_footerBtns[1]);
         } else if (hFoot == 2) {
@@ -2083,6 +2370,16 @@ LRESULT CALLBACK CustomStartMenu::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
         self->m_scrollY -= (delta / 120.0f) * (kListRowH * 2.5f);
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case kMsgStartMenuOutsideClick: {
+        if (self->IsVisible() && !self->m_suppressDeactivate && !DarkContextMenu::Instance().IsVisible()) {
+            POINT pt{static_cast<LONG>(wParam), static_cast<LONG>(lParam)};
+            RECT wr{};
+            if (GetWindowRect(hwnd, &wr) && !PtInRect(&wr, pt)) {
+                self->Hide();
+            }
+        }
         return 0;
     }
     case WM_ACTIVATE:

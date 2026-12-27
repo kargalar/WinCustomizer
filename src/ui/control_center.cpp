@@ -22,6 +22,7 @@
 #include "modules/monitor_switcher.h"
 #include "modules/notification_manager.h"
 #include "modules/text_capture.h"
+#include "modules/text_translator.h"
 #include "modules/weather_service.h"
 #include "modules/window_manager.h"
 #include <algorithm>
@@ -47,7 +48,7 @@ constexpr COLORREF kSwatches[kSwatchCount] = {
     RGB(236, 72, 153)   // Pink
 };
 
-constexpr float kHeaderH = 68.0f;
+constexpr float kHeaderH = 0.0f;
 constexpr float kSidebarW = 216.0f;
 constexpr float kShortcutsTopH = 56.0f;
 constexpr float kCtxTopH = 88.0f;
@@ -63,6 +64,7 @@ enum TabId {
     TAB_SHORTCUTS,
     TAB_CLIPBOARD,
     TAB_OCR,
+    TAB_TRANSLATOR,
     TAB_LOCKSMITH,
     TAB_ACTION_CENTER,
     TAB_MEDIA_MON,
@@ -85,14 +87,15 @@ constexpr TabMeta kTabs[TAB_COUNT] = {
     {TAB_THEME,     L"GENERAL", L"GENEL",    L"\uE790", L"Theme & Color",        L"Tema & Renk",        false, false},
     {TAB_CURSORS,   nullptr,    nullptr,     L"\uE962", L"Mouse Cursors",        L"Fare İmleçleri",     false, false},
     {TAB_SYSTEM,    nullptr,    nullptr,     L"\uE713", L"System & Performance", L"Sistem & Performans",false, false},
-    {TAB_START,     L"MODULES", L"MODÜLLER", L"\uE80F", L"Start Menu",           L"Başlat Menüsü",      false, true},
+    {TAB_START,     L"MODULES", L"MODÜLLER", L"\uE80F", L"Home",                 L"Home",               false, true},
     {TAB_WM,        nullptr,    nullptr,     L"\uF0E2", L"Window Manager",       L"Pencere Yöneticisi", false, true},
-    {TAB_EXPLORER,  nullptr,    nullptr,     L"\uE8B7", L"File Explorer",        L"Dosya Yöneticisi",   true,  true},
+    {TAB_EXPLORER,  nullptr,    nullptr,     L"\uE8B7", L"File Manager",         L"File Manager",       true,  true},
     {TAB_CTX,       nullptr,    nullptr,     L"\uE700", L"Context Menu",         L"Sağ Tık Menüsü",     false, true},
-    {TAB_TASKBAR,   nullptr,    nullptr,     L"\uE75B", L"Taskbar",              L"Görev Çubuğu",       false, true},
+    {TAB_TASKBAR,   nullptr,    nullptr,     L"\uE75B", L"Status",               L"Status",             false, true},
     {TAB_SHORTCUTS, nullptr,    nullptr,     L"\uE765", L"Shortcuts",            L"Kısayollar",         false, true},
     {TAB_CLIPBOARD, nullptr,    nullptr,     L"\uE77F", L"Clipboard History",    L"Pano Geçmişi",       false, true},
     {TAB_OCR,       nullptr,    nullptr,     L"\uE8C8", L"Screen OCR",           L"Ekran OCR",          false, true},
+    {TAB_TRANSLATOR,nullptr,    nullptr,     L"\uE774", L"Translator",           L"Çeviri",             false, true},
     {TAB_LOCKSMITH, nullptr,    nullptr,     L"\uE72E", L"File Locksmith",       L"Kilit Bulucu",       false, true},
     {TAB_ACTION_CENTER,  nullptr,    nullptr,     L"\uE9E9", L"Action Center",        L"Eylem Merkezi",      false, true},
     {TAB_MEDIA_MON,      nullptr,    nullptr,     L"\uE7F4", L"Media & Monitor",      L"Medya & Monitör",    false, true},
@@ -108,6 +111,7 @@ bool IsTabModuleEnabled(TabId id, const AppConfig& cfg) {
     case TAB_SHORTCUTS: return cfg.shortcutsEnabled;
     case TAB_CLIPBOARD: return cfg.clipboardEnabled;
     case TAB_OCR:       return cfg.textCaptureEnabled;
+    case TAB_TRANSLATOR:return cfg.translatorEnabled;
     case TAB_LOCKSMITH:     return cfg.fileLocksmithEnabled;
     case TAB_ACTION_CENTER: return cfg.quickSettingsEnabled || cfg.notificationsEnabled;
     case TAB_MEDIA_MON:     return cfg.mediaFlyoutEnabled || cfg.monitorSwitcherEnabled;
@@ -254,6 +258,19 @@ enum ZoneId {
     Z_OCR_TRANSLATE_LANG,
     Z_OCR_TRANSLATE_SHORTCUT,
     Z_OCR_TRANSLATE_CONFLICT,
+
+    Z_TRANS_MASTER = 2700,
+    Z_TRANS_SHORTCUT,
+    Z_TRANS_CONFLICT,
+    Z_TRANS_MODE_PAIR,
+    Z_TRANS_MODE_FOREIGN,
+    Z_TRANS_MODE_FIXED,
+    Z_TRANS_PRIMARY_LANG,
+    Z_TRANS_SECONDARY_LANG,
+    Z_TRANS_SWAP_LANGS,
+    Z_TRANS_REPLACE,
+    Z_TRANS_RESTORE_CLIP,
+    Z_TRANS_SHOW_TOAST,
 
     Z_LOCKSMITH_MASTER = 475,
     Z_LOCKSMITH_SCAN_FOLDER,
@@ -485,11 +502,11 @@ struct CtxItemMeta {
 constexpr int kCtxItemCount = 22;
 constexpr CtxItemMeta kCtxItems[kCtxItemCount] = {
     {L"open",                 L"Open",               L"Aç",                      Z_CTX_ITEM_OPEN,           &AppConfig::ctxShowOpen},
-    {L"open_explorer",        L"Custom Explorer",    L"Özel Explorer",           Z_CTX_ITEM_OPEN_EXPLORER,  &AppConfig::ctxShowOpenExplorer},
+    {L"open_explorer",        L"File Manager",       L"File Manager",            Z_CTX_ITEM_OPEN_EXPLORER,  &AppConfig::ctxShowOpenExplorer},
     {L"terminal",             L"Open in Terminal",   L"Terminalde Aç",           Z_CTX_ITEM_TERMINAL,       &AppConfig::ctxShowTerminal},
     {L"folder_icon",          L"Folder Icon",        L"Klasör İkonu",            Z_CTX_ITEM_FOLDER_ICON,    &AppConfig::ctxShowFolderIcon},
     {L"file_locksmith",       L"File Locksmith",     L"Kilit Bulucu",            Z_CTX_ITEM_FILE_LOCKSMITH, &AppConfig::ctxShowFileLocksmith},
-    {L"pin_start",            L"Pin to Start",       L"Başlat'a Sabitle",        Z_CTX_ITEM_PIN_START,      &AppConfig::ctxShowPinStart},
+    {L"pin_start",            L"Pin to Home",        L"Home'a Sabitle",          Z_CTX_ITEM_PIN_START,      &AppConfig::ctxShowPinStart},
     {L"new_folder",           L"New Folder",         L"Yeni Klasör",             Z_CTX_ITEM_NEW_FOLDER,     &AppConfig::ctxShowNewFolder},
     {L"new_text",             L"New Text File",      L"Yeni Metin",              Z_CTX_ITEM_NEW_TEXT,       &AppConfig::ctxShowNewTextFile},
     {L"cut",                  L"Cut",                L"Kes",                     Z_CTX_ITEM_CUT,            &AppConfig::ctxShowCut},
@@ -601,7 +618,7 @@ void ControlCenter::EnsureWindow() {
     int sy = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
 
     m_hwnd = CreateWindowExW(
-        0, L"WinCustomizer_ControlCenter", Loc(L"WinCustomizer — Control Center", L"WinCustomizer — Kontrol Merkezi"),
+        0, L"WinCustomizer_ControlCenter", Loc(L"doors — Control Center", L"doors — Kontrol Merkezi"),
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         sx, sy, w, h,
         nullptr, nullptr, GetModuleHandleW(nullptr), this);
@@ -719,13 +736,16 @@ void ControlCenter::NavigateToConflict(const ShortcutConflict& conflict) {
     case ShortcutSourceKind::TextCapture:
         targetTab = static_cast<int>(TAB_OCR);
         break;
+    case ShortcutSourceKind::Translator:
+        targetTab = static_cast<int>(TAB_TRANSLATOR);
+        break;
     case ShortcutSourceKind::Clipboard:
         targetTab = static_cast<int>(TAB_CLIPBOARD);
         break;
     case ShortcutSourceKind::BuiltIn: {
         const auto& lbl = conflict.label;
         const auto& trig = conflict.triggerText;
-        if (trig == L"Win+E" || lbl.find(L"Dosya Gezgini") != std::wstring::npos || lbl.find(L"File Explorer") != std::wstring::npos) {
+        if (trig == L"Win+E" || lbl.find(L"File Manager") != std::wstring::npos || lbl.find(L"Dosya Gezgini") != std::wstring::npos || lbl.find(L"File Explorer") != std::wstring::npos) {
             targetTab = static_cast<int>(TAB_EXPLORER);
         } else if (trig == L"Win+N" || trig == L"Win+A" || lbl.find(L"Bildirim") != std::wstring::npos || lbl.find(L"Notification") != std::wstring::npos) {
             targetTab = static_cast<int>(TAB_ACTION_CENTER);
@@ -780,28 +800,6 @@ void ControlCenter::Paint() {
     m_scrollY = std::clamp(m_scrollY, 0.0f, maxScroll);
     float maxSideScroll = std::max(0.0f, m_sidebarContentHeight - viewH);
     m_sidebarScrollY = std::clamp(m_sidebarScrollY, 0.0f, maxSideScroll);
-
-    // FIXED HEADER
-    {
-        float y = 13.0f;
-        D2D1_RECT_F badge = D2D1::RectF(pad, y + 3.0f, pad + 36.0f, y + 39.0f);
-        m_d2d.FillRoundRect(badge, 10.0f, Theme::Accent);
-        m_d2d.DrawTextStr(L"\uE713", badge, m_d2d.FontIcon(), Theme::AccentText, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        m_d2d.DrawTextStr(L"WinCustomizer", D2D1::RectF(pad + 48.0f, y, pad + 340.0f, y + 25.0f),
-                          m_d2d.FontTitle(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(Loc(L"Modular Windows Customization Suite", L"Modüler Windows Özelleştirme Paketi"), D2D1::RectF(pad + 48.0f, y + 24.0f, pad + 360.0f, y + 43.0f),
-                          m_d2d.FontSmall(), Theme::TextSecondary);
-
-        std::wostringstream oss;
-        oss << std::fixed << std::setprecision(1) << m_memMB << L" MB RAM";
-        D2D1_RECT_F ramPill = D2D1::RectF(sz.width - pad - 122.0f, y + 8.0f, sz.width - pad, y + 35.0f);
-        m_d2d.FillRoundRect(ramPill, 13.0f, Theme::SuccessSoft);
-        m_d2d.StrokeRoundRect(ramPill, 13.0f, Theme::Success, 1.0f);
-        m_d2d.DrawTextStr(oss.str(), ramPill, m_d2d.FontMono(), Theme::Success, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-        m_d2d.DrawLine(0.0f, headerH - 1.0f, sz.width, headerH - 1.0f, Theme::BorderSubtle, 1.0f);
-    }
 
     // LEFT SIDEBAR (MODULE TABS)
     {
@@ -977,13 +975,13 @@ void ControlCenter::Paint() {
                               m_d2d.FontBody(), Theme::TextPrimary);
             D2D1_RECT_F szDec = D2D1::RectF(card.left + 134.0f, rowY + 1.0f, card.left + 162.0f, rowY + 27.0f);
             D2D1_RECT_F szInc = D2D1::RectF(card.left + 220.0f, rowY + 1.0f, card.left + 248.0f, rowY + 27.0f);
-            m_d2d.DrawButton(szDec, L"−", false, m_hoverZoneId == Z_CUR_SIZE_DEC, m_cursorBaseSize <= 32);
+            m_d2d.DrawButton(szDec, L"−", false, m_hoverZoneId == Z_CUR_SIZE_DEC, m_cursorBaseSize <= CursorThemeManager::kMinCursorSize);
             m_d2d.DrawTextStr(std::to_wstring(m_cursorBaseSize) + L"px",
                               D2D1::RectF(szDec.right, rowY, szInc.left, rowY + 28.0f),
                               m_d2d.FontMono(), Theme::TextPrimary, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_d2d.DrawButton(szInc, L"+", false, m_hoverZoneId == Z_CUR_SIZE_INC, m_cursorBaseSize >= 128);
-            if (m_cursorBaseSize > 32) m_zones.push_back({Z_CUR_SIZE_DEC, szDec});
-            if (m_cursorBaseSize < 128) m_zones.push_back({Z_CUR_SIZE_INC, szInc});
+            m_d2d.DrawButton(szInc, L"+", false, m_hoverZoneId == Z_CUR_SIZE_INC, m_cursorBaseSize >= CursorThemeManager::kMaxCursorSize);
+            if (m_cursorBaseSize > CursorThemeManager::kMinCursorSize) m_zones.push_back({Z_CUR_SIZE_DEC, szDec});
+            if (m_cursorBaseSize < CursorThemeManager::kMaxCursorSize) m_zones.push_back({Z_CUR_SIZE_INC, szInc});
 
             // Cursor Shadow toggle
             drawSubToggleRow(card.left + 12.0f, card.top + 108.0f, w - 24.0f,
@@ -1016,7 +1014,7 @@ void ControlCenter::Paint() {
             m_d2d.DrawTextStr(Loc(L"Built-in Themes", L"Hazır Temalar"),
                               D2D1::RectF(card.left + 18.0f, card.top + 12.0f, card.right - 18.0f, card.top + 34.0f),
                               m_d2d.FontHeading(), Theme::TextPrimary);
-            m_d2d.DrawTextStr(Loc(L"High-DPI multi-size vector cursors (32 / 48 / 64px) — click any theme to apply", L"Yüksek DPI çok boyutlu vektör imleçler (32 / 48 / 64px) — uygulamak için tıklayın"),
+            m_d2d.DrawTextStr(Loc(L"High-DPI multi-size vector cursors (32 / 48 / 64 / 96 / 128px) — click any theme to apply", L"Yüksek DPI çok boyutlu vektör imleçler (32 / 48 / 64 / 96 / 128px) — uygulamak için tıklayın"),
                               D2D1::RectF(card.left + 18.0f, card.top + 33.0f, card.right - 18.0f, card.top + 51.0f),
                               m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -1291,7 +1289,7 @@ void ControlCenter::Paint() {
 
         m_d2d.DrawTextStr(L"\uE80F", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(Loc(L"Custom Start Menu", L"Özel Başlat Menüsü"),
+        m_d2d.DrawTextStr(L"Home",
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 180.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
         m_d2d.DrawTextStr(Loc(L"App pinning, instant search, and customizable size, grid, and buttons", L"Uygulama sabitleme, anlık arama ve özelleştirilebilir boyut, ızgara ve butonlar"),
@@ -1309,7 +1307,7 @@ void ControlCenter::Paint() {
         m_d2d.DrawLine(card.left + 14.0f, card.top + 60.0f, card.right - 14.0f, card.top + 60.0f, Theme::BorderSubtle, 1.0f);
 
         drawSubToggleRow(card.left + 12.0f, card.top + 68.0f, w - 24.0f,
-                         Loc(L"Redirect Windows (Win) key to Custom Start Menu", L"Windows (Win) tuşunu Özel Başlat Menüsüne yönlendir"), cfg.interceptWinKey, Z_START_WIN_KEY, cfg.startMenuEnabled);
+                         Loc(L"Redirect Windows (Win) key to Home", L"Windows (Win) tuşunu Home menüsüne yönlendir"), cfg.interceptWinKey, Z_START_WIN_KEY, cfg.startMenuEnabled);
         drawSubToggleRow(card.left + 12.0f, card.top + 102.0f, w - 24.0f,
                          Loc(L"Show pinned items as icons only", L"Sabitlenen öğeleri sadece simge olarak göster"), cfg.startMenuIconsOnly, Z_START_ICONS_ONLY, cfg.startMenuEnabled);
         drawSubToggleRow(card.left + 12.0f, card.top + 136.0f, w - 24.0f,
@@ -1394,7 +1392,7 @@ void ControlCenter::Paint() {
             {Loc(L"All Apps", L"Tüm Uygulamalar"),      cfg.startShowAllAppsBtn,  Z_START_BTN_ALLAPPS},
             {Loc(L"+ Add", L"+ Ekle"),                  cfg.startShowAddBtn,      Z_START_BTN_ADD},
             {Loc(L"User Name", L"Kullanıcı Adı"),       cfg.startShowUser,        Z_START_BTN_USER},
-            {Loc(L"Explorer Icon", L"Explorer İkonu"),  cfg.startShowExplorerBtn, Z_START_BTN_EXPLORER},
+            {Loc(L"File Manager Icon", L"File Manager İkonu"), cfg.startShowExplorerBtn, Z_START_BTN_EXPLORER},
             {Loc(L"Lock", L"Kilitle"),                  cfg.startShowLockBtn,     Z_START_BTN_LOCK},
             {Loc(L"Sleep", L"Uyku"),                    cfg.startShowSleepBtn,    Z_START_BTN_SLEEP},
             {Loc(L"⏻ Power Menu", L"⏻ Güç Menüsü"),     cfg.startShowPowerBtn,    Z_START_BTN_POWER}
@@ -1717,9 +1715,9 @@ void ControlCenter::Paint() {
         m_d2d.StrokeRoundRect(card, 12.0f, cfg.explorerEnabled ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
 
         m_d2d.DrawFolderGlyph(card.left + 16.0f, card.top + 17.0f, 20.0f, Theme::FolderColor);
-        m_d2d.DrawTextStr(Loc(L"Custom File Explorer", L"Özel Dosya Yöneticisi"), D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 180.0f, card.top + 34.0f),
+        m_d2d.DrawTextStr(L"File Manager", D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 180.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(Loc(L"Tabbed, dark-themed, ultra-fast file explorer", L"Sekmeli, karanlık temalı ve ultra hızlı dosya gezgini"),
+        m_d2d.DrawTextStr(Loc(L"Tabbed, dark-themed, ultra-fast file manager", L"Sekmeli, karanlık temalı ve ultra hızlı dosya yöneticisi"),
                           D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 180.0f, card.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -1735,9 +1733,9 @@ void ControlCenter::Paint() {
 
         bool expEn = cfg.explorerEnabled;
         float sy = card.top + 70.0f;
-        drawSubToggleRow(card.left + 12.0f, sy,          w - 24.0f, Loc(L"Redirect Win + E shortcut to Custom Explorer", L"Win + E kısayolunu Özel Explorer'a yönlendir"), cfg.interceptWinE, Z_EXPLORER_WIN_E, expEn);
-        drawSubToggleRow(card.left + 12.0f, sy + 36.0f,  w - 24.0f, Loc(L"Open folders with Custom Explorer by default (Safe HKCU)", L"Klasörleri varsayılan olarak Özel Explorer ile aç (Güvenli HKCU)"), cfg.registerFolderOpen, Z_EXPLORER_REG_FOLDER, expEn);
-        drawSubToggleRow(card.left + 12.0f, sy + 72.0f,  w - 24.0f, Loc(L"Intercept system-wide 'Open Folder' dialogs", L"Sistem genelindeki 'Klasör Seç' pencerelerini Özel Explorer ile aç"), cfg.explorerInterceptFolderDialog, Z_EXPLORER_INTERCEPT_FOLDER, expEn);
+        drawSubToggleRow(card.left + 12.0f, sy,          w - 24.0f, Loc(L"Redirect Win + E shortcut to File Manager", L"Win + E kısayolunu File Manager'a yönlendir"), cfg.interceptWinE, Z_EXPLORER_WIN_E, expEn);
+        drawSubToggleRow(card.left + 12.0f, sy + 36.0f,  w - 24.0f, Loc(L"Open folders with File Manager by default (Safe HKCU)", L"Klasörleri varsayılan olarak File Manager ile aç (Güvenli HKCU)"), cfg.registerFolderOpen, Z_EXPLORER_REG_FOLDER, expEn);
+        drawSubToggleRow(card.left + 12.0f, sy + 72.0f,  w - 24.0f, Loc(L"Intercept system-wide 'Open Folder' dialogs", L"Sistem genelindeki 'Klasör Seç' pencerelerini File Manager ile aç"), cfg.explorerInterceptFolderDialog, Z_EXPLORER_INTERCEPT_FOLDER, expEn);
         drawSubToggleRow(card.left + 12.0f, sy + 108.0f, w - 24.0f, Loc(L"Replace Windows 'Open With' dialog with custom dark panel", L"Windows 'Birlikte Aç' penceresini özel karanlık panel ile değiştir"), cfg.explorerInterceptOpenWith, Z_EXPLORER_INTERCEPT_OPENWITH, expEn);
         drawSubToggleRow(card.left + 12.0f, sy + 144.0f, w - 24.0f, Loc(L"Show hidden and system files", L"Gizli ve sistem dosyalarını göster"), cfg.showHiddenFiles, Z_EXPLORER_HIDDEN, expEn);
         drawSubToggleRow(card.left + 12.0f, sy + 180.0f, w - 24.0f, Loc(L"Show Recycle Bin in Quick Access", L"Hızlı Erişimde Geri Dönüşüm Kutusunu göster"), cfg.explorerShowRecycleBin, Z_EXPLORER_RECYCLE_BIN, expEn);
@@ -1779,7 +1777,7 @@ void ControlCenter::Paint() {
         m_d2d.DrawTextStr(Loc(L"Panel Colors", L"Panel Renkleri"),
                           D2D1::RectF(colCard.left + 46.0f, colCard.top + 12.0f, colCard.right - 130.0f, colCard.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
-        m_d2d.DrawTextStr(Loc(L"Customize the background color of each File Explorer panel", L"Dosya Yöneticisindeki her panelin arkaplan rengini özelleştirin"),
+        m_d2d.DrawTextStr(Loc(L"Customize the background color of each File Manager panel", L"File Manager'daki her panelin arkaplan rengini özelleştirin"),
                           D2D1::RectF(colCard.left + 46.0f, colCard.top + 33.0f, colCard.right - 130.0f, colCard.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -1934,7 +1932,7 @@ void ControlCenter::Paint() {
 
         m_d2d.DrawTextStr(L"\uE75B", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
                           m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(Loc(L"Custom Taskbar — Appearance", L"Özel Görev Çubuğu — Görünüm"),
+        m_d2d.DrawTextStr(Loc(L"Status — Appearance", L"Status — Görünüm"),
                           D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 80.0f, card.top + 34.0f),
                           m_d2d.FontHeading(), Theme::TextPrimary);
         m_d2d.DrawTextStr(Loc(L"Size, Dock/Full Bottom layout, opacity, background color, and auto-hide", L"Boyut, Dock/Tam Alt yerleşimi, opaklık, arkaplan rengi ve otomatik gizleme"),
@@ -2051,7 +2049,7 @@ void ControlCenter::Paint() {
 
             m_d2d.DrawTextStr(L"\uE74C", D2D1::RectF(wCard.left + 16.0f, wCard.top + 14.0f, wCard.left + 38.0f, wCard.top + 38.0f),
                               m_d2d.FontIcon(), en ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-            m_d2d.DrawTextStr(Loc(L"Taskbar Zones & Items (Left • Center • Right)", L"Görev Çubuğu Bölgeleri & Öğeler (Sol • Orta • Sağ)"),
+            m_d2d.DrawTextStr(Loc(L"Status Zones & Items (Left • Center • Right)", L"Status Bölgeleri & Öğeler (Sol • Orta • Sağ)"),
                               D2D1::RectF(wCard.left + 46.0f, wCard.top + 11.0f, wCard.right - 146.0f, wCard.top + 33.0f),
                               m_d2d.FontHeading(), en ? Theme::TextPrimary : Theme::TextMuted);
             m_d2d.DrawTextStr(Loc(L"Freely move any item between Left, Center, and Right zones and reorder Left → Right with ↑ / ↓", L"Herhangi bir öğeyi Sol, Orta ve Sağ bölgeler arasında taşıyın ve ↑ / ↓ ile soldan sağa sıralayın"),
@@ -2185,10 +2183,10 @@ void ControlCenter::Paint() {
                 for (size_t wi = 0; wi < widCount; ++wi) {
                     const auto& wid = activeList[wi];
                     if (wid == L"start") {
-                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE80F", Loc(L"Start Button", L"Başlat Butonu"), cfg.taskbarShowStart, Z_TB_START);
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE80F", Loc(L"Home Button", L"Home Butonu"), cfg.taskbarShowStart, Z_TB_START);
                         wy += 42.0f + 10.0f;
                     } else if (wid == L"explorer") {
-                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE8B7", Loc(L"Custom Explorer Button", L"Özel Explorer Butonu"), cfg.taskbarShowExplorer, Z_TB_EXPLORER);
+                        drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE8B7", Loc(L"File Manager Button", L"File Manager Butonu"), cfg.taskbarShowExplorer, Z_TB_EXPLORER);
                         wy += 42.0f + 10.0f;
                     } else if (wid == L"apps") {
                         drawZoneItemBox(wi, widCount, wy, 42.0f, L"\uE737", Loc(L"Running Applications", L"Açık Uygulamalar"), true, 0);
@@ -2416,10 +2414,10 @@ void ControlCenter::Paint() {
 
         m_d2d.DrawTextStr(L"\uE962", D2D1::RectF(gCard.left + 16.0f, gCard.top + 15.0f, gCard.left + 38.0f, gCard.top + 39.0f),
                           m_d2d.FontIcon(), en ? Theme::AccentHover : Theme::TextMuted, DWRITE_TEXT_ALIGNMENT_CENTER);
-        m_d2d.DrawTextStr(Loc(L"Taskbar Mouse Shortcuts & Gestures", L"Görev Çubuğu Fare Kısayolları & Jestler"),
+        m_d2d.DrawTextStr(Loc(L"Status Mouse Shortcuts & Gestures", L"Status Fare Kısayolları & Jestler"),
                           D2D1::RectF(gCard.left + 46.0f, gCard.top + 12.0f, gCard.right - 166.0f, gCard.top + 34.0f),
                           m_d2d.FontHeading(), en ? Theme::TextPrimary : Theme::TextMuted);
-        m_d2d.DrawTextStr(Loc(L"Configure click and scroll wheel actions for left and right taskbar halves", L"Sol ve sağ bölgeler (görev çubuğunun sol/sağ yarısı) için tıklama ve tekerlek hareketlerini ayarlayın"),
+        m_d2d.DrawTextStr(Loc(L"Configure click and scroll wheel actions for left and right Status halves", L"Sol ve sağ bölgeler (Status çubuğunun sol/sağ yarısı) için tıklama ve tekerlek hareketlerini ayarlayın"),
                           D2D1::RectF(gCard.left + 46.0f, gCard.top + 33.0f, gCard.right - 166.0f, gCard.top + 51.0f),
                           m_d2d.FontSmall(), Theme::TextSecondary);
 
@@ -2507,7 +2505,7 @@ void ControlCenter::Paint() {
             gy += 37.0f;
         }
 
-        m_d2d.DrawTextStr(Loc(L"Tip: Scroll gestures work anywhere in the zone. Shift + Right Click always opens the taskbar menu.", L"İpucu: Tekerlek hareketleri bölgenin her yerinde çalışır. Shift + Sağ Tık her zaman görev çubuğu menüsünü açar."),
+        m_d2d.DrawTextStr(Loc(L"Tip: Scroll gestures work anywhere in the zone. Shift + Right Click always opens the Status menu.", L"İpucu: Tekerlek hareketleri bölgenin her yerinde çalışır. Shift + Sağ Tık her zaman Status menüsünü açar."),
                           D2D1::RectF(gCard.left + 20.0f, gCard.bottom - 26.0f, gCard.right - 16.0f, gCard.bottom - 6.0f),
                           m_d2d.FontSmall(), Theme::TextMuted);
 
@@ -2957,6 +2955,182 @@ void ControlCenter::Paint() {
             m_d2d.StrokeRoundRect(trScBtn, 6.0f, Theme::Warning, 1.2f);
         }
         if (en) m_zones.push_back({Z_OCR_TRANSLATE_SHORTCUT, trScBtn});
+
+        y += cardH + 14.0f;
+    } break;
+
+    case TAB_TRANSLATOR:
+    // Inline Selected-Text Translator
+    {
+        bool en = cfg.translatorEnabled;
+        std::wstring pShort = TextTranslator::GetLangShortCode(cfg.translatorPrimaryLang);
+        std::wstring sShort = TextTranslator::GetLangShortCode(cfg.translatorSecondaryLang);
+
+        float cardH = 382.0f;
+        D2D1_RECT_F card = D2D1::RectF(pad, y, pad + w, y + cardH);
+        m_d2d.FillRoundRect(card, 12.0f, Theme::BgSurface);
+        m_d2d.StrokeRoundRect(card, 12.0f, en ? Theme::BorderAccent : Theme::BorderSubtle, 1.0f);
+
+        std::wstring scDisp = cfg.translatorShortcut.empty() ? std::wstring(Loc(L"Unassigned", L"Atanmadı")) : cfg.translatorShortcut;
+        m_d2d.DrawTextStr(L"\uE774", D2D1::RectF(card.left + 16.0f, card.top + 15.0f, card.left + 38.0f, card.top + 39.0f),
+                          m_d2d.FontIcon(), Theme::AccentHover, DWRITE_TEXT_ALIGNMENT_CENTER);
+        m_d2d.DrawTextStr(std::wstring(Loc(L"Selection Translator (", L"Seçili Metin Çevirici (")) + scDisp + L")",
+                          D2D1::RectF(card.left + 46.0f, card.top + 12.0f, card.right - 80.0f, card.top + 34.0f),
+                          m_d2d.FontHeading(), Theme::TextPrimary);
+        m_d2d.DrawTextStr(Loc(L"Press shortcut while text is selected in any input field to translate it in place",
+                              L"Herhangi bir metin alanında metin seçiliyken kısayola basarak anında çevirin"),
+                          D2D1::RectF(card.left + 46.0f, card.top + 33.0f, card.right - 80.0f, card.top + 51.0f),
+                          m_d2d.FontSmall(), Theme::TextSecondary);
+
+        D2D1_RECT_F masterTog = D2D1::RectF(card.right - 56.0f, card.top + 17.0f, card.right - 14.0f, card.top + 40.0f);
+        m_d2d.DrawToggleSwitch(masterTog, en, m_hoverZoneId == Z_TRANS_MASTER);
+        m_zones.push_back({Z_TRANS_MASTER, masterTog});
+
+        m_d2d.DrawLine(card.left + 14.0f, card.top + 60.0f, card.right - 14.0f, card.top + 60.0f, Theme::BorderSubtle, 1.0f);
+
+        // Row 1: Translation Mode selector (3 buttons)
+        float sy = card.top + 72.0f;
+        m_d2d.DrawTextStr(Loc(L"Translation Mode", L"Çeviri Modu"),
+                          D2D1::RectF(card.left + 20.0f, sy, card.right - 20.0f, sy + 20.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+
+        float modeBtnY = sy + 24.0f;
+        float modeBtnW = (card.right - card.left - 40.0f - 16.0f) / 3.0f;
+        D2D1_RECT_F mBtn0 = D2D1::RectF(card.left + 20.0f, modeBtnY, card.left + 20.0f + modeBtnW, modeBtnY + 30.0f);
+        D2D1_RECT_F mBtn1 = D2D1::RectF(mBtn0.right + 8.0f, modeBtnY, mBtn0.right + 8.0f + modeBtnW, modeBtnY + 30.0f);
+        D2D1_RECT_F mBtn2 = D2D1::RectF(mBtn1.right + 8.0f, modeBtnY, card.right - 20.0f, modeBtnY + 30.0f);
+
+        std::wstring lblMode0 = sShort + L" \u2194 " + pShort + Loc(L" (Pair)", L" (Çift Yönlü)");
+        std::wstring lblMode1 = std::wstring(Loc(L"Foreign \u2192 ", L"Yabancı \u2192 ")) + pShort + L", " + pShort + L" \u2192 " + sShort;
+        std::wstring lblMode2 = std::wstring(Loc(L"All \u2192 ", L"Tümü \u2192 ")) + pShort;
+
+        m_d2d.DrawButton(mBtn0, lblMode0, cfg.translatorMode == 0, en && m_hoverZoneId == Z_TRANS_MODE_PAIR, !en);
+        m_d2d.DrawButton(mBtn1, lblMode1, cfg.translatorMode == 1, en && m_hoverZoneId == Z_TRANS_MODE_FOREIGN, !en);
+        m_d2d.DrawButton(mBtn2, lblMode2, cfg.translatorMode == 2, en && m_hoverZoneId == Z_TRANS_MODE_FIXED, !en);
+        if (en) {
+            m_zones.push_back({Z_TRANS_MODE_PAIR, mBtn0});
+            m_zones.push_back({Z_TRANS_MODE_FOREIGN, mBtn1});
+            m_zones.push_back({Z_TRANS_MODE_FIXED, mBtn2});
+        }
+
+        // Mode description hint
+        std::wstring modeHint;
+        if (cfg.translatorMode == 0) {
+            modeHint = std::wstring(Loc(L"Translates ", L"")) +
+                       TextTranslator::GetLangDisplayName(cfg.translatorSecondaryLang) +
+                       Loc(L" to ", L" \u2192 ") +
+                       TextTranslator::GetLangDisplayName(cfg.translatorPrimaryLang) +
+                       Loc(L" and vice versa; other languages are skipped.",
+                           L" ve tersi yönde çevirir; diğer diller atlanır.");
+        } else if (cfg.translatorMode == 1) {
+            modeHint = std::wstring(Loc(L"Translates all foreign languages to ", L"Tüm yabancı dilleri ")) +
+                       TextTranslator::GetLangDisplayName(cfg.translatorPrimaryLang) +
+                       Loc(L", and ", L" diline; ") +
+                       TextTranslator::GetLangDisplayName(cfg.translatorPrimaryLang) +
+                       Loc(L" to ", L" metinlerini ") +
+                       TextTranslator::GetLangDisplayName(cfg.translatorSecondaryLang) +
+                       Loc(L".", L" diline çevirir.");
+        } else {
+            modeHint = std::wstring(Loc(L"Translates any detected language directly to ", L"Algılanan tüm dilleri doğrudan ")) +
+                       TextTranslator::GetLangDisplayName(cfg.translatorPrimaryLang) +
+                       Loc(L".", L" diline çevirir.");
+        }
+        m_d2d.DrawTextStr(modeHint,
+                          D2D1::RectF(card.left + 20.0f, modeBtnY + 36.0f, card.right - 20.0f, modeBtnY + 56.0f),
+                          m_d2d.FontSmall(), Theme::TextMuted);
+
+        // Row 2: Language Pickers (Primary <-> Secondary)
+        float langY = modeBtnY + 64.0f;
+        m_d2d.DrawTextStr(Loc(L"Primary Language:", L"Ana Dil:"),
+                          D2D1::RectF(card.left + 20.0f, langY + 3.0f, card.left + 135.0f, langY + 28.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F pLangBtn = D2D1::RectF(card.left + 140.0f, langY, card.left + 320.0f, langY + 28.0f);
+        m_d2d.DrawButton(pLangBtn, TextTranslator::GetLangDisplayName(cfg.translatorPrimaryLang) + L" \u25BE", false,
+                         en && m_hoverZoneId == Z_TRANS_PRIMARY_LANG, !en);
+        if (en) m_zones.push_back({Z_TRANS_PRIMARY_LANG, pLangBtn});
+
+        bool secActive = en && (cfg.translatorMode != 2);
+        D2D1_RECT_F swapBtn = D2D1::RectF(pLangBtn.right + 10.0f, langY, pLangBtn.right + 44.0f, langY + 28.0f);
+        m_d2d.DrawButton(swapBtn, L"\u21C4", false, secActive && m_hoverZoneId == Z_TRANS_SWAP_LANGS, !secActive);
+        if (secActive) m_zones.push_back({Z_TRANS_SWAP_LANGS, swapBtn});
+
+        m_d2d.DrawTextStr(Loc(L"Secondary:", L"İkinci Dil:"),
+                          D2D1::RectF(swapBtn.right + 12.0f, langY + 3.0f, swapBtn.right + 92.0f, langY + 28.0f),
+                          m_d2d.FontSmall(), secActive ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F sLangBtn = D2D1::RectF(swapBtn.right + 96.0f, langY, card.right - 20.0f, langY + 28.0f);
+        m_d2d.DrawButton(sLangBtn, TextTranslator::GetLangDisplayName(cfg.translatorSecondaryLang) + L" \u25BE", false,
+                         secActive && m_hoverZoneId == Z_TRANS_SECONDARY_LANG, !secActive);
+        if (secActive) m_zones.push_back({Z_TRANS_SECONDARY_LANG, sLangBtn});
+
+        // Row 3: Shortcut with conflict detection
+        float scY = langY + 40.0f;
+        std::vector<ShortcutConflict> transConflicts;
+        if (en && !cfg.translatorShortcut.empty()) {
+            ShortcutTrigger trTrig;
+            trTrig.isTextTrigger = false;
+            trTrig.trigger = cfg.translatorShortcut;
+            ShortcutManager::ParseTrigger(trTrig);
+            if (trTrig.vk != 0) {
+                transConflicts = ShortcutManager::Instance().FindConflictsForTrigger(
+                    trTrig, {ShortcutSourceKind::Translator, 0, -1});
+            }
+        }
+        bool transConflict = !transConflicts.empty();
+        D2D1_RECT_F transTitleR = D2D1::RectF(card.left + 20.0f, scY, card.right - 220.0f, scY + 28.0f);
+        if (transConflict) {
+            m_translatorConflictTarget = transConflicts.front();
+            if (m_hoverZoneId == Z_TRANS_CONFLICT) {
+                m_d2d.FillRoundRect(D2D1::RectF(transTitleR.left - 5.0f, transTitleR.top + 2.0f, transTitleR.right + 2.0f, transTitleR.bottom - 2.0f),
+                                    4.0f, Theme::WarningSoft);
+            }
+            if (en) m_zones.push_back({Z_TRANS_CONFLICT, transTitleR});
+        }
+        std::wstring scTitle = transConflict
+            ? (std::wstring(Loc(L"Translate Shortcut — ⚠ ", L"Çeviri Kısayolu — ⚠ ")) + ShortcutManager::FormatConflictSummary(transConflicts, 1) +
+               ((m_hoverZoneId == Z_TRANS_CONFLICT) ? Loc(L" → Go", L" → Git") : L""))
+            : std::wstring(Loc(L"Translate Shortcut:", L"Çeviri Kısayolu:"));
+        m_d2d.DrawTextStr(scTitle,
+                          transTitleR,
+                          m_d2d.FontSmall(),
+                          transConflict ? Theme::Warning : (en ? Theme::TextPrimary : Theme::TextMuted));
+        D2D1_RECT_F scBtn = D2D1::RectF(card.right - 210.0f, scY + 1.0f, card.right - 14.0f, scY + 29.0f);
+        std::wstring scLabel = cfg.translatorShortcut.empty()
+                                   ? std::wstring(Loc(L"Unassigned (Empty)", L"Atanmamış (Boş)"))
+                                   : (transConflict ? (L"⚠ " + cfg.translatorShortcut) : cfg.translatorShortcut);
+        m_d2d.DrawButton(scBtn, scLabel, false, en && m_hoverZoneId == Z_TRANS_SHORTCUT, !en);
+        if (transConflict) {
+            m_d2d.StrokeRoundRect(scBtn, 6.0f, Theme::Warning, 1.2f);
+        }
+        if (en) m_zones.push_back({Z_TRANS_SHORTCUT, scBtn});
+
+        // Divider + Behavior toggles
+        float divY = scY + 40.0f;
+        m_d2d.DrawLine(card.left + 14.0f, divY, card.right - 14.0f, divY, Theme::BorderSubtle, 1.0f);
+
+        float tY = divY + 12.0f;
+        m_d2d.DrawTextStr(Loc(L"Replace selected text in place (paste over selection)", L"Seçili metni yerinde değiştir (seçimin üzerine yapıştır)"),
+                          D2D1::RectF(card.left + 20.0f, tY + 2.0f, card.right - 80.0f, tY + 24.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F repTog = D2D1::RectF(card.right - 56.0f, tY + 1.0f, card.right - 14.0f, tY + 24.0f);
+        m_d2d.DrawToggleSwitch(repTog, cfg.translatorReplaceSelection, en && m_hoverZoneId == Z_TRANS_REPLACE);
+        if (en) m_zones.push_back({Z_TRANS_REPLACE, repTog});
+
+        tY += 34.0f;
+        bool restoreActive = en && cfg.translatorReplaceSelection;
+        m_d2d.DrawTextStr(Loc(L"Restore previous clipboard text after pasting", L"Yapıştırma sonrası önceki pano metnini geri yükle"),
+                          D2D1::RectF(card.left + 20.0f, tY + 2.0f, card.right - 80.0f, tY + 24.0f),
+                          m_d2d.FontSmall(), restoreActive ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F resTog = D2D1::RectF(card.right - 56.0f, tY + 1.0f, card.right - 14.0f, tY + 24.0f);
+        m_d2d.DrawToggleSwitch(resTog, cfg.translatorRestoreClipboard, restoreActive && m_hoverZoneId == Z_TRANS_RESTORE_CLIP);
+        if (restoreActive) m_zones.push_back({Z_TRANS_RESTORE_CLIP, resTog});
+
+        tY += 34.0f;
+        m_d2d.DrawTextStr(Loc(L"Show toast notification with translation preview", L"Çeviri önizlemesiyle bildirim mesajı göster"),
+                          D2D1::RectF(card.left + 20.0f, tY + 2.0f, card.right - 80.0f, tY + 24.0f),
+                          m_d2d.FontSmall(), en ? Theme::TextPrimary : Theme::TextMuted);
+        D2D1_RECT_F toastTog = D2D1::RectF(card.right - 56.0f, tY + 1.0f, card.right - 14.0f, tY + 24.0f);
+        m_d2d.DrawToggleSwitch(toastTog, cfg.translatorShowToast, en && m_hoverZoneId == Z_TRANS_SHOW_TOAST);
+        if (en) m_zones.push_back({Z_TRANS_SHOW_TOAST, toastTog});
 
         y += cardH + 14.0f;
     } break;
@@ -3486,11 +3660,16 @@ void ControlCenter::HandleClick(float x, float y) {
             return;
         }
         if (z.id == Z_CUR_SIZE_DEC || z.id == Z_CUR_SIZE_INC) {
-            int nextSize = m_cursorBaseSize + (z.id == Z_CUR_SIZE_INC ? 16 : -16);
-            nextSize = std::clamp(nextSize, 32, 128);
+            int step = (z.id == Z_CUR_SIZE_INC)
+                ? (m_cursorBaseSize < 32 ? 4 : 16)
+                : (m_cursorBaseSize <= 32 ? -4 : -16);
+            int nextSize = std::clamp(m_cursorBaseSize + step,
+                                      CursorThemeManager::kMinCursorSize,
+                                      CursorThemeManager::kMaxCursorSize);
             if (CursorThemeManager::Instance().SetCursorBaseSize(nextSize)) {
                 m_cursorBaseSize = nextSize;
                 m_cursorStatusMsg = std::wstring(Loc(L"Cursor size set to ", L"İmleç boyutu ayarlandı: ")) + std::to_wstring(nextSize) + L"px";
+                RefreshCursorData();
             }
             InvalidateRect(m_hwnd, nullptr, FALSE);
             return;
@@ -4470,6 +4649,9 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_OCR_TRANSLATE_CONFLICT:
             NavigateToConflict(m_ocrTranslateConflictTarget);
             return;
+        case Z_TRANS_CONFLICT:
+            NavigateToConflict(m_translatorConflictTarget);
+            return;
         case Z_CLIP_AUTOPASTE:
             cfg.clipboardAutoPaste = !cfg.clipboardAutoPaste;
             break;
@@ -4527,6 +4709,48 @@ void ControlCenter::HandleClick(float x, float y) {
                                                true, {ShortcutSourceKind::TextCapture, 1, -1})) {
                 cfg.textTranslateShortcut = val;
                 TextCapture::Instance().ReloadShortcut();
+                break;
+            }
+            return;
+        }
+        case Z_TRANS_MASTER:
+            cfg.translatorEnabled = !cfg.translatorEnabled;
+            break;
+        case Z_TRANS_MODE_PAIR:
+            cfg.translatorMode = 0;
+            break;
+        case Z_TRANS_MODE_FOREIGN:
+            cfg.translatorMode = 1;
+            break;
+        case Z_TRANS_MODE_FIXED:
+            cfg.translatorMode = 2;
+            break;
+        case Z_TRANS_PRIMARY_LANG:
+            OpenTranslatorLangPicker(true, z.rect);
+            return;
+        case Z_TRANS_SECONDARY_LANG:
+            OpenTranslatorLangPicker(false, z.rect);
+            return;
+        case Z_TRANS_SWAP_LANGS:
+            std::swap(cfg.translatorPrimaryLang, cfg.translatorSecondaryLang);
+            break;
+        case Z_TRANS_REPLACE:
+            cfg.translatorReplaceSelection = !cfg.translatorReplaceSelection;
+            break;
+        case Z_TRANS_RESTORE_CLIP:
+            cfg.translatorRestoreClipboard = !cfg.translatorRestoreClipboard;
+            break;
+        case Z_TRANS_SHOW_TOAST:
+            cfg.translatorShowToast = !cfg.translatorShowToast;
+            break;
+        case Z_TRANS_SHORTCUT: {
+            std::wstring val = cfg.translatorShortcut;
+            if (DarkInputDialog::CaptureHotkey(m_hwnd, Loc(L"Selection Translator Shortcut", L"Seçili Metin Çevirici Kısayolu"),
+                                               Loc(L"Press your desired key combination to translate selected text (Clear to disable):", L"Seçili metni çevirmek için istediğiniz tuş kombinasyonunu basın (Temizle ile kapatın):"),
+                                               cfg.translatorShortcut, val, true, false,
+                                               true, {ShortcutSourceKind::Translator, 0, -1})) {
+                cfg.translatorShortcut = val;
+                TextTranslator::Instance().ReloadShortcut();
                 break;
             }
             return;
@@ -4677,9 +4901,9 @@ void ControlCenter::HandleClick(float x, float y) {
         case Z_QS_SHOW_CC_BTN:     cfg.quickSettingsShowControlCenterBtn = !cfg.quickSettingsShowControlCenterBtn; break;
         case Z_NOTIF_TEST:
             NotificationManager::Instance().PushCustomNotification(
-                L"WinCustomizer",
+                L"doors",
                 Loc(L"Custom Notification Test", L"Özel Bildirim Testi"),
-                Loc(L"Windows notifications are now captured and displayed by WinCustomizer.", L"Windows bildirimleri artık WinCustomizer tarafından yakalanıp gösteriliyor."));
+                Loc(L"Windows notifications are now captured and displayed by doors.", L"Windows bildirimleri artık doors tarafından yakalanıp gösteriliyor."));
             return;
         case Z_NOTIF_SUPPRESS:
             cfg.notificationsSuppressNative = !cfg.notificationsSuppressNative;
@@ -4770,7 +4994,7 @@ void ControlCenter::HandleClick(float x, float y) {
                 I18n::SetLanguageCode(cfg.language);
                 cfg.Save();
                 if (m_hwnd) {
-                    SetWindowTextW(m_hwnd, Loc(L"WinCustomizer — Control Center", L"WinCustomizer — Kontrol Merkezi"));
+                    SetWindowTextW(m_hwnd, Loc(L"doors — Control Center", L"doors — Kontrol Merkezi"));
                 }
                 if (m_onThemeChanged) m_onThemeChanged();
                 if (m_onConfigChanged) m_onConfigChanged();
@@ -4915,7 +5139,7 @@ void ControlCenter::OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D
     // Submenu 4: WinCustomizer & Windows Tools
     {
         DarkMenuItem cat;
-        cat.label = Loc(L"WinCustomizer & Tools", L"WinCustomizer & Araçlar");
+        cat.label = Loc(L"doors & Tools", L"doors & Araçlar");
         cat.iconGlyph = L"\uE713";
         cat.subItems = {
             makeSimpleItem(TaskbarActionType::OpenStartMenu,       L"\uE80F"),
@@ -4991,6 +5215,39 @@ void ControlCenter::OpenTaskbarActionPicker(int zoneIdx, int gestureIdx, const D
         });
     }
 
+    DarkContextMenu::Instance().Show(pt, std::move(menu));
+}
+
+void ControlCenter::OpenTranslatorLangPicker(bool isPrimary, const D2D1_RECT_F& btnRect) {
+    float scale = WinUtils::GetDpiScale(m_hwnd);
+    POINT pt{WinUtils::Scale(static_cast<int>(btnRect.left), scale),
+             WinUtils::Scale(static_cast<int>(btnRect.bottom) + 4, scale)};
+    ClientToScreen(m_hwnd, &pt);
+
+    auto& cfg = AppConfig::Instance();
+    const std::wstring current = isPrimary ? cfg.translatorPrimaryLang : cfg.translatorSecondaryLang;
+
+    std::vector<DarkMenuItem> menu;
+    for (const auto& lang : TextTranslator::GetLanguages()) {
+        std::wstring code = lang.code;
+        bool selected = (_wcsicmp(current.c_str(), code.c_str()) == 0);
+        DarkMenuItem item;
+        item.label = Loc(lang.nameEn, lang.nameTr);
+        item.iconGlyph = selected ? L"\uE73E" : L"";
+        item.isAccent = selected;
+        item.action = [this, isPrimary, code]() {
+            auto& c = AppConfig::Instance();
+            if (isPrimary) {
+                c.translatorPrimaryLang = code;
+            } else {
+                c.translatorSecondaryLang = code;
+            }
+            c.Save();
+            if (m_onConfigChanged) m_onConfigChanged();
+            InvalidateRect(m_hwnd, nullptr, FALSE);
+        };
+        menu.push_back(std::move(item));
+    }
     DarkContextMenu::Instance().Show(pt, std::move(menu));
 }
 

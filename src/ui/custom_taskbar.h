@@ -2,8 +2,10 @@
 #include "core/config.h"
 #include "core/d2d_renderer.h"
 #include "core/system_media.h"
+#include <atomic>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -22,6 +24,7 @@ public:
     void RefreshTheme();
     void NotifyAudioStateChanged();
     void NotifyBrightnessChanged(int percent);
+    void NotifyMediaStateChanged();
     bool IsActive() const { return m_active; }
 
     struct TrayAppSummary {
@@ -148,12 +151,20 @@ private:
     void UnregisterAppBar();
     void UpdateFullscreenState();
     void AutoHideTick();
-    void RefreshRunningApps();
+    bool RefreshRunningApps();
     void RefreshSystemTrayIcons();
-    void RefreshAudioBrightnessState();
+    void RefreshSystemTrayIconsAsync();
+    void ApplySystemTraySnapshotFromBg();
+    bool RefreshAudioBrightnessState();
     void RefreshResourceStats();
+    void RefreshResourceStatsAsync();
+    void ApplyResourceStatsFromBg();
     void RefreshRecycleBinState();
+    void RefreshRecycleBinStateAsync();
+    void ApplyRecycleBinStateFromBg();
     void RefreshDriveStats();
+    void RefreshDriveStatsAsync();
+    void ApplyDriveStatsFromBg();
     void EmptyRecycleBinFromTaskbar();
     void HandleFileDrop(HDROP hDrop);
     std::wstring BuildRecycleBinTooltip() const;
@@ -233,7 +244,7 @@ private:
     void HandleDoubleClick(float x, float y, POINT screenPt);
     void HandleMiddleClick(float x, float y, POINT screenPt);
     void HandleRightClick(float x, float y, POINT screenPt);
-    void HandleMouseWheel(float x, int delta, POINT screenPt);
+    void HandleMouseWheel(float x, float y, int delta, POINT screenPt);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK OverflowWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -267,9 +278,20 @@ private:
     std::map<HICON, ComPtr<ID2D1Bitmap>> m_iconCache;
     std::map<HICON, ComPtr<ID2D1Bitmap>> m_overflowIconCache;
     std::map<std::wstring, HICON> m_exeIconHandles;
+    std::map<std::wstring, ULONGLONG> m_exeIconMtimes;
     int m_bgRefreshCounter = 0;
     int m_statsRefreshCounter = 0;
+    int m_progressPollCounter = 0;
+    WORD m_lastClockMinute = 0xFFFF;
     ULONGLONG m_lastStatsTick = 0;
+    ULONGLONG m_lastTraySnapshotTick = 0;
+
+    struct CachedHwndIcon {
+        HICON hIcon = nullptr;
+        ULONGLONG tick = 0;
+    };
+    std::unordered_map<HWND, CachedHwndIcon> m_hwndIconCache;
+    std::unordered_map<DWORD, std::wstring> m_pidExeCache;
 
     // Real-time system resource monitoring (CPU, RAM, GPU, Network)
     struct ResourceStats {
@@ -278,6 +300,11 @@ private:
         int gpuPct = 0;
         double netDownBps = 0.0;
         double netUpBps = 0.0;
+    };
+    ResourceStats m_stats;
+
+    // Background worker state for ResourceStats (accessed strictly under m_bgStatsMutex)
+    struct BgStatsWorkerState {
         bool hasCpuSample = false;
         bool hasNetSample = false;
         bool gpuReady = false;
@@ -289,8 +316,44 @@ private:
         ULONGLONG prevNetTick = 0;
         void* pdhQuery = nullptr;
         void* pdhGpuCounter = nullptr;
+        ResourceStats latest;
     };
-    ResourceStats m_stats;
+    std::mutex m_bgStatsMutex;
+    std::atomic<bool> m_bgStatsInFlight{false};
+    BgStatsWorkerState m_bgStats;
+
+    // Background worker state for Recycle Bin
+    std::mutex m_bgRecycleMutex;
+    std::atomic<bool> m_bgRecycleInFlight{false};
+    int64_t m_bgRecycleItemCount = 0;
+    int64_t m_bgRecycleSizeBytes = 0;
+    uint64_t m_bgRecycleMaxCapBytes = 0;
+
+    // Background worker state for Drives
+    std::mutex m_bgDrivesMutex;
+    std::atomic<bool> m_bgDrivesInFlight{false};
+    std::vector<DriveChip> m_bgDrives;
+
+    // Background worker state for System Tray process + registry snapshot
+    struct BgRegTrayEntry {
+        std::wstring label;
+        std::wstring rawTip;
+        std::wstring realExe;
+        std::wstring lowExe;
+        DWORD pid = 0;
+        bool isPromoted = false;
+        std::vector<BYTE> iconSnapshot;
+        ULONGLONG exeMtime = 0;
+        ULONGLONG regMtime = 0;
+    };
+    struct BgTraySnapshot {
+        std::map<std::wstring, bool> promotedByExe;
+        std::vector<BgRegTrayEntry> regFallback;
+    };
+    std::mutex m_bgTrayMutex;
+    std::atomic<bool> m_bgTrayInFlight{false};
+    BgTraySnapshot m_bgTraySnapshot;
+    bool m_hasTraySnapshot = false;
 
     // Recycle Bin & Drives widget state
     int64_t m_recycleItemCount = 0;
@@ -354,6 +417,9 @@ private:
     ComPtr<ID2D1Bitmap> m_mediaCoverBmp;
     ID2D1HwndRenderTarget* m_mediaCoverTarget = nullptr;
     uint64_t m_mediaCoverVersion = 0;
+    std::wstring m_mediaCoverExePath;
+    bool m_mediaCoverIsAppIcon = false;
+    bool m_mediaCoverAttempted = false;
 
     int m_cachedVolPct = 100;
     bool m_cachedMuted = false;

@@ -244,8 +244,8 @@ std::wstring ShortcutManager::ActionName(ShortcutActionType t) {
     case ShortcutActionType::MonitorClone:         return Loc(L"Monitor: Duplicate", L"Monitör: Yinele");
     case ShortcutActionType::MonitorExtend:        return Loc(L"Monitor: Extend", L"Monitör: Genişlet");
     case ShortcutActionType::MonitorExternal:      return Loc(L"Monitor: 2nd Screen Only", L"Monitör: Yalnızca 2. Ekran");
-    case ShortcutActionType::OpenExplorer:         return Loc(L"Open Custom Explorer", L"Özel Explorer Aç");
-    case ShortcutActionType::OpenStartMenu:        return Loc(L"Open Custom Start", L"Özel Başlat Aç");
+    case ShortcutActionType::OpenExplorer:         return Loc(L"Open File Manager", L"File Manager Aç");
+    case ShortcutActionType::OpenStartMenu:        return Loc(L"Open Home", L"Home Aç");
     case ShortcutActionType::LockPC:               return Loc(L"Lock PC", L"Bilgisayarı Kilitle");
     case ShortcutActionType::NextVirtualDesktop:   return Loc(L"Next Desktop", L"Sonraki Masaüstü");
     case ShortcutActionType::PrevVirtualDesktop:   return Loc(L"Previous Desktop", L"Önceki Masaüstü");
@@ -501,6 +501,19 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
         }
     }
 
+    // Inline Selected-Text Translator configurable shortcut
+    if (cfg.translatorEnabled && !cfg.translatorShortcut.empty() &&
+        !isExcluded(ShortcutSourceKind::Translator, 0, -1)) {
+        ShortcutTrigger transTrig;
+        transTrig.isTextTrigger = false;
+        transTrig.trigger = cfg.translatorShortcut;
+        ParseTrigger(transTrig);
+        if (transTrig.vk != 0 && TriggersConflict(needle, transTrig)) {
+            out.push_back({ShortcutSourceKind::Translator, 0, -1,
+                           cfg.translatorShortcut, Loc(L"Selection Translator", L"Seçili Metin Çevirici")});
+        }
+    }
+
     // Custom Clipboard History configurable shortcut
     if (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty() &&
         !isExcluded(ShortcutSourceKind::Clipboard, 0, -1)) {
@@ -515,7 +528,7 @@ std::vector<ShortcutConflict> ShortcutManager::FindConflictsForTrigger(const Sho
     }
 
     // HookManager built-ins
-    checkBuiltIn(cfg.explorerEnabled && cfg.interceptWinE, false, false, false, true, 'E', L"Win+E", Loc(L"Custom File Explorer", L"Özel Dosya Gezgini"));
+    checkBuiltIn(cfg.explorerEnabled && cfg.interceptWinE, false, false, false, true, 'E', L"Win+E", L"File Manager");
     checkBuiltIn(cfg.notificationsEnabled && cfg.notificationsInterceptWinN, false, false, false, true, 'N', L"Win+N", Loc(L"Notification Center", L"Bildirim Merkezi"));
 
     return out;
@@ -1235,7 +1248,7 @@ bool ShortcutManager::HandleLowLevelKeyboard(WPARAM wParam, const KBDLLHOOKSTRUC
     // 2. Media Flyout HUD trigger on hardware Media keys
     if (cfg.mediaFlyoutEnabled && m_hostHwnd) {
         if (info.vkCode == VK_MEDIA_PLAY_PAUSE || info.vkCode == VK_MEDIA_NEXT_TRACK || info.vkCode == VK_MEDIA_PREV_TRACK) {
-            PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, 0xF101, 0);
+            PostMessageW(m_hostHwnd, WM_APP_EXEC_SHORTCUT, 0xF101, static_cast<LPARAM>(info.vkCode));
             return false;
         }
     }
@@ -1509,7 +1522,9 @@ void ShortcutManager::ExecuteRuleByIndex(size_t index, int backspacesToSend) {
         return;
     }
     if (index == 0xF101) {
-        Sleep(60);
+        if (backspacesToSend == VK_MEDIA_PLAY_PAUSE) {
+            SystemMedia::NotifyPlayPauseRequested();
+        }
         MediaFlyout::Instance().ShowMedia();
         return;
     }

@@ -21,7 +21,7 @@ constexpr float kMonPadY = 6.0f;
 constexpr float kToastW  = 340.0f;
 constexpr float kToastH  = 74.0f;
 
-constexpr float kMediaW = 356.0f;
+constexpr float kMediaW = 268.0f;
 constexpr float kMediaH = 92.0f;
 constexpr int kEdgeMarginDip = 18;
 constexpr int kBottomOffsetDip = 18;
@@ -496,10 +496,14 @@ void MediaFlyout::EnsureMediaWindow() {
 
 void MediaFlyout::RefreshMediaState() {
     m_mediaInfo = SystemMedia::GetActiveMediaInfo();
-    if (m_mediaInfo.thumbnailVersion != m_coverVersion) {
+    if (m_mediaInfo.thumbnailVersion != m_coverVersion ||
+        m_mediaInfo.sourceExePath != m_coverExePath) {
         m_coverBmp.Reset();
         m_coverTarget = nullptr;
         m_coverVersion = m_mediaInfo.thumbnailVersion;
+        m_coverExePath = m_mediaInfo.sourceExePath;
+        m_coverIsAppIcon = false;
+        m_coverAttempted = false;
     }
 }
 
@@ -509,11 +513,20 @@ void MediaFlyout::EnsureCoverBitmap() {
     if (m_coverTarget != rt) {
         m_coverBmp.Reset();
         m_coverTarget = rt;
+        m_coverAttempted = false;
     }
-    if (!m_coverBmp && !m_mediaInfo.thumbnailBytes.empty()) {
-        m_coverBmp = m_mediaD2d.CreateBitmapFromMemory(
-            m_mediaInfo.thumbnailBytes.data(),
-            m_mediaInfo.thumbnailBytes.size());
+    if (!m_coverBmp && !m_coverAttempted && m_mediaInfo.hasMedia) {
+        m_coverAttempted = true;
+        m_coverIsAppIcon = false;
+        if (!m_mediaInfo.thumbnailBytes.empty()) {
+            m_coverBmp = m_mediaD2d.CreateBitmapFromMemory(
+                m_mediaInfo.thumbnailBytes.data(),
+                m_mediaInfo.thumbnailBytes.size());
+        }
+        if (!m_coverBmp && !m_mediaInfo.sourceExePath.empty()) {
+            m_coverBmp = m_mediaD2d.CreateBitmapFromShellPath(m_mediaInfo.sourceExePath);
+            if (m_coverBmp) m_coverIsAppIcon = true;
+        }
     }
 }
 
@@ -552,6 +565,17 @@ void MediaFlyout::ShowMedia() {
     if (!AppConfig::Instance().mediaFlyoutEnabled) return;
     RefreshMediaState();
     PresentMedia();
+    if (m_mediaHwnd) SetTimer(m_mediaHwnd, kTimerRefreshMedia, 950, nullptr);
+}
+
+void MediaFlyout::OnMediaStateChanged() {
+    if (!m_mediaHwnd || !IsWindowVisible(m_mediaHwnd)) return;
+    RefreshMediaState();
+    InvalidateRect(m_mediaHwnd, nullptr, FALSE);
+    if (m_mediaHoverBtn == 1) {
+        bool playing = m_mediaInfo.hasMedia && m_mediaInfo.isPlaying;
+        UiTooltip::Instance().Update(m_mediaHwnd, playing ? Loc(L"Pause", L"Duraklat") : Loc(L"Play", L"Oynat"), m_mediaBtns[1]);
+    }
 }
 
 void MediaFlyout::Hide() {
@@ -581,7 +605,18 @@ void MediaFlyout::PaintMedia() {
     D2D1_RECT_F artRect = D2D1::RectF(12.0f, 12.0f, 80.0f, 80.0f);
     EnsureCoverBitmap();
 
-    if (m_coverBmp) {
+    if (m_coverBmp && m_coverIsAppIcon) {
+        m_mediaD2d.FillRoundRect(artRect, 8.0f, Theme::AccentSoft);
+        float artW = artRect.right - artRect.left;
+        float artH = artRect.bottom - artRect.top;
+        float iconSz = 42.0f;
+        D2D1_RECT_F iconR = D2D1::RectF(
+            artRect.left + (artW - iconSz) * 0.5f,
+            artRect.top + (artH - iconSz) * 0.5f,
+            artRect.left + (artW + iconSz) * 0.5f,
+            artRect.top + (artH + iconSz) * 0.5f);
+        rt->DrawBitmap(m_coverBmp.Get(), iconR, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else if (m_coverBmp) {
         D2D1_SIZE_F bmpSz = m_coverBmp->GetSize();
         float artW = artRect.right - artRect.left;
         float artH = artRect.bottom - artRect.top;
@@ -658,8 +693,13 @@ void MediaFlyout::HandleMediaClick(float x, float y) {
         return;
     }
     if (PtIn(m_mediaBtns[1], x, y)) {
+        if (m_mediaInfo.hasMedia) {
+            m_mediaInfo.isPlaying = !m_mediaInfo.isPlaying;
+            InvalidateRect(m_mediaHwnd, nullptr, FALSE);
+            UpdateWindow(m_mediaHwnd);
+        }
         SystemMedia::MediaPlayPause();
-        SetTimer(m_mediaHwnd, kTimerRefreshMedia, 250, nullptr);
+        SetTimer(m_mediaHwnd, kTimerRefreshMedia, 950, nullptr);
         return;
     }
     if (PtIn(m_mediaBtns[2], x, y)) {
@@ -734,6 +774,8 @@ LRESULT CALLBACK MediaFlyout::MediaWndProc(HWND hwnd, UINT msg, WPARAM wParam, L
         UiTooltip::Instance().Hide(hwnd);
         self->ResetMediaAutoHideTimer();
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDOWN:
         return 0;
     case WM_LBUTTONUP: {
         UiTooltip::Instance().Hide(hwnd);

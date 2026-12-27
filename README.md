@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="WinCustomizer" width="100%"/>
+  <img src="docs/banner.svg" alt="doors" width="100%"/>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <b>WinCustomizer</b> is a lightweight, single-binary, dark-themed modular customization suite for Windows.<br/>
+  <b>doors</b> is a lightweight, single-binary, dark-themed modular customization suite for Windows.<br/>
   Built with pure <b>C++20, Native Win32, Direct2D, and Shell COM</b> — zero external runtimes, no DLL injection.
 </p>
 
@@ -23,9 +23,9 @@
 
 | Module | Highlights |
 | :--- | :--- |
-| **Custom Start Menu** | Free or grid pin layout, instant app & Windows Settings search, custom colors & size (`Win`) |
-| **Custom File Explorer** | Tabbed dark explorer, breadcrumbs, live filter, custom folder icons, `Win+E` integration |
-| **Custom Taskbar** | Full bar or floating dock, opacity/color, live CPU/RAM/GPU/Net stats, tray groups & mouse gestures |
+| **Home** | Free or grid pin layout, instant app & Windows Settings search, custom colors & size (`Win`) |
+| **File Manager** | Tabbed dark file manager, breadcrumbs, live filter, custom folder icons, `Win+E` integration |
+| **Status** | Full bar or floating dock, opacity/color, live CPU/RAM/GPU/Net stats, tray groups & mouse gestures |
 | **Window Manager** | Tiling zones, `Alt`+Drag/Resize, magnetic snap, always-on-top colored border (`Alt+F`) |
 | **Context Menu** | Dark right-click menu with drag-and-drop editor, submenu groups, extension filters & custom commands |
 | **Clipboard History** | Text, image & file history with pinning, search, and auto-paste (`Win+V`) |
@@ -45,7 +45,7 @@ Grab the latest portable build from [**Releases**](https://github.com/kargalar/W
 ```powershell
 .\WinCustomizer.exe              # Launch with Control Center
 .\WinCustomizer.exe --minimized  # Start silently in the system tray
-.\WinCustomizer.exe --open "C:\" # Open a folder in Custom Explorer
+.\WinCustomizer.exe --open "C:\" # Open a folder in File Manager
 ```
 
 ---

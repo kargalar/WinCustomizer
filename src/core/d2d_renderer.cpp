@@ -350,6 +350,36 @@ ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromIcon(HICON hIcon) {
     return d2dBmp;
 }
 
+ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromHBitmap(HBITMAP hBmp) {
+    if (!hBmp || !m_rt || !g_wicFactory) return nullptr;
+
+    ComPtr<IWICBitmap> wicBmp;
+    if (FAILED(g_wicFactory->CreateBitmapFromHBITMAP(hBmp, nullptr, WICBitmapUseAlpha, &wicBmp)) || !wicBmp) {
+        return nullptr;
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(g_wicFactory->CreateFormatConverter(&converter)) || !converter) {
+        return nullptr;
+    }
+
+    if (FAILED(converter->Initialize(
+            wicBmp.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeMedianCut))) {
+        return nullptr;
+    }
+
+    ComPtr<ID2D1Bitmap> d2dBmp;
+    if (FAILED(m_rt->CreateBitmapFromWicBitmap(converter.Get(), nullptr, &d2dBmp))) {
+        return nullptr;
+    }
+    return d2dBmp;
+}
+
 ComPtr<ID2D1Bitmap> D2DRenderer::CreateBitmapFromPBGRA(const uint8_t* bgra, int width, int height) {
     if (!bgra || width <= 0 || height <= 0 || !m_rt) return nullptr;
     D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(

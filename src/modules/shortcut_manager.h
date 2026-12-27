@@ -82,6 +82,7 @@ enum class ShortcutSourceKind {
     MonitorPreset,
     WindowOpacity,
     TextCapture,
+    Translator,
     Clipboard,
     BuiltIn
 };

@@ -4,11 +4,17 @@
 #include "modules/notification_manager.h"
 #include "modules/shortcut_manager.h"
 #include "modules/text_capture.h"
+#include "modules/text_translator.h"
 #include "modules/window_manager.h"
 #include "ui/clipboard_history.h"
 #include "ui/input_dialog.h"
+#include "ui/start_menu.h"
 #include "core/config.h"
 #include "core/context_menu_config.h"
+
+namespace {
+constexpr ULONG_PTR kBypassWinUpTag = 0x5743554EULL; // Marks our re-injected Win key-up so the hook ignores it
+}
 
 HookManager& HookManager::Instance() {
     static HookManager inst;
@@ -34,12 +40,15 @@ void HookManager::Shutdown() {
 void HookManager::ApplyConfig() {
     const auto& cfg = AppConfig::Instance();
     TextCapture::Instance().ReloadShortcut();
+    TextTranslator::Instance().ReloadShortcut();
     ClipboardHistory::Instance().ReloadShortcut();
 
-    bool needMouse = (cfg.contextMenuEnabled && cfg.contextMenuDesktop) ||
+    bool needMouse = cfg.startMenuEnabled ||
+                     (cfg.contextMenuEnabled && cfg.contextMenuDesktop) ||
                      (cfg.windowManagerEnabled && cfg.altSnapEnabled) ||
                      cfg.shortcutsEnabled ||
                      (cfg.textCaptureEnabled && (!cfg.textCaptureShortcut.empty() || !cfg.textTranslateShortcut.empty())) ||
+                     (cfg.translatorEnabled && !cfg.translatorShortcut.empty()) ||
                      (cfg.clipboardEnabled && !cfg.clipboardShortcut.empty());
     if (needMouse && !m_mouseHook) {
         m_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, LowLevelMouseProc, GetModuleHandleW(nullptr), 0);
@@ -58,6 +67,7 @@ void HookManager::ApplyConfig() {
                         cfg.monitorSwitcherEnabled ||
                         cfg.mediaFlyoutEnabled ||
                         cfg.textCaptureEnabled ||
+                        (cfg.translatorEnabled && !cfg.translatorShortcut.empty()) ||
                         cfg.taskbarDeviceConnectToast;
     if (needKeyboard && !m_keyboardHook) {
         m_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
@@ -87,6 +97,14 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
         // Let the Screen Text Capture overlay or Hotkey Capture dialog receive all mouse events unobstructed
         if (TextCapture::Instance().IsActive() || DarkInputDialog::IsCapturingHotkey()) {
             return CallNextHookEx(self.m_mouseHook, nCode, wParam, lParam);
+        }
+
+        // Close custom Start Menu on any click outside its bounds (covers failed SetForegroundWindow,
+        // desktop/shell clicks, WS_EX_NOACTIVATE windows like CustomTaskbar, and elevated apps)
+        if ((wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN ||
+             wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN) &&
+            CustomStartMenu::Instance().IsVisible()) {
+            CustomStartMenu::Instance().NotifyGlobalMouseDown(info->pt);
         }
 
         // Unified WindowManager (AltSnap + Zones) gets priority when Alt-dragging / Alt-clicking
@@ -121,6 +139,19 @@ LRESULT CALLBACK HookManager::LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM
             if (!TextCapture::Instance().IsActive()) {
                 PostMessageW(self.m_msgHwnd, WM_APP_START_TEXT_TRANSLATE, 0, 0);
             }
+            return 1;
+        }
+
+        // Configurable Selection Translator mouse shortcut
+        if (TextTranslator::Instance().MatchesMouseShortcut(wParam, *info, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            PostMessageW(self.m_msgHwnd, WM_APP_TRANSLATE_SELECTION, 0, 0);
             return 1;
         }
 
@@ -192,8 +223,8 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
     if (nCode == HC_ACTION) {
         auto& self = Instance();
         auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
-        // Ignore our own injected dummy key (0xFF) or let hotkey capture dialog handle keys exclusively
-        if (kb->vkCode == 0xFF || DarkInputDialog::IsCapturingHotkey()) {
+        // Ignore our own injected dummy key (0xFF / 0xE8) or let hotkey capture dialog handle keys exclusively
+        if (kb->vkCode == 0xFF || kb->vkCode == 0xE8 || DarkInputDialog::IsCapturingHotkey()) {
             return CallNextHookEx(self.m_keyboardHook, nCode, wParam, lParam);
         }
 
@@ -221,20 +252,6 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
         bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
         bool isUp   = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
         const auto& cfg = AppConfig::Instance();
-
-        // Caps Lock & Num Lock OSD toast notifications (non-injected, non-repeat keydowns)
-        if ((kb->vkCode == VK_CAPITAL || kb->vkCode == VK_NUMLOCK) && (kb->flags & LLKHF_INJECTED) == 0) {
-            bool& held = (kb->vkCode == VK_CAPITAL) ? self.m_capsLockDown : self.m_numLockDown;
-            if (isDown) {
-                if (!held && cfg.taskbarDeviceConnectToast && self.m_msgHwnd) {
-                    bool nextOn = (GetKeyState(static_cast<int>(kb->vkCode)) & 1) == 0;
-                    PostMessageW(self.m_msgHwnd, WM_APP_LOCK_KEY_CHANGED, kb->vkCode, nextOn ? 1 : 0);
-                }
-                held = true;
-            } else if (isUp) {
-                held = false;
-            }
-        }
 
         // Configurable Screen Text Capture (OCR) shortcut
         if (TextCapture::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
@@ -266,6 +283,19 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
             return 1; // Swallow shortcut
         }
 
+        // Configurable Selection Translator shortcut
+        if (TextTranslator::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
+            if (self.m_winKeyDown) {
+                self.m_winComboUsed = true;
+                INPUT dummy[2]{};
+                dummy[0].type = INPUT_KEYBOARD; dummy[0].ki.wVk = 0xFF;
+                dummy[1].type = INPUT_KEYBOARD; dummy[1].ki.wVk = 0xFF; dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(2, dummy, sizeof(INPUT));
+            }
+            PostMessageW(self.m_msgHwnd, WM_APP_TRANSLATE_SELECTION, 0, 0);
+            return 1; // Swallow shortcut
+        }
+
         // Configurable Custom Clipboard History shortcut
         if (ClipboardHistory::Instance().MatchesKeyboardShortcut(wParam, *kb, self.m_winKeyDown) && self.m_msgHwnd) {
             if (self.m_winKeyDown) {
@@ -280,6 +310,9 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
         }
 
         if (kb->vkCode == VK_LWIN || kb->vkCode == VK_RWIN) {
+            if (kb->dwExtraInfo == kBypassWinUpTag) {
+                return CallNextHookEx(self.m_keyboardHook, nCode, wParam, lParam);
+            }
             if (isDown) {
                 if (!self.m_winKeyDown) {
                     self.m_winKeyDown = true;
@@ -291,15 +324,25 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
                 self.m_winComboUsed = false;
 
                 if (wasStandalone && cfg.startMenuEnabled && cfg.interceptWinKey && self.m_msgHwnd) {
-                    // Inject a harmless dummy key so Windows Shell cancels its native Start Menu
-                    INPUT dummy[2]{};
-                    dummy[0].type = INPUT_KEYBOARD;
-                    dummy[0].ki.wVk = 0xFF;
-                    dummy[1].type = INPUT_KEYBOARD;
-                    dummy[1].ki.wVk = 0xFF;
-                    dummy[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                    SendInput(2, dummy, sizeof(INPUT));
-
+                    // Atomically inject a harmless mask key (down + up) followed by the Win key-up,
+                    // and swallow the original Win key-up. This guarantees Windows Shell always sees
+                    // the mask key strictly BEFORE Win key-up, even when spamming the Win key.
+                    INPUT inputs[3]{};
+                    inputs[0].type = INPUT_KEYBOARD;
+                    inputs[0].ki.wVk = 0xE8;
+                    inputs[1].type = INPUT_KEYBOARD;
+                    inputs[1].ki.wVk = 0xE8;
+                    inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                    inputs[2].type = INPUT_KEYBOARD;
+                    inputs[2].ki.wVk = static_cast<WORD>(kb->vkCode);
+                    inputs[2].ki.wScan = static_cast<WORD>(kb->scanCode);
+                    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP |
+                        ((kb->flags & LLKHF_EXTENDED) ? KEYEVENTF_EXTENDEDKEY : 0);
+                    inputs[2].ki.dwExtraInfo = kBypassWinUpTag;
+                    if (SendInput(3, inputs, sizeof(INPUT)) == 3) {
+                        PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_START_MENU, 0, 0);
+                        return 1; // Swallow original Win key-up so it cannot race ahead of the mask key
+                    }
                     PostMessageW(self.m_msgHwnd, WM_APP_TOGGLE_START_MENU, 0, 0);
                 }
             }
@@ -336,6 +379,20 @@ LRESULT CALLBACK HookManager::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPA
                     SendInput(1, &dummy, sizeof(INPUT));
                     return 1; // Consume Win+A so native Windows Quick Settings doesn't open
                 }
+            }
+        }
+
+        // Caps Lock & Num Lock OSD toast notifications (only if not consumed by any shortcut above)
+        if ((kb->vkCode == VK_CAPITAL || kb->vkCode == VK_NUMLOCK) && (kb->flags & LLKHF_INJECTED) == 0) {
+            bool& held = (kb->vkCode == VK_CAPITAL) ? self.m_capsLockDown : self.m_numLockDown;
+            if (isDown) {
+                if (!held && cfg.taskbarDeviceConnectToast && self.m_msgHwnd) {
+                    bool prevOn = (GetKeyState(static_cast<int>(kb->vkCode)) & 1) != 0;
+                    PostMessageW(self.m_msgHwnd, WM_APP_LOCK_KEY_CHANGED, kb->vkCode, prevOn ? 1 : 0);
+                }
+                held = true;
+            } else if (isUp) {
+                held = false;
             }
         }
     }

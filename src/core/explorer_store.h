@@ -77,6 +77,15 @@ struct FolderIconStyle {
     bool isCustom = false;
 };
 
+struct DefaultAppAssociation {
+    std::wstring handlerName; // IAssocHandler::GetName() or custom exe path
+    std::wstring displayName; // IAssocHandler::GetUIName() or friendly exe name
+    std::wstring exePath;     // Direct exe path on disk (for custom exes / fallback)
+    std::wstring iconPath;    // Icon path (PNG/ICO/EXE/DLL or @indirect string)
+    int iconIndex = 0;        // Icon resource index
+    bool IsValid() const { return !handlerName.empty() || !displayName.empty() || !exePath.empty(); }
+};
+
 namespace ExplorerStore {
 
 // Per-folder view settings (Grid/List, sort column/order, visible columns, column widths)
@@ -93,6 +102,11 @@ void SetFolderIcon(const std::wstring& folderPath, const std::wstring& glyph, CO
 void SetFolderIconStyle(const std::wstring& folderPath, FolderIconKind kind,
                         const std::wstring& glyph, const std::wstring& iconPath, COLORREF rgb);
 void ClearFolderIcon(const std::wstring& folderPath);
+
+// Per-extension default apps for WinCustomizer Explorer (fallback when Windows blocks UserChoice)
+DefaultAppAssociation GetDefaultApp(const std::wstring& ext);
+void SetDefaultApp(const std::wstring& ext, const DefaultAppAssociation& assoc);
+void ClearDefaultApp(const std::wstring& ext);
 
 // Persistent Folder Size Cache (invalidated automatically when folder LastWriteTime changes)
 bool TryGetCachedFolderSize(const std::wstring& folderPath, uint64_t lastWriteTime64, uint64_t& outBytes);
